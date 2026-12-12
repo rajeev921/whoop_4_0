@@ -1,0 +1,184 @@
+import base64
+import gzip
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import archive
+import ownership
+import pixel_drive
+import pixel_sync
+import vault
+
+
+SOURCE = 'a'*32
+MASTER = b'K'*32
+DERIVED = hmac.digest(MASTER, b'pixel-v1:' + SOURCE.encode(), 'sha256')
+ENDPOINT = ('https://www.googleapis.com/upload/drive/v3/files?'
+            'fields=id%2Csha256Checksum%2Csize&session_crd=x/01==&uploadType=resumable&upload_id=')
+
+
+class FixtureDrive:
+    def __init__(self):
+        self.bodies = {}
+        self.downloads = []
+        self.issued = 0
+        self.fail_at = None
+
+    def files(self, folder):
+        assert folder == 'Pixel'
+        return [dict(name=name, createdTime=str(i), size=str(len(wire)),
+                     mimeType='application/octet-stream',
+                     sha256Checksum=hashlib.sha256(wire).hexdigest())
+                for i, (name, wire) in enumerate(self.bodies.items())]
+
+    def get(self, folder, name):
+        assert folder == 'Pixel'
+        self.downloads.append(name)
+        return self.bodies[name]
+
+    def slot(self, folder, name):
+        assert folder == 'Pixel'
+        if self.issued == self.fail_at:
+            raise OSError('offline')
+        self.issued += 1
+        return ENDPOINT+name
+
+
+class PixelDriveTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        kit = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(kit.cleanup)
+        cls.seal = Path(kit.name) / 'seal'
+        subprocess.run(['swiftc', '-module-cache-path', cls.seal.parent/'cache',
+                        Path(__file__).resolve().parents[1]/'mobile/Seal.swift', '-o', cls.seal],
+                       check=True)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base/'Vault'
+        self.root.mkdir(mode=0o700)
+        shutil.copy2(self.seal, self.root/'seal')
+        self.now = int(time.time())
+        (self.base/'selected-whoop.sha256').write_text('b'*64)
+        (self.base/'collection-start').write_text(str(self.now-100))
+        self.store = archive.Archive(self.base/'strap.sqlite', 'b'*64, pinned=True, compact=True)
+        self.addCleanup(self.store.close)
+        self.db = self.store.db
+        ownership.initialize(self.db, self.now-100)
+        self.drive = FixtureDrive()
+
+    def register(self, source=SOURCE, rows=()):
+        return pixel_sync.sync(self.base, dict(v=1, mode='off', source=source,
+                                               after=0, rows=list(rows)))
+
+    def refresh(self):
+        return pixel_drive.refresh(self.base, self.drive, MASTER)
+
+    def slots(self, used=None):
+        return pixel_drive.offer(self.base, SOURCE, used or [])['slots']
+
+    def row(self, seq):
+        return [seq, (self.now-10+seq)*1000, 'hr', base64.b64encode(bytes([22, 72, 0, 4])).decode()]
+
+    def seal_rows(self, *rows, extra=b''):
+        body = json.dumps(dict(v=1, source=SOURCE, rows=rows)).encode()
+        return SOURCE.encode() + vault.crypt(self.root, 'seal', DERIVED, gzip.compress(body)+extra)
+
+    def test_owner_only_derived_grants_and_outage(self):
+        self.assertIsNone(pixel_drive.offer(self.base, SOURCE, []))
+        self.assertEqual(self.refresh()['issued'], 0)
+        self.register()
+        self.drive.fail_at = 2
+        result = self.refresh()
+        self.assertTrue(result['unavailable'])
+        self.assertEqual(result['issued'], 2)
+        grant = pixel_drive.offer(self.base, SOURCE, [])
+        self.assertEqual(base64.b64decode(grant['key']), DERIVED)
+        self.assertIsNone(pixel_drive.offer(self.base, 'd'*32, [grant['slots'][0][0]]))
+        self.assertEqual(len(self.slots()), 2)
+        path = self.root/pixel_drive.CACHE
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(MASTER, path.read_bytes())
+        self.assertEqual(len(self.slots([grant['slots'][0][0]])), 1)
+        self.assertEqual(len(self.slots()), 1)
+        with patch.object(pixel_drive.time, 'time', return_value=self.now+6*86400):
+            self.assertEqual(self.slots(), [])
+        with self.assertRaises(ValueError):
+            pixel_drive.offer(self.base, SOURCE, ['x'*32])
+        with self.assertRaises(ValueError):
+            pixel_drive.offer(self.base, SOURCE, ['d'*32]*129)
+
+    def test_grants_bounded_and_endpoint_checked(self):
+        self.register()
+        self.assertEqual(self.refresh()['issued'], 12)
+        for _ in range(10):
+            self.refresh()
+        self.assertEqual(len(self.slots()), 104)
+        self.assertEqual(self.drive.issued, 104)
+        for bad in (ENDPOINT+'x&session_crd=y', ENDPOINT+'t#frag',
+                    ENDPOINT.replace('https://', 'http://')+'x',
+                    ENDPOINT.replace('googleapis.com', 'example.com')+'x',
+                    ENDPOINT+'x&token=z'):
+            with self.assertRaises(ValueError):
+                pixel_drive._check_url(bad)
+
+    def test_direct_drive_import_preserves_lease_and_waits_for_mac_verification(self):
+        self.register()
+        lease = self.db.execute("SELECT * FROM pixel_lease").fetchone()
+        self.refresh()
+        token = self.slots()[0][0]
+        self.drive.bodies[token+'.slp'] = self.seal_rows(self.row(1), self.row(2))
+        self.assertEqual(self.refresh()['imported'], 2)
+        self.assertNotIn(token, [s[0] for s in self.slots()])
+        self.assertEqual(self.db.execute("SELECT ack,verified FROM pixel_sources").fetchone(), (2, 0))
+        self.assertEqual(self.db.execute("SELECT * FROM pixel_lease").fetchone(), lease)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 2)
+        self.assertEqual(self.refresh()['imported'], 0)
+        self.assertEqual(len(self.drive.downloads), 1)
+        with self.db:
+            self.db.execute("UPDATE pixel_sources SET verified=2")
+        # A local retry after Drive import proves only its submitted prefix.
+        reply = self.register(rows=[self.row(1)])
+        self.assertEqual((reply['ack'], reply['verified']), (1, 1))
+        self.assertEqual(self.register(rows=[self.row(2)])['ack'], 2)
+
+    def test_out_of_order_delivery_retries_only_after_predecessor(self):
+        self.register()
+        self.drive.bodies['d'*32+'.slp'] = self.seal_rows(self.row(2))
+        self.assertEqual(self.refresh()['deferred'], 1)
+        self.assertEqual(self.refresh()['deferred'], 1)
+        self.assertEqual(len(self.drive.downloads), 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 0)
+        self.drive.bodies['c'*32+'.slp'] = self.seal_rows(self.row(1))
+        self.assertEqual(self.refresh()['imported'], 1)
+        self.assertEqual(self.refresh()['imported'], 1)
+        self.assertEqual(self.db.execute("SELECT ack,verified FROM pixel_sources").fetchone(), (2, 0))
+
+    def test_corruption_unknown_source_and_inflation_fail_closed(self):
+        self.register()
+        wire = self.seal_rows(self.row(1))
+        for i, data in enumerate((wire[:-1]+bytes([wire[-1]^1]), b'c'*32+wire[32:],
+                                  self.seal_rows(self.row(1), extra=b'bad'),
+                                  self.seal_rows(self.row(1), self.row(3)),
+                                  self.seal_rows([1, (self.now-200)*1000, 'hr', 'AEg=']),
+                                  self.seal_rows(*([self.row(1)]*100)))):
+            self.drive.bodies[f'{i:032x}.slp'] = data
+        with patch.object(pixel_drive, 'MAX_BYTES', 1024):
+            self.assertEqual(self.refresh()['invalid'], len(self.drive.bodies))
+        self.assertEqual(self.db.execute("SELECT ack,verified FROM pixel_sources").fetchone(), (0, 0))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 0)
+        self.drive.bodies = {'d'*32+'.slp': wire}
+        with patch.object(self.drive, 'get', return_value=wire[:-1]+bytes([wire[-1]^1])):
+            self.assertEqual(self.refresh()['invalid'], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 0)

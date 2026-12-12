@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Strap Lab • Signals</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#152e34;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}main,header{width:min(1060px,93%);margin:auto}header,.row,.controls,.brand,.legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding:22px 0;border-bottom:1px solid #d6dfe1}.brand{font-size:20px;font-weight:730;letter-spacing:-.7px}.brand svg{background:#123a40;border-radius:11px}#state{font-size:12px;background:#dff3ea;color:#155746;padding:6px 12px;border-radius:30px;font-weight:650}#state.demo{background:#faedd0;color:#815611}#state.off{background:#ffe5de;color:#8b3524}.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:1.6px;font-weight:700;color:#637a80}h1{font-size:clamp(29px,4.4vw,48px);letter-spacing:-.05em;line-height:1.06;margin:8px 0 12px}h2{font-size:18px;margin:0;letter-spacing:-.5px}small,.muted,footer{color:#60757b;font-size:13px}.top{margin:31px 0 21px}.controls{justify-content:flex-start;gap:7px;margin:16px 0}.group{display:flex;border-radius:11px;background:#e6ebed;padding:4px}button,select{font:inherit;color:inherit;background:white;cursor:pointer;border:1px solid #d9e1e2;padding:10px 13px;border-radius:10px;font-size:13px;font-weight:600}.group button{background:transparent;border:none;padding:7px 13px;border-radius:8px}.group .active{background:#173f45;color:white}button:hover{color:#0a9086}button:focus-visible,select:focus-visible{outline:3px solid #3997da}.panel{background:#fff;border-radius:19px;border:1px solid #dce5e6;padding:22px;margin:14px 0}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.stat{padding:16px;text-align:left;background:white;min-width:0;border-radius:15px}.stat.selected{box-shadow:inset 0 0 0 2px #1f8879;background:#f7fffc}.stat strong{display:block;font-size:30px;letter-spacing:-1px;margin:4px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.stat small{font-weight:500}.stat span{font-size:12px;font-weight:600;margin-left:4px;letter-spacing:0;color:#597277}canvas{display:block;width:100%;height:258px;touch-action:pan-y}#wave{height:160px}.plot{margin-top:14px}#readout{min-height:26px;font-size:13px;color:#234a4d}.legend{justify-content:flex-start;font-size:12px}.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}#range{font-size:13px}.tags{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.tags span{font-size:12px;border-radius:6px;background:#f0f4f5;padding:6px 10px}#error{color:#90351e;overflow-wrap:anywhere}footer{margin:24px 0 34px}#metric{max-width:100%}#date{margin-top:5px}#note{margin-top:9px}#wavepanel[hidden],[hidden]{display:none!important}
+@media(max-width:620px){.panel{padding:15px}.stats{grid-template-columns:1fr 1fr;gap:8px}.stat{padding:12px}.stat strong{font-size:25px}canvas{height:225px}.top{margin-top:23px}.group button{padding:8px 10px}.brand{font-size:18px}header{padding:15px 0}.row{gap:7px}button,select{font-size:12px;padding:10px}.controls{margin-top:12px}.eyebrow{font-size:10px}small,.muted{font-size:12px}#state{font-size:11px}}
+</style></head>
+<body><header><div class="brand"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true"><path d="M5 19H11L15 9L20 27L24 15L27 19H31" stroke="#a9f5d5" stroke-width="2.6" fill="none" stroke-linejoin="round"/></svg>Strap Lab</div><div id="state">Opening archive</div></header>
+<main><div class="top"><div class="eyebrow">Strap Lab &nbsp; / &nbsp; Sensor explorer</div><h1>Signal history</h1><div id="date" class="muted"></div></div>
+<div id="error" role="status"></div>
+<div class="controls"><div class="group" id="presets"></div>
+<button id="patterns" hidden>Personal patterns ↗</button><button id="prev" aria-label="Previous interval">←</button><button id="next" aria-label="Next interval">→</button><button id="latest">Latest</button>
+<select aria-label="Data source" id="source"><option value="all">All sources</option><option value="history">Strap history</option><option value="live">Live channels</option></select></div>
+<div class="stats" id="stats"></div>
+<section class="panel"><div class="row"><h2 id="title">Heart rate</h2><select aria-label="Choose signal" id="metric"></select></div>
+<div id="range" class="muted"></div><div class="plot"><canvas aria-label="Selected signal over time" id="plot"></canvas></div>
+<div id="readout"></div><div class="muted" id="note"></div></section>
+<section class="panel" id="wavepanel" hidden><div class="row"><h2>Motion burst</h2><select aria-label="Motion sensor" id="axis"><option value="a">Acceleration · g</option><option value="w">Rotation · °/s</option></select></div><div class="muted" id="when"></div><canvas id="wave" aria-label="Three-axis motion by sample"></canvas><div class="legend"><span><i style="background:#098678"></i>X axis</span><span><i style="background:#455cc2"></i>Y axis</span><span><i style="background:#d16c33"></i>Z axis</span></div></section>
+<section class="panel" id="optpanel" hidden><div class="row"><h2>Optical burst</h2><select id="lane" aria-label="Optical field"><option value="ppg">Signed optical candidates</option><option value="aux">Unidentified fourth bytes</option></select></div><div class="muted" id="optwhen"></div><canvas id="optplot" style="width:100%;height:220px" aria-label="Optical samples"></canvas></section>
+<section class="panel" id="checkcard" hidden><h2>Two-minute signal check</h2><p id="checktime" class="muted"></p><strong id="checksummary"></strong><p id="checkmore"></p><details><summary>Channels received · seconds out of 120</summary><p id="checkfields"></p></details><p class="muted">Uses the best-covered pulse stream across all sources. The range is hidden with fewer than 96 usable seconds. Channel counts describe packet contents before contact filtering.</p></section>
+<section class="panel"><div class="row"><h2>Packet archive</h2><button id="download">Export visible data ↓</button></div><div class="tags" id="counts"></div><p class="muted" id="explain"></p></section>
+<footer>Strap Lab · Personal data stays on this device unless you share an export. Raw counts have no clinical units.</footer>
+</main><script>
+const snap=/*SNAPSHOT*/null;
+const $=id=>document.getElementById(id);
+let token=location.hash.slice(1);
+if(!snap){if(token){sessionStorage.setItem('key',token);history.replaceState(null,'',location.pathname)}else token=sessionStorage.getItem('key')}
+const labels={hr:['Heart rate','bpm'],rr:['Beat interval','ms'],battery:['Bluetooth charge','%'],strap_charge:['Strap charge','%'],voltage_mv:['Battery voltage','mV'],charging:['Charging flag','0–1'],contact:['Skin contact','0–1'],energy:['Energy','kJ'],green:['Green optical','ADC'],red_ir:['Red / IR optical','ADC'],red:['Red channel','ADC'],ir:['Infrared channel','ADC'],temp:['Skin temperature','raw'],resp:['Legacy word 80','raw'],quality:['Legacy word 82','raw'],word80:['Word 80 · unresolved','raw'],word82:['Word 82 · unresolved','raw'],contact_raw:['Contact field','raw'],vendor_battery:['Battery · vendor estimate','%'],ppg_span:['Optical packet span','counts'],ambient:['Ambient light','ADC'],drive1:['LED drive 1','raw'],drive2:['LED drive 2','raw'],event:['Event code','ID'],marker:['History marker','ID']};
+for(let [prefix,label,unit] of [['g','Gravity','g'],['g2','Gravity 2','g'],['a','Acceleration','g'],['w','Rotation','°/s']])for(let x of 'xyz')labels[prefix+x]=[label+' '+x.toUpperCase(),unit];
+let key='hr',span=snap&&snap.chart.end-snap.chart.start<3600?900:3600,anchor=null,data,info,motion,optical,revision=0;
+const fmt=(x,n=1)=>Number(x.toFixed(n)).toLocaleString(undefined,{maximumFractionDigits:n});
+const stamp=t=>new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+const clock=t=>new Date(t*1000).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',hour12:false});
+async function get(path){let r=await fetch('/api/'+path,{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw Error(r.status===401?'Open the full URL printed by the collector, including the key.':'Archive unavailable. Check the collector.');return r.json()}
+function pick(k){key=k;draw()}
+function ranges(){
+$('presets').replaceChildren();
+for(let [s,name] of [[900,'15m'],[3600,'1h'],[21600,'6h'],[86400,'24h'],[604800,'7d']]){
+if(snap&&s>snap.chart.end-snap.chart.start+1)continue;
+let b=document.createElement('button');b.textContent=name;b.className=s===span?'active':'';b.onclick=()=>{span=s;anchor=null;refresh()};$('presets').append(b)}
+}
+async function refresh(){
+let rev=++revision;
+try{
+let meta=snap?snap.info:await get('status');
+if(rev!==revision)return;
+let max=snap?snap.chart.end:meta.last||Date.now()/1000;
+let end=anchor===null?max:Math.min(anchor,max),start=end-span;
+let series={}, wave,chart,audit=snap?.check,light=snap?.optical;
+if(snap){
+start=Math.max(snap.chart.start,start);
+for(let [k,rows] of Object.entries(snap.chart.series))series[k]=rows.filter(r=>r[0]>=start&&r[0]<=end);
+chart={start,end,series,step:snap.chart.step};
+wave=snap.motion&&snap.motion.t>=start&&snap.motion.t<=end?snap.motion:null
+}else{
+let q='?start='+start+'&end='+end;
+[chart,wave,audit,light]=await Promise.all([get('series'+q+'&source='+$('source').value),$('source').value==='history'?null:get('motion'+q),get('check?end='+end),$('source').value==='history'?null:get('optical'+q)])
+}
+if(rev!==revision)return;
+info=meta;data=chart;motion=wave;optical=light&&light.t>=start&&light.t<=end?light:null;
+$('checkcard').hidden=!audit?.end;
+if(audit?.end){
+ $('checktime').textContent='Window ending '+stamp(audit.end)+(snap?' · latest in snapshot':'')+' · '+(audit.source||'no pulse source');
+ $('checksummary').textContent=audit.median==null?'Waiting for sufficient pulse coverage':fmt(audit.median)+' bpm median · '+audit.minimum+'–'+audit.maximum+' bpm range';
+ $('checkmore').textContent=audit.seconds+' / 120 usable seconds · '+audit.intervals+' beat intervals · '+audit.off+' seconds flagged off wrist';
+ $('checkfields').textContent=Object.entries(audit.channels).map(([k,v])=>(labels[k]?.[0]||k)+' '+v).join(' · ')||'No recognized fields'
+}
+$('state').textContent=info.demo?'Simulated data':snap?'Offline snapshot':info.state;
+$('state').className=info.demo?'demo':info.error?'off':'';
+$('error').textContent=info.error||'';
+$('date').textContent=info.last?stamp(start)+' – '+stamp(end)+' · local time':'Waiting for sensor data';
+$('prev').disabled=start<=(snap?snap.chart.start:info.first)||!info.first;
+$('next').disabled=end>=max;
+$('prev').onclick=()=>{anchor=Math.max(end-span,(snap?snap.chart.start:info.first)+span);refresh()};
+$('next').onclick=()=>{anchor=end+span>=max?null:end+span;refresh()};
+$('counts').replaceChildren();
+for(let [k,v] of Object.entries(info.counts)){let tag=document.createElement('span');tag.textContent=k+'  ·  '+v.toLocaleString();$('counts').append(tag)}
+$('explain').textContent=(info.demo?'Synthetic example. ':snap?'Snapshot of the saved window. ':'')+'Counts cover the entire archive. The time selector filters the plots. Unmapped packets stay in SQLite for later decoding.';
+ranges();draw()
+}catch(e){$('error').textContent=e.message;$('state').textContent='Offline';$('state').className='off'}
+}
+function draw(){
+if(!data)return;
+let available=Object.keys(labels).filter(k=>data.series[k]?.length);
+$('metric').replaceChildren();
+for(let k of Object.keys(labels)){let o=document.createElement('option');o.value=k;o.textContent=labels[k].join(' · ')+(available.includes(k)?'':' · no data');$('metric').append(o)}
+$('metric').value=key;$('stats').replaceChildren();
+const powerKey=['strap_charge','vendor_battery','battery'].filter(k=>data.series[k]?.length)
+ .sort((a,b)=>data.series[b].at(-1)[0]-data.series[a].at(-1)[0])[0]||'battery';
+for(let k of ['hr','rr',powerKey,'temp']){
+let row=data.series[k]?.at(-1),b=document.createElement('button');b.className='stat'+(key===k?' selected':'');b.onclick=()=>pick(k);
+b.innerHTML='<small>'+labels[k][0]+'</small><strong>'+(row?fmt(row[1]):'—')+'<span>'+labels[k][1]+'</span></strong><small>'+(row?'Last bin · '+clock(row[0]):'No samples')+'</small>';$('stats').append(b)}
+let rows=data.series[key]||[],[label,unit]=labels[key];$('title').textContent=label;
+$('range').textContent=rows.length?fmt(Math.min(...rows.map(r=>r[2])),3)+' – '+fmt(Math.max(...rows.map(r=>r[3])),3)+' '+unit+'   ·   '+rows.reduce((n,r)=>n+r[4],0).toLocaleString()+' readings':'No samples for this channel in the selected window';
+$('readout').textContent=rows.length?'Touch or hover over the chart to inspect a reading.':'Select a different signal, time window or source.';
+$('note').textContent='Points show averages in '+fmt(data.step,2)+' s bins. Gaps indicate missing samples.'+(unit==='raw'||unit==='ADC'?' Uncalibrated sensor values.':'');
+plot($('plot'),[rows.map(r=>[r[0],r[1]])],data.start,data.end,unit);
+$('optpanel').hidden=!optical;
+if(optical){
+ let a=optical.wave[$('lane').value];
+ $('optwhen').textContent=stamp(optical.t)+' · '+a.length+' positions · sample index only · uncalibrated';
+ plot($('optplot'),[a.map((v,i)=>[i,v])],0,a.length-1,'raw',true)
+}
+$('wavepanel').hidden=!motion;
+if(motion){$('when').textContent=stamp(motion.t)+' · last burst, 100 samples';let a=$('axis').value;
+plot($('wave'),[...'xyz'].map(k=>motion.wave[a+k].map((v,i)=>[i,v])),0,99,a==='a'?'g':'°/s',true)}
+}
+function plot(c,lines,min,max,unit,burst=false){
+let w=c.clientWidth,h=c.clientHeight,d=window.devicePixelRatio||1;
+c.width=w*d;c.height=h*d;let ctx=c.getContext('2d');ctx.scale(d,d);
+let vals=lines.flat().map(r=>r[1]),lo=Math.min(...vals),hi=Math.max(...vals),pad=Math.max((hi-lo)*.13,.01);lo-=pad;hi+=pad;
+let left=54,width=w-left-14,y=v=>12+(hi-v)/(hi-lo)*(h-46),x=t=>left+width*(t-min)/(max-min||1);
+ctx.font='11px system-ui';ctx.fillStyle='#62797d';ctx.strokeStyle='#e7edee';ctx.lineWidth=1;
+c.onpointermove=null;c.onpointerdown=null;
+if(!vals.length){ctx.textAlign='center';ctx.fillText('No readings',w/2,h/2);return}
+for(let i=0;i<5;i++){let v=lo+i*(hi-lo)/4;ctx.textAlign='right';ctx.fillText(fmt(v,hi-lo<3?3:1),left-7,y(v)+4);ctx.beginPath();ctx.moveTo(left,y(v));ctx.lineTo(w-10,y(v));ctx.stroke()}
+let ticks=w<450?3:5;
+for(let i=0;i<ticks;i++){let t=min+(max-min)*i/(ticks-1);ctx.textAlign=i===0?'left':i===ticks-1?'right':'center';ctx.fillText(burst?Math.round(t):max-min>86400?stamp(t).split(',')[0]:clock(t),x(t),h-9)}
+lines.forEach((line,j)=>{
+let color=['#098678','#455cc2','#d16c33'][j];ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=1.8;ctx.lineJoin='round';
+ctx.beginPath();let prev;
+for(let [t,v] of line){
+if(prev===undefined||(!burst&&t-prev>Math.max(data.step*3,['battery','vendor_battery','strap_charge','voltage_mv','charging'].includes(key)?360:12))){ctx.moveTo(x(t),y(v));ctx.fillRect(x(t)-1.5,y(v)-1.5,3,3)}else ctx.lineTo(x(t),y(v));prev=t}
+ctx.stroke();
+});
+if(!burst){let base=ctx.getImageData(0,0,c.width,c.height);
+c.onpointermove=c.onpointerdown=e=>{let pos=e.clientX-c.getBoundingClientRect().left;
+let [t,v]=lines[0].reduce((a,r)=>Math.abs(x(r[0])-pos)<Math.abs(x(a[0])-pos)?r:a);
+ctx.putImageData(base,0,0);ctx.strokeStyle='#123b4066';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x(t),9);ctx.lineTo(x(t),h-30);ctx.stroke();ctx.fillStyle='#113d42';ctx.beginPath();ctx.arc(x(t),y(v),4,0,Math.PI*2);ctx.fill();
+$('readout').textContent=stamp(t)+'  ·  '+fmt(v,3)+' '+unit}}
+}
+$('download').onclick=()=>{if(!data)return;let out=['unix_seconds,channel,mean,min,max,count'];for(let [k,rows] of Object.entries(data.series))for(let [t,v,l,h,n] of rows)out.push([t,k,v,l,h,n].join(','));
+let link=document.createElement('a');link.href=URL.createObjectURL(new Blob([out.join('\n')],{type:'text/csv'}));link.download=(info.demo?'demo-':'')+'strap-window.csv';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)};
+$('metric').onchange=e=>pick(e.target.value);$('axis').onchange=draw;$('lane').onchange=draw;$('latest').onclick=()=>{anchor=null;refresh()};$('source').hidden=!!snap;$('source').onchange=refresh;
+if(!snap){$('patterns').hidden=false;$('patterns').onclick=()=>location.href='/patterns#'+token}
+window.addEventListener('resize',draw);refresh();if(!snap)setInterval(()=>{if(!document.hidden&&anchor===null&&info?.state!=='Archive'&&!info?.demo)refresh()},5000);
+</script></body></html>

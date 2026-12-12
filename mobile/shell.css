@@ -1,0 +1,60 @@
+:root{color-scheme:light;--text:#103832;--dim:#4d6862;--paper:#f1f5f0;--line:#d3ded7}
+body{background:var(--paper);color:var(--text);font-family:'Avenir Next','Noto Sans',sans-serif}
+main{width:min(94%,880px);padding-bottom:env(safe-area-inset-bottom,0px)}
+header{padding:18px 0 14px;gap:8px}header .logo{font-size:20px;letter-spacing:-.7px}
+.pill{font-size:12px;padding:6px 11px;background:#ffeacb;color:#73471f}
+.pill.ok{color:#075339;background:#d3eddf}
+#phoneMessage{font-size:14px;line-height:1.55;color:var(--dim);margin:10px 0 18px;overflow-wrap:anywhere}
+#phoneMessage:empty{display:none}
+#phoneEmpty{margin:30px 0;padding:24px;border:1px solid var(--line);border-radius:20px;background:#fff}
+#phoneEmpty p{margin-top:14px;color:var(--dim)}
+.phoneTitle{margin:20px 0 8px;gap:8px}
+.phoneTitle h1{font-size:clamp(23px,6vw,32px);font-weight:620;letter-spacing:-1px;margin:0}
+#phoneDates{font-size:13px;color:var(--dim);line-height:1.65;margin-bottom:16px}
+#direct{padding:19px 21px 17px;border-radius:20px;background:#c8f4dc;color:#0d493b}
+#direct h2{font-size:20px}#directState{font-size:13px;font-weight:650}
+#direct small{display:block;color:#2c6355}
+#direct .direct-reading strong{font:550 64px/1.35 'Avenir Next',sans-serif;letter-spacing:-3px}
+#direct .measures{display:grid;grid-template-columns:repeat(3,1fr);font-size:12px;gap:9px;padding:12px 0;border-top:1px solid #9ed2b8}
+#direct .measures b{display:block;font-size:16px;line-height:1.5;overflow-wrap:anywhere}
+#console{margin-bottom:15px;gap:14px;padding:18px}
+#console .trace{height:74px}#console .trace svg{height:68px}
+#console button{min-width:42px;min-height:40px}
+#daily{margin-bottom:15px;padding:18px}
+#daily .tags{gap:5px;width:100%}
+#daily .tags button,#tabs button{flex:1;min-height:42px;padding:7px 10px;font-size:13px}
+#daily .tile{padding:11px 12px}
+#daily .tiles{gap:8px;margin:14px 0}
+#daily .tile strong{font-weight:560}
+#daily .note{font-size:14px}
+#daily .feedback:empty{display:none}
+#daily .two{margin-bottom:15px}
+#daily #breathStart{min-height:44px}
+#daily #dayStamp{font-size:11px;letter-spacing:1px}
+#daily #weekPane{overflow:auto}
+#daily #weekPane table{font-variant-numeric:tabular-nums}
+.detail span,.detail b{overflow-wrap:anywhere}
+button{touch-action:manipulation}
+button:focus-visible{outline:3px solid #ce8b3c;outline-offset:3px}
+@media(max-width:850px){
+ #console{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+ #console article:nth-child(n+2){border:0;border-top:1px solid #335451;padding:10px 0 0}
+ #console article:first-child{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:18px}
+ #console article:first-child .cap{grid-column:1/-1}
+ #console article:first-child div:nth-child(2){grid-row:2/5;align-self:center}
+ #console article:first-child small{grid-column:2;align-self:center}
+ #console strong{font-size:54px}
+ #console .cap{letter-spacing:1px}
+ #imuLabel,#lightLabel{font-size:12px;overflow-wrap:anywhere}
+ #console .row{gap:4px;flex-wrap:nowrap}
+ .hero .tags{gap:5px}
+ .hero .tags button{min-width:70px}
+}
+@media(max-width:370px){
+ #console,#daily,.box,.hero{padding:14px}
+ #console strong{font-size:43px}
+ #console article:first-child{column-gap:10px}
+ #console small,#daily .tile small{font-size:12px}
+ #direct{padding:15px}
+ #direct .measures b{font-size:14px}
+}

@@ -1,0 +1,84 @@
+"""Radio-free Java ↔ Python integration. Use --archive for the read-only local check."""
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(PROJECT))
+from mobile import bridge, outbound
+import archive
+import ownership
+import protocol
+
+
+def run(root, real):
+    src = PROJECT / 'mobile/android/src/local/straplab/phone/ReverseSession.java'
+    subprocess.run(['javac','-d',root,src,Path(__file__).with_name('PixelInterop.java')],check=True)
+    if real:
+        sys.path.insert(0,str(bridge.BASE/'app-0.7'))
+        tls = bridge.tls_context(bridge.HOME)
+        host = next(urlsplit(s).hostname for s in (bridge.HOME/'hosts.txt').read_text().splitlines()
+                    if urlsplit(s).hostname.endswith('.local'))
+        ca = bridge.HOME / 'strap-ca.pem'
+    else:
+        host = 'test.local'
+        ca = root/'server.pem'
+        subprocess.run(['openssl','req','-new','-newkey','ec','-pkeyopt',
+                        'ec_paramgen_curve:prime256v1','-nodes','-x509','-days','1',
+                        '-subj','/CN=test.local','-addext','subjectAltName=DNS:test.local',
+                        '-keyout',root/'server.key','-out',ca],check=True,capture_output=True)
+        tls = bridge.tls_context(root)
+    expected = []
+    sizes = []
+    archive_path = bridge.BASE
+
+    # Even --archive sends synthetic sync traffic exclusively to this temporary
+    # database. The optional real archive remains read-only for report checks.
+    pin = 'a' * 64
+    cutoff = int(time.time()) - 3600
+    (root / 'collection-start').write_text(str(cutoff))
+    (root / 'selected-whoop.sha256').write_text(pin)
+    test_store = archive.Archive(root / 'strap.sqlite', pin, pinned=True, compact=True)
+    ownership.initialize(test_store.db, cutoff)
+    with test_store.db:
+        test_store.add(protocol.HR, bytes([0, 68]), cutoff + 60)
+
+    def report(span):
+        data = bridge.snapshot(archive_path,span) if real else b'{"coach":{},"test":"'+b'x'*100000+b'"}'
+        expected.append(bridge.digest(data))
+        sizes.append(len(data))
+        return data
+
+    pairing = bridge.Pairing(root)
+    code = f'{secrets.randbelow(10**10):010d}'
+    pairing.issue(code, 'unused', time.time()+60)
+    with subprocess.Popen(['java','-cp',root,'PixelInterop',ca], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+        p.stdin.write(host+'\n'+secrets.token_hex(32)+'\n'+code+'\n')
+        p.stdin.flush()
+        port = int(p.stdout.readline())
+        start = time.monotonic()
+        for _ in range(2):
+            with socket.create_connection(('127.0.0.1',port),timeout=5) as conn:
+                with patch.object(bridge, 'BASE', root):
+                    outbound.session(conn,tls,pairing,report,outbound.Status(root))
+        actual, _ = p.communicate(timeout=10)
+        assert p.returncode==0 and len(expected)==4 and actual.splitlines()==expected, p.returncode
+        assert test_store.db.execute('SELECT raw FROM packets ORDER BY id').fetchall() == [
+            (bytes([0, 68]),), (bytes([0, 75]),)]
+        test_store.close()
+        print('Java TLS client accepted 2 outbound Mac connections, rejected anonymous access, '
+              '4 SYNCs, one durable import, 4/4 reports byte-identical. Sizes',
+              sizes,'elapsed ms',round(1000*(time.monotonic()-start)))
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as folder:
+        run(Path(folder),sys.argv[1:]==['--archive'])

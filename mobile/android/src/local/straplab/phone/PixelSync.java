@@ -1,0 +1,160 @@
+package local.straplab.phone;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** One authenticated exchange. A Mac receipt is distinct from Drive verification. */
+final class PixelSync {
+    static final int LIMIT = 128;
+
+    static final class Request {
+        final long sentThrough, previousAck, after;
+        final byte[] body;
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames) {
+            this(source, mode, ack, after, frames, new ArrayList<>());
+        }
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames,
+                List<String> used) {
+            if (!source.matches("[a-f0-9]{32}") || !mode.matches("off|live|claim|standby")
+                    || ack < 0 || after < 0 || frames.size() > LIMIT || used.size() > LIMIT) {
+                throw new IllegalArgumentException();
+            }
+            previousAck = ack;
+            this.after = after;
+            // All variable strings are restricted to ASCII without JSON delimiters.
+            StringBuilder buffer = new StringBuilder("{\"v\":1,\"source\":\"").append(source)
+                    .append("\",\"mode\":\"").append(mode).append("\",\"after\":").append(after);
+            if (!used.isEmpty()) {
+                buffer.append(",\"used\":[");
+                for (int i = 0; i < used.size(); i++) {
+                    if (!used.get(i).matches("[a-f0-9]{32}")) throw new IllegalArgumentException();
+                    if (i > 0) buffer.append(',');
+                    buffer.append('"').append(used.get(i)).append('"');
+                }
+                buffer.append(']');
+            }
+            buffer.append(",\"rows\":[");
+            long last = ack;
+            for (Frame row : frames) {
+                if (row.seq != last + 1) {
+                    throw new IllegalArgumentException("Invalid stored frame");
+                }
+                int position = buffer.length();
+                if (last != ack) buffer.append(',');
+                buffer.append(row.json());
+                if (buffer.length() + 2 > ReverseSession.UPLOAD_LIMIT) {
+                    buffer.setLength(position);
+                    break;
+                }
+                last = row.seq;
+            }
+            sentThrough = last;
+            body = buffer.append("]}").toString().getBytes(StandardCharsets.UTF_8);
+        }
+    }
+
+    static final class Frame {
+        final long seq, time;
+        final String channel;
+        final byte[] raw;
+
+        Frame(long seq, long time, String channel, byte[] raw) {
+            this.seq = seq;
+            this.time = time;
+            this.channel = channel;
+            this.raw = raw;
+        }
+
+        String json() {
+            if (!channel.matches("hr|data|response|battery") || raw.length == 0
+                    || raw.length > 8196 || time <= 0 || seq < 1) {
+                throw new IllegalArgumentException("Invalid stored frame");
+            }
+            return "[" + seq + "," + time + ",\"" + channel + "\",\""
+                    + Base64.getEncoder().encodeToString(raw) + "\"]";
+        }
+    }
+
+    static final class Observation {
+        final long id, time;
+        final Integer bpm;
+        final double[] rr;
+        final Double battery;
+
+        Observation(JSONArray row) throws JSONException {
+            check(row.length() == 5);
+            id = integer(row.get(0));
+            time = integer(row.get(1));
+            check(time > 0 && time <= System.currentTimeMillis() + 300000);
+            if (!row.isNull(2)) {
+                long rate = integer(row.get(2));
+                check(rate >= 1 && rate <= 255);
+                bpm = (int)rate;
+            } else bpm = null;
+            JSONArray beats = row.getJSONArray(3);
+            check(beats.length() <= 32);
+            rr = new double[beats.length()];
+            for (int i = 0; i < rr.length; ++i) {
+                rr[i] = beats.getDouble(i);
+                check(rr[i] > 0 && rr[i] <= 65535);
+            }
+            battery = row.isNull(4) ? null : row.getDouble(4);
+            check(battery == null || (battery >= 0 && battery <= 100));
+        }
+    }
+
+    static final class Reply {
+        final long ack, verified, macVerified, after, since;
+        final String role;
+        final JSONObject drive;
+        final boolean more;
+        final List<Observation> rows = new ArrayList<>();
+
+        Reply(Request request, String json, long highestLocalSeq) throws JSONException {
+            JSONObject data = new JSONObject(json);
+            check(integer(data.get("v")) == 1);
+            role = data.getString("role");
+            drive = data.optJSONObject("drive");
+            check(role.matches("mac|pixel|wait"));
+            ack = integer(data.get("ack"));
+            verified = integer(data.get("verified"));
+            macVerified = data.has("macVerified") ? integer(data.get("macVerified")) : 0;
+            since = data.has("since") ? integer(data.get("since")) : 0;
+            check(since <= System.currentTimeMillis() + 300000);
+            after = integer(data.get("after"));
+            check(ack <= request.sentThrough && ack <= highestLocalSeq
+                    && verified <= ack && after >= request.after);
+            check(data.get("more") instanceof Boolean);
+            more = data.getBoolean("more") || ack < highestLocalSeq;
+            JSONArray incoming = data.getJSONArray("rows");
+            check(incoming.length() <= 512);
+            long previous = request.after;
+            for (int i = 0; i < incoming.length(); i++) {
+                Observation item = new Observation(incoming.getJSONArray(i));
+                check(item.id > previous && item.id <= after);
+                previous = item.id;
+                rows.add(item);
+            }
+        }
+    }
+
+    private static void check(boolean ok) throws JSONException {
+        if (!ok) throw new JSONException("Invalid Mac sync reply");
+    }
+
+    // Never coerce floats, overflowed numbers or strings into a deletion boundary.
+    private static long integer(Object value) throws JSONException {
+        check(value instanceof Integer || value instanceof Long);
+        long number = ((Number)value).longValue();
+        check(number >= 0);
+        return number;
+    }
+}

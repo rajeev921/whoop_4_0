@@ -1,0 +1,176 @@
+"""WHOOP 4.0 community wire formats. Offsets below include the AA header."""
+import struct
+import math
+import zlib
+from whoop_local import HR_MEASUREMENT as HR, BATTERY, parse_hr
+
+SERVICE, WRITE, RESPONSE, EVENT, DATA = [
+    f"6108000{i}-8d6d-82b8-614a-1c8cb0f8dcc6" for i in range(1, 6)
+]
+NOTIFY = (RESPONSE, EVENT, DATA)
+CONTROL = {7: b'\0', 11: b'\0', 34: b'\0', 26: b'\0', 35: b'\0', 22: b'\0', 3: b'\1', 63: b'\1'}
+
+
+def crc8(data):
+    value = 0
+    for byte in data:
+        value ^= byte
+        for _ in range(8):
+            value = ((value << 1) ^ (7 if value & 128 else 0)) & 255
+    return value
+
+
+def frame(body):
+    size = struct.pack('<H', len(body) + 4)
+    return b'\xaa' + size + bytes([crc8(size)]) + body + struct.pack('<I', zlib.crc32(body))
+
+
+def command(code, seq=0, arg=None):
+    if code == 23:
+        if not arg or len(arg) != 9 or arg[0] != 1:
+            raise ValueError('bad history receipt')
+    elif code in (3, 63) and arg in (b'\1', b'\0'):
+        pass
+    elif code in CONTROL and arg is None:
+        arg = CONTROL[code]
+    else:
+        raise ValueError('unsupported command')
+    return frame(bytes([35, seq & 255, code]) + arg)
+
+
+class Stream:
+    """One buffer per GATT characteristic. Never split on an in-payload AA."""
+    def __init__(self):
+        self.buf = bytearray()
+        self.errors = 0
+        self.tail_bytes = 0
+
+    def feed(self, chunk):
+        self.buf.extend(chunk)
+        frames = []
+        while len(self.buf) >= 4:
+            n = int.from_bytes(self.buf[1:3], 'little')
+            if self.buf[0] != 170 or not 7 <= n <= 8192 or crc8(self.buf[1:3]) != self.buf[3]:
+                self.errors += 1
+                del self.buf[0]
+                continue
+            if len(self.buf) < n + 4:
+                break
+            b = bytes(self.buf[:n + 4])
+            del self.buf[:n + 4]
+            if zlib.crc32(b[4:n]) != int.from_bytes(b[n:], 'little'):
+                self.errors += 1
+                continue
+            # 41.17.4.0 sends 7 x 244 + 228 bytes for both R10 and R11.
+            # Only discard the observed trailer after both CRCs succeed.
+            if (len(chunk) == 228 and len(b) + len(self.buf) == 1936
+                    and (b[4:6], len(b)) in ((bytes([43,10]),1928),(bytes([43,11]),1932))
+                    and not (self.buf[0] == 170
+                             and 7 <= int.from_bytes(self.buf[1:3], 'little') <= 8192
+                             and crc8(self.buf[1:3]) == self.buf[3])):
+                self.tail_bytes += len(self.buf)
+                self.buf.clear()
+            frames.append(b)
+        return frames
+
+
+def get_rr(b, pos, cap=4):
+    n = b[pos]
+    if n > cap or pos + 1 + 2*n > len(b) - 4:
+        raise ValueError('unexpected interval count')
+    return [v for v in struct.unpack_from(f'<{n}H', b, pos+1) if v]
+
+
+def metrics(channel, b):
+    """Return kind, optional sensor epoch, numeric series and optional waveform."""
+    if channel == HR:
+        s = parse_hr(b)
+        values = {'hr': s.bpm or None, 'contact': int(s.contact) if s.contact is not None else None,
+                  'energy': s.energy_kj, 'rr': [t * 1000 / 1024 for t in s.rr_ticks if t]}
+        return 'standard', None, values, {}
+    if channel == BATTERY:
+        if len(b) != 1 or b[0] > 100:
+            raise ValueError('invalid battery level')
+        return 'battery', None, {'battery': b[0]}, {}
+    typ, version, op = b[4:7]
+    size = len(b) - 11
+    if channel == RESPONSE and typ == 36 and op == 26 and len(b) >= 15:
+        level = struct.unpack_from('<H', b, 9)[0]
+        if level <= 1000:
+            return 'vendor-battery', None, {'vendor_battery': level/10}, {}
+    if typ == 47 and version == 25 and len(b) == 84:
+        stamp = struct.unpack_from('<I', b, 11)[0]
+        gravity = dict(zip(('gx', 'gy', 'gz'), (v/16384 for v in struct.unpack_from('<3h', b, 73))))
+        return 'history', stamp, gravity, {}
+    if typ == 47 and version in (5, 7, 9) and size >= 16:
+        stamp = struct.unpack_from('<I', b, 11)[0]
+        return 'history', stamp, {'hr': b[21] or None, 'rr': get_rr(b, 22)}, {}
+    if typ == 47 and version in (12, 24) and len(b) == 104:
+        stamp = struct.unpack_from('<I', b, 11)[0]
+        v = {'hr': b[21] or None, 'rr': get_rr(b, 22), 'contact_raw': b[55], 'contact': 0 if b[55]==0 else None}
+        for key, off in [('green',33), ('red_ir',35), ('red',68), ('ir',70), ('temp',72),
+                         ('ambient',74), ('drive1',76), ('drive2',78), ('word80',80), ('word82',82)]:
+            v[key] = struct.unpack_from('<H', b, off)[0]
+        for name, pos in [('g', 40), ('g2', 56)]:
+            for axis, val in zip('xyz', struct.unpack_from('<3f', b, pos)):
+                if math.isfinite(val) and abs(val) <= 16:
+                    v[name+axis] = round(val, 6)
+        return 'history', stamp, v, {}
+    if typ == 40 and len(b[4:-4]) in (20, 24):
+        return 'realtime', None, {'hr': b[12] or None, 'rr': get_rr(b, 13),
+                                  'sensor_sec':struct.unpack_from('<I', b, 6)[0],
+                                  'subticks':struct.unpack_from('<H', b, 10)[0]}, {}
+    if typ == 43 and size in (1917,1921):
+        values={'sensor_sec':struct.unpack_from('<I', b, 11)[0],
+                'subticks':struct.unpack_from('<H', b, 15)[0]}
+        if version in (10, 11):
+            values['record_index'] = struct.unpack_from('<I', b, 7)[0]
+        if size == 1921:
+            if version == 11 and b[19] == 4 and b[1294:1296] == bytes([2,200]):
+                # The two fixed blocks can be active independently. Only
+                # 50-sample blocks have a verified layout on 41.17.4.0.
+                wave = {}
+                for names, start, count in (('AB', 42, b[18]), ('CD', 1317, b[1293])):
+                    for i, name in enumerate(names):
+                        samples = (list(struct.unpack_from('<50i', b, start + i*200))
+                                   if count == 50 else [])
+                        wave[name] = samples
+                        if samples:
+                            values['span_' + name] = max(samples)-min(samples)
+                if wave['A']:
+                    values['ppg_span'] = values['span_A']
+                wave['ppg'] = wave['A']
+                return 'optical', None, values, wave
+            # One candidate lane. Retain the unresolved byte of each 4-byte stride.
+            pos=range(42,42+419*4,4)
+            pp=[int.from_bytes(b[i:i+3],'little',signed=True) for i in pos]
+            aux=[b[i+3] for i in pos]
+            values['ppg_span']=max(pp)-min(pp)
+            return 'optical', None, values, {'ppg':pp, 'aux':aux}
+        wave = {}
+        if version == 10 and b[1496:1498] == bytes([50,4]):
+            wave['aux_1'] = list(struct.unpack_from('<50i', b, 1520))
+            wave['aux_2'] = list(struct.unpack_from('<50i', b, 1720))
+        if b[22]<=4:
+            values['hr']=b[21] or None
+            values['rr']=get_rr(b,22)
+        else:
+            values['invalid_pulse_header']=1
+        for key, offset in zip(('ax','ay','az','wx','wy','wz'), (89,289,489,692,892,1092)):
+            scale = 1 / 4096 if key[0] == 'a' else 2000 / 32768
+            wave[key+'_counts']=list(struct.unpack_from('<100h', b, offset))
+            wave[key] = [round(x*scale, 7) for x in wave[key+'_counts']]
+            values[key] = round(sum(wave[key])/100, 5)
+        return 'motion', None, values, wave
+    if typ == 49:
+        return 'marker', None, {'marker': op}, {}
+    if typ == 48:
+        event = int.from_bytes(b[6:8], 'little') if len(b) >= 16 else op
+        values = {'event': event}
+        if channel == EVENT and event == 3 and len(b) == 40:
+            # WHOOP 4 event 3, absolute offsets per NOOP PROTOCOL_TRANSPORT.
+            soc, mv = struct.unpack_from('<H2xH', b, 17)
+            if soc <= 1000 and 2500 <= mv <= 5000:
+                values.update(strap_charge=soc / 10, voltage_mv=mv, charging=b[26] & 1)
+        return 'event', None, values, {}
+    return f'raw-{typ}-v{version}', None, {}, {}

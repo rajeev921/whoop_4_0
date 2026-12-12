@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strap Lab • Sensor workbench</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5ef;color:#143534;font:15px/1.53 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{width:min(1110px,94%);margin:auto}header,.row,.tools{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding:21px 0;font-weight:720;letter-spacing:-.7px;font-size:21px}.brand{display:flex;align-items:center;gap:10px}.brand svg{width:37px}.badge,b.t{font-size:11px;letter-spacing:1.3px;text-transform:uppercase;font-weight:650}.badge{background:#ffdfaa;padding:8px 14px;border-radius:20px;color:#764112}.badge.real{color:#155445;background:#d2ede1}
+section,article{background:white;border:1px solid #dfe4dc;margin:0 0 16px;padding:24px;border-radius:18px;min-width:0}article{background:#0b3736;color:white;border:0;padding:29px}article p{color:#d2e7df}h1,h2,h3,p{margin:0}h1{font-size:clamp(31px,4vw,46px);letter-spacing:-1.6px;font-weight:550;line-height:1.14;margin-top:8px}h2{font-size:23px;line-height:1.23;letter-spacing:-.8px;font-weight:620}p{margin-top:9px;color:#526b67;max-width:90ch}.t{color:#5d7870}article .t{color:#a4e7c7}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);margin-top:24px;gap:13px}.stats>div{border-top:1px solid #39625d;padding-top:10px}strong{font-size:28px;display:block;font-weight:540}small{display:block;color:#56746c;font-size:13px;overflow-wrap:anywhere}article small{color:#b6d6cc}.grid{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}
+.tools{justify-content:start;margin:15px 0}button,select{background:white;border:1px solid #d1dbd6;border-radius:9px;padding:10px 12px;max-width:100%;font:inherit;color:inherit;cursor:pointer}button:enabled:hover,select:focus{border-color:#12836c}button:disabled{opacity:.4;cursor:default}
+.primary{background:#11594f;color:white}.chart{background:#f4f8f5;border-radius:14px;overflow:hidden;padding:7px}.chart svg{width:100%;display:block;touch-action:pan-y}#readout{margin:10px 0 0;font-size:14px;font-weight:550;min-height:23px}.scroll{overflow:auto;max-height:520px;margin:12px 0}table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}th,td{border-bottom:1px solid #e4e9e5;padding:11px 8px;white-space:nowrap}th{position:sticky;top:0;background:white;z-index:1;color:#527069;text-transform:uppercase;font-size:10px;letter-spacing:1px}.pill{display:inline-block;font-size:12px;border-radius:12px;background:#d7efe5;color:#165c50;padding:3px 8px}.pill.flat{background:#fcefd9;color:#754504}.pill.absent{color:#63726c;background:#eef0ee}.note{margin:12px 0;padding:13px;background:#ecf4ef;border-radius:12px;font-size:14px}.alert{background:#ffebcb;color:#75400a}.rowitem{display:flex;justify-content:space-between;gap:15px;align-items:center;padding:11px 0;border-bottom:1px solid #e2e8e4;overflow-wrap:anywhere}.rowitem b{font-weight:550}.rowitem span{min-width:0}footer{margin:15px 0 40px;color:#517067;font-size:13px}
+@media(max-width:720px){body{font-size:14px}article,section{padding:16px}.stats{grid-template-columns:1fr 1fr;gap:11px}strong{font-size:23px}.grid{grid-template-columns:1fr;gap:0}header{font-size:18px;gap:6px}.badge{font-size:10px}.brand svg{width:31px}select,button{padding:9px}h2{font-size:20px}.tools{gap:7px}}
+</style></head>
+<body><main><header><div class="brand"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="12" fill="#103c39"/><path d="M5 21h7l4-11 7 21 5-13 2 3h5" stroke="#91e4bf" stroke-width="2.6" fill="none" stroke-linejoin="round"/></svg>Strap Lab / 0.5</div><span class="badge" id="mode"></span></header>
+<article><b class="t" id="eyebrow"></b><h1>Sensor workbench</h1><p id="subtitle"></p><div class="stats" id="stats"></div></article>
+<div id="issues"></div>
+<section><div class="row"><h2>Waveform inspector</h2><button id="save" class="primary">Export burst CSV</button></div>
+<div class="tools" id="bar"><select id="lane" aria-label="Channel"></select><button id="prev" aria-label="Previous packet">←</button><select id="packet" aria-label="Burst"></select><button id="next" aria-label="Next packet">→</button></div>
+<div class="chart" id="plot"></div><div id="readout"></div><small id="foot"></small></section>
+<div class="grid"><section><h2>Agreement checks</h2><div id="checks"></div><small>These comparisons catch some decoding mistakes. Matching values do not establish calibration or independent measurements.</small></section>
+<section><h2>Packet layouts</h2><div id="layouts"></div><small>Lengths include the WHOOP frame header and checksums. Unmapped layouts stay in the local archive.</small></section></div>
+<section><div class="row"><h2>Field inventory</h2><select id="filter" aria-label="Field status"><option value="all">All fields</option><option value="present">Received</option><option value="flat">Constant</option><option value="absent">Missing</option></select></div>
+<p>Several fields can come from the same sensor or the same measurement. A constant field can be a setting or reserved value.</p><div class="scroll"><table><thead><tr><th>Field</th><th>Status</th><th>Values</th><th>Min</th><th>Median</th><th>Max</th><th>Unit</th><th>Sources</th></tr></thead><tbody id="rows"></tbody></table></div>
+<small>* Motion scales are provisional. Counts are uncalibrated. Optical fields do not establish oxygen saturation, breathing rate or temperature in degrees.</small></section>
+<div class="grid"><section><h2>Bluetooth inventory</h2><div id="gatt"></div><small>UUID prefixes identify characteristics. A subscription alone does not establish a measurement. Standard battery can also come from a read.</small></section><section><h2>Device events</h2><div id="events"></div><div class="note">Device event names are tentative. Sensor timestamps and receipt times may differ. No device addresses are included here.</div></section></div>
+<footer>Strap Lab · Offline report · Most recent 12,000 stored packets and up to 12 recent bursts per waveform. This file may contain private measurements. Keep it local.</footer>
+</main><script>
+'use strict';
+const data=/*DATA*/null;
+const el=id=>document.getElementById(id);
+const fmt=x=>Number.isFinite(x)?x.toLocaleString('en-GB',{maximumFractionDigits:4}):'—';
+const escapeValue=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const row=(a,b)=>'<div class="rowitem"><span>'+escapeValue(a)+'</span><b>'+escapeValue(b)+'</b></div>';
+const items=o=>Object.entries(o).map(([k,v])=>row(k,v)).join('')||'<p>No observations.</p>';
+const fields=data.fields, available=fields.filter(f=>f.count), lanes=fields.filter(f=>data.samples[f.key]?.length);
+el('mode').textContent=data.simulation?'Simulated signals':'Local recording';
+if(!data.simulation)el('mode').className='badge real';
+el('eyebrow').textContent=(data.simulation?'Simulation':data.services?.['61080001-8d6d-82b8-614a-1c8cb0f8dcc6']?'WHOOP 4.0 service':'Bluetooth recording')+' · '+data.mode;
+el('subtitle').textContent=data.simulation?'Synthetic notifications processed by the collector. No physical device was connected.':'Observed fields from this recording only. Missing fields may require a different mode or firmware.';
+el('stats').innerHTML=[[fmt(data.packets),'Packets reviewed'],[fmt(data.records),'Trace records'],[available.length+' / '+fields.length,'Fields populated'],[fmt(data.kinds.optical||0),'Optical bursts']].map(([n,s])=>'<div><strong>'+n+'</strong><small>'+s+'</small></div>').join('');
+const alerts=[...data.issues.map(r=>r.join(' · ')),...Object.keys(data.errors),...Object.keys(data.unknown).map(k=>'Unmapped · '+k)];
+el('issues').innerHTML=alerts.length?'<div class="note alert">'+alerts.map(escapeValue).join('<br>')+'</div>':'';
+const {rr_error:r,gravity:g,mirror:m}=data.checks;
+el('checks').innerHTML=row('Pulse vs beat intervals · median absolute gap',r.n?fmt(r.value)+' bpm':'—')+row('Median gravity magnitude',g.n?fmt(g.value)+' g*':'—')+row('Identical vector pairs',m.n?fmt(m.value*100)+'%':'—')+
+ '<div class="note">'+fmt(r.n)+' pulse checks · '+fmt(g.n)+' vectors · '+fmt(m.n)+' vector pairs</div>';
+el('layouts').innerHTML=items(data.layout);el('events').innerHTML=items(data.events);
+el('gatt').innerHTML=Object.entries(data.services).map(([uuid,chars])=>'<p>Service '+escapeValue(uuid.slice(0,8))+'</p>'+Object.entries(chars).map(([c,a])=>row(c.slice(0,8),a.join(' / ')+(data.subscribed.includes(c)?' · subscribed':''))).join('')).join('')||'<p>Service inventory unavailable for this archive.</p>';
+function showRows(){
+ let filter=el('filter').value;
+ el('rows').innerHTML=fields.filter(f=>filter==='all'||(filter==='present'&&f.count)||(filter==='absent'&&!f.count)||(filter==='flat'&&f.flat)).map(f=>{
+ let a=f.count?f.flat?'flat':'':'absent';
+ return '<tr><td>'+escapeValue(f.name)+'</td><td><span class="pill '+a+'">'+(a==='absent'?'Missing':a==='flat'?'Constant':'Varies')+'</span></td>'+[fmt(f.count),fmt(f.lo),fmt(f.median),fmt(f.hi),f.unit,f.sources.join(', ')||'—'].map(v=>'<td>'+escapeValue(v)+'</td>').join('')+'</tr>'
+ }).join('')||'<tr><td colspan="8">No fields in this group.</td></tr>'
+}
+el('filter').onchange=showRows;showRows();
+const lane=el('lane'),packet=el('packet');
+let current=null;
+function plot(){
+ const records=data.samples[lane.value];if(!records)return;
+ const pos=+packet.value;current=records[pos];
+ el('prev').disabled=pos===0;el('next').disabled=pos===records.length-1;
+ const a=current.a, host=el('plot'),w=Math.max(270,host.clientWidth-16),h=w<450?194:244;
+ const lo=Math.min(...a),hi=Math.max(...a),pad=Math.max(.00001,(hi-lo)*.12),x=i=>8+(w-16)*i/(a.length-1),y=v=>8+(h-36)*(hi+pad-v)/(hi-lo+2*pad);
+ let svg='<svg role="img" aria-label="Signal by sample position" viewBox="0 0 '+w+' '+h+'">';
+ for(let k=0;k<=4;k++){
+   let i=Math.round((a.length-1)*k/4),u=8+k*(h-36)/4;
+   svg+='<path d="M8 '+u+'H'+(w-8)+'" stroke="#d7e5df"/><text x="'+x(i)+'" y="'+(h-5)+'" text-anchor="'+(k===0?'start':k===4?'end':'middle')+'" font-size="11" fill="#4a6964">'+i+'</text>'
+ }
+ svg+='<polyline stroke="#047969" stroke-width="2" fill="none" points="'+a.map((v,i)=>x(i).toFixed(2)+','+y(v).toFixed(2)).join(' ')+'"/><line id="pointer" stroke="#ad642d" y1="8" y2="'+(h-28)+'"/></svg>';host.innerHTML=svg;
+ const unit=fields.find(f=>f.key===lane.value).unit;
+ function show(i){let bar=el('pointer');bar.setAttribute('x1',x(i));bar.setAttribute('x2',x(i));el('readout').textContent='Sample '+i+'  ·  '+fmt(a[i])+' '+unit+'  ·  Range '+fmt(lo)+' to '+fmt(hi)}
+ host.onpointermove=host.onpointerdown=e=>{let b=host.querySelector('svg').getBoundingClientRect();show(Math.min(a.length-1,Math.max(0,Math.round(((e.clientX-b.left)*w/b.width-8)/(w-16)*(a.length-1)))))};
+ show(0);
+ el('foot').textContent=a.length+' sample positions · frame '+current.id+' · '+new Date(current.t*1000).toISOString()+' · Index axis only. Actual sampling rate and wavelength require verification.'
+}
+function selectLane(){
+ packet.innerHTML=data.samples[lane.value].map((r,i)=>'<option value="'+i+'">Frame '+r.id+'</option>').join('');
+ packet.value=String(data.samples[lane.value].length-1);plot()
+}
+if(lanes.length){
+ lane.innerHTML=lanes.map(f=>'<option value="'+f.key+'">'+escapeValue(f.name)+'</option>').join('');lane.value=lanes[0].key;
+ lane.onchange=selectLane;packet.onchange=plot;
+ el('prev').onclick=()=>{packet.value=String(+packet.value-1);plot()};
+ el('next').onclick=()=>{packet.value=String(+packet.value+1);plot()};
+ el('save').onclick=()=>{
+ const a=document.createElement('a'),raw='frame,index,'+lane.value+'\n'+current.a.map((v,i)=>[current.id,i,v].join(',')).join('\n');
+ a.href=URL.createObjectURL(new Blob([raw],{type:'text/csv'}));a.download=(data.simulation?'simulated-':'')+lane.value+'-'+current.id+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+ };
+ selectLane();window.addEventListener('resize',plot)
+}else{el('bar').style.display='none';el('save').hidden=true;el('plot').textContent='No supported waveform in the reviewed frames. Check the field inventory below.'}
+</script></body></html>

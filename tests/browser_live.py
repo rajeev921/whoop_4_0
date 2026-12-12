@@ -1,0 +1,87 @@
+"""Headless desktop and offline phone snapshot smoke tests with synthetic packets."""
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+
+from playwright.sync_api import sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import archive
+import lab
+import live
+import protocol
+import strap_sim
+from test_live import power
+
+
+def check(folder, browser):
+    store = archive.Archive(folder/'db', 'demo', compact=True)
+    t = int(time.time()) - 120
+    feed = live.Feed()
+    for i in range(120):
+        store.add(protocol.HR, bytes([16, 63 + i % 9, 0, 4]), t+i, publish=feed.publish)
+    store.add(protocol.BATTERY, bytes([100]), t+90)
+    store.add(protocol.EVENT, power(68.1), t+90)
+    for optical in (False, True):
+        store.add(protocol.DATA, strap_sim.burst(1, optical), t+119, publish=feed.publish)
+    store.db.commit()
+    server = lab.server(store.path, {'station': True, 'state': 'Connected'}, 0, 'private-key', feed=feed)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        page = browser.new_page(viewport={'width': 1300, 'height': 980})
+        errors = []
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.goto(f'http://127.0.0.1:{server.server_port}/monitor#private-key')
+        page.locator('#light svg').wait_for()
+        page.locator('#matrix').wait_for()
+        assert page.locator('.lane i.present').count() >= 5
+        page.locator('.lane i').first.click()
+        assert page.locator('#position').input_value() == '0'
+        page.set_viewport_size({'width': 375, 'height': 812})
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.set_viewport_size({'width': 1300, 'height': 980})
+        assert '68.1%' in page.locator('#battery').inner_text()
+        assert 'disagree' in page.locator('#battery').inner_text()
+        assert page.locator('#pulseNow').inner_text() == '65'
+        if len(sys.argv) > 1:
+            page.screenshot(path=sys.argv[1] + '/desktop.png', full_page=True)
+        page.locator('#axis').click()
+        assert 'AY' in page.locator('#axis').inner_text()
+        with page.expect_download() as downloaded:
+            page.locator('#portable').click()
+        file = folder/'report.html'
+        downloaded.value.save_as(file)
+        assert 'private-key' not in file.read_text()
+        page.close()
+        mobile = browser.new_page(viewport={'width': 375, 'height': 812}, is_mobile=True)
+        mobile.on('pageerror', lambda e: errors.append(str(e)))
+        requests = []
+        mobile.on('request', lambda r: requests.append(r.url))
+        mobile.context.set_offline(True)
+        mobile.goto(file.as_uri(), wait_until='networkidle')
+        mobile.locator('#imu svg').wait_for()
+        assert mobile.locator('#status').inner_text() == 'Snapshot'
+        assert mobile.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert len(requests) == 1
+        if len(sys.argv) > 1:
+            mobile.screenshot(path=sys.argv[1] + '/phone.png', full_page=True)
+        for tab in mobile.locator('#tabs button').all():
+            tab.click()
+            assert mobile.locator('#primary svg').count() == 1
+        assert not errors, errors
+        print('Desktop live preview, battery sources, axis switch, offline 375px snapshot and tabs passed')
+    finally:
+        server.shutdown()
+        server.server_close()
+        store.close()
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+        browser = pw.chromium.launch(channel='chrome', headless=True)
+        try:
+            check(Path(tmp), browser)
+        finally:
+            browser.close()

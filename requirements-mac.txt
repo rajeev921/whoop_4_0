@@ -1,0 +1,6 @@
+# macOS arm64, CPython 3.14. Recreate in a separate virtual environment.
+bleak==3.1.0
+pyobjc-core==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-CoreBluetooth==13.1
+pyobjc-framework-libdispatch==13.1

@@ -1,0 +1,240 @@
+import asyncio, json, plistlib, tempfile, threading, unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace as NS
+from urllib.request import urlopen,Request
+from urllib.error import HTTPError
+from unittest.mock import patch
+import archive, continuous as c, protocol as p, strap_sim as sim, station, monitor, lab
+
+D=NS(address='my selected strap')
+PIN=c.identity(D)
+
+class Client:
+    def __init__(self,mode='pulse'):
+        self.mode=mode
+        self.services=sim.Services(False)
+        self.commands=[]
+        self.cb={}
+        self.is_connected=True
+    def __call__(self,dev,**kwargs):
+        assert dev==D
+        return self
+    async def __aenter__(self): return self
+    async def __aexit__(self,*args): self.is_connected=False
+    async def start_notify(self,ch,fn):
+        self.cb[ch.uuid]=fn
+        if ch.uuid==p.HR:
+            fn(ch,bytes([22,73,90,3]))
+    async def read_gatt_char(self,ch):
+        assert ch.uuid==p.BATTERY
+        return bytes([12 if self.mode=='low' else 83])
+    async def write_gatt_char(self,ch,raw,response):
+        assert ch.uuid==p.WRITE and response
+        self.commands.append((raw[6],raw[7]))
+        if raw[6]==63 and raw[7]==1:
+            if self.mode=='reject':
+                raise PermissionError
+            for b in (sim.burst(0),sim.burst(1,True)):
+                self.cb[p.DATA](None,b[:3])
+                self.cb[p.DATA](None,b[3:])
+        if self.mode=='nostop' and raw[7]==0:
+            raise OSError
+
+
+class Continuous(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.path=Path(self.tmp.name)
+        self.store=archive.Archive(self.path/'db',PIN,pinned=True,compact=True)
+        self.s={}
+        self.r=c.Recorder(self.store,PIN,self.s)
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+    def test_reconnect(self):
+        class Scanner:
+            @staticmethod
+            async def find_device_by_filter(test,timeout):
+                assert test(D,None) and not test(NS(address="other"),None)
+                return D
+        runs=[]
+        async def fake(client,device):
+            runs.append(device)
+            if len(runs)==2:
+                raise asyncio.CancelledError
+            raise ConnectionError
+        async def skip(t):
+            self.assertLessEqual(t,60)
+        with patch.object(c,'bleak_api',return_value=(Client,Scanner)),patch.object(self.r,'session',fake),patch('asyncio.sleep',skip):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(self.r.run())
+        self.assertEqual(runs,[D,D])
+
+    def test_downsample(self):
+        for i in range(1200):
+            self.store.add(p.HR,bytes([0,72]),i+(60 if i>600 else 0))
+        data=monitor.overview(self.store.db,{},3600,now=1300)
+        self.assertEqual(sum(r[2] for r in data['hr']['points']),1)
+        self.assertEqual(data['hr']['n'],1200)
+
+    def test_device(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(self.r.session(Client(),NS(address='another strap')))
+        self.assertEqual(self.s['connections'],0)
+    def test_live(self):
+        a=Client()
+        asyncio.run(self.r.session(a,D,duration=.05))
+        self.assertEqual(a.commands,[])
+        self.assertEqual(archive.info(self.store.db)['counts'],{'standard':1,'battery':1})
+        self.assertEqual(self.s['model'],'WHOOP 4.0 service')
+
+    def test_pulse_during_battery_read(self):
+        recorder = self.r
+        observed = []
+
+        class Delayed(Client):
+            async def read_gatt_char(self, ch):
+                await asyncio.sleep(.025)
+                observed.append(recorder.feed.seq)
+                return await super().read_gatt_char(ch)
+
+        asyncio.run(self.r.session(Delayed(), D, duration=.05))
+        self.assertEqual(observed, [1])
+
+    def test_recent_raw_on_restart(self):
+        self.store.add(p.DATA, sim.burst(0))
+        self.r = c.Recorder(self.store, PIN, self.s)
+        client = Client()
+        async def watch():
+            task = asyncio.create_task(self.r.session(client, D, duration=.1))
+            try:
+                await asyncio.sleep(.05)
+                self.assertIn('Protecting pulse', self.s['raw'])
+            finally:
+                await task
+
+        with patch.object(c, 'RAW_DELAY', 0), patch('continuous.shutil.disk_usage', return_value=NS(free=8*c.GB)):
+            asyncio.run(watch())
+        self.assertFalse(client.commands)
+        self.assertEqual(self.s['raw'], 'Offline')
+    def accelerated(self,client):
+        with patch.object(c,'RAW_DELAY',0),patch('continuous.shutil.disk_usage',return_value=NS(free=8*c.GB)):
+            asyncio.run(self.r.session(client,D,duration=.1))
+    def test_raw(self):
+        a=Client()
+        self.accelerated(a)
+        self.assertEqual(a.commands,[(63,1),(63,0)])
+        self.assertFalse(self.r.stop_pending)
+        self.assertEqual(len(lab.last_wave(self.store.db,0,1e11)['wave']['ay']),100)
+        self.assertEqual(len(lab.optical_wave(self.store.db,0,1e11)['wave']['ppg']),419)
+        self.assertTrue(all(w=='{}' for (w,) in self.store.db.execute('select wave from packets')))
+    def test_reject(self):
+        a=Client('reject')
+        self.accelerated(a)
+        self.assertEqual(a.commands,[(63,1),(63,0)])
+        self.assertIn('standard',archive.info(self.store.db)['counts'])
+    def test_interrupted_raw_keeps_pulse(self):
+        class Flaky(Client):
+            def __call__(self, dev, **kwargs):
+                self.disconnect = kwargs['disconnected_callback']
+                return super().__call__(dev, **kwargs)
+
+            async def write_gatt_char(self, ch, raw, response):
+                await super().write_gatt_char(ch, raw, response)
+                if self.commands[-1] == (63, 1):
+                    self.is_connected = False
+                    self.disconnect()
+
+        with self.assertRaises(ConnectionError):
+            self.accelerated(Flaky())
+        self.assertEqual(self.r.stop_pending, {63})
+        resumed = Client()
+        self.accelerated(resumed)
+        self.assertEqual(resumed.commands, [(63, 0)])
+        self.assertFalse(self.r.stop_pending)
+        self.assertEqual(archive.info(self.store.db)['counts']['standard'], 2)
+        self.assertEqual(self.s['rawInterruptions'], 1)
+        self.r.raw_resume = 0
+        recovered = Client()
+        self.accelerated(recovered)
+        self.assertEqual(recovered.commands, [(63, 1), (63, 0)])
+    def test_resume_stop(self):
+        a=Client('nostop')
+        self.accelerated(a)
+        self.r=c.Recorder(self.store,PIN,self.s,raw=False)
+        self.assertEqual(self.r.stop_pending,{63})
+        a=Client()
+        self.accelerated(a)
+        self.assertEqual(a.commands,[(63,0)])
+    def test_low(self):
+        a=Client('low')
+        self.accelerated(a)
+        self.assertFalse(a.commands)
+        self.assertIn('disk',self.r.raw_blocked(True,c.GB,1,False))
+    def test_charge_reads_during_history(self):
+        r = self.r
+        r.recovery = NS(active=True, requested=True)
+        self.assertTrue(r.charge_query_due(0))
+        r.battery_at = r.event_at = 100
+        r.battery = 75
+        self.assertFalse(r.charge_query_due(260))
+        self.assertTrue(r.charge_query_due(265))
+        self.assertEqual(r.raw_blocked(True, 8*c.GB, 281, True), 'Waiting for battery')
+        r.battery = 25
+        self.assertTrue(r.charge_query_due(160))
+        r.battery = 20
+        self.assertEqual(r.raw_blocked(True, 8*c.GB, 160, True), 'Paused · low charge')
+        r.battery = 75
+        r.recovery.active = False
+        self.assertTrue(r.charge_query_due(160))
+        r.recovery = None
+        self.assertFalse(r.charge_query_due(159))
+        self.assertTrue(r.charge_query_due(160))
+    def test_import(self):
+        for n,name in enumerate((D.address,'wrong','demo')):
+            with closing(archive.Archive(self.path/f'auto-{n}/attempt-1/recording.sqlite',name)) as old:
+                old.add(p.HR,bytes([0,72]))
+                old.add(p.BATTERY,bytes([10]))
+                old.add(p.DATA,sim.historical(1,24))
+        self.assertEqual(c.import_previous(self.path,self.store,PIN),(2,0))
+        self.assertEqual(c.import_previous(self.path,self.store,PIN),(0,0))
+        self.assertEqual(archive.info(self.store.db)['counts'],{'standard':1,'battery':1})
+    def test_trend(self):
+        self.assertEqual(monitor.trend([])['direction'],'unknown')
+        self.assertIsNone(monitor.trend([(0,10),(1,22)])['per_hour'])
+        self.assertEqual(monitor.trend([(i*300,60-i) for i in range(13)])['per_hour'],-12)
+        self.assertEqual(monitor.trend([(1,30),(10,40),(20,38)])['delta'],-2)
+        self.assertEqual(monitor.trend([(1,30),(1000,60)])['direction'],'unknown')
+    def test_gap(self):
+        for t in (2,4,50):
+            self.store.add(p.HR,bytes([16,75,0,3]),t)
+        self.store.add(p.HR,bytes([0,0]),5)
+        self.store.add(p.BATTERY,b'\x11',5)
+        d=monitor.overview(self.store.db,{},300,now=4000)
+        self.assertEqual((d['gaps'],d['hr']['n'],d['zero'],d['trend']['level']),(1,3,1,17))
+        self.assertEqual(d['rr']['median'],750)
+    def test_background(self):
+        spec=plistlib.loads(plistlib.dumps(station.login_spec()))
+        self.assertTrue(spec['RunAtLoad'])
+        self.assertEqual(spec['ProgramArguments'][-1],'--worker')
+        self.assertNotIn('--advance',spec['ProgramArguments'])
+    def test_server(self):
+        self.store.add(p.HR,b'\x00\x46',100)
+        self.store.db.commit()
+        s=lab.server(self.store.path,{'state':'Offline'},0,'token')
+        threading.Thread(target=s.serve_forever,daemon=True).start()
+        base=f'http://127.0.0.1:{s.server_port}'
+        def request(q):
+            return urlopen(Request(base+q,headers={'Authorization':'Bearer token'})).read()
+        try:
+            self.assertIn(b'Sensor monitor',request('/monitor'))
+            for q in ['/api/monitor','/api/export?start=1&end=200']:
+                with self.assertRaises(HTTPError) as err:urlopen(base+q)
+                self.assertEqual(err.exception.code,401)
+            self.assertEqual(json.loads(request('/api/monitor'))['hr']['median'],70)
+            self.assertIn(b'standard,70,',request('/api/export?start=1&end=200'))
+            with self.assertRaises(HTTPError):request('/api/monitor?span=2')
+        finally:
+            s.shutdown()
+            s.server_close()

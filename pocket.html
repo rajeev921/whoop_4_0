@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strap Lab · Pocket</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f4ef;color:#143633;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{width:min(94%,600px);margin:auto}header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header{padding:21px 2px;font-weight:700;font-size:19px}small{font-size:13px;font-weight:500;color:#526c66}section{border:1px solid #dfe4de;background:white;border-radius:20px;padding:20px;margin-bottom:16px}article{background:#0d3737;color:#e4faea;border-radius:20px;padding:20px;margin-bottom:14px}h1{font-size:65px;font-weight:500;line-height:1;margin:20px 0;letter-spacing:-3px}h1 span{font-size:20px;letter-spacing:0}h2{font-size:20px;margin:0 0 10px}p{margin:8px 0 12px}.muted{color:#abd2c8;font-size:13px}button{background:white;border:1px solid #c9d7d1;color:#144541;padding:12px;border-radius:10px;font:inherit;font-weight:600;cursor:pointer}button:disabled{opacity:.5}.accent{background:#a1e2bb;color:#0c4038;border-color:#a1e2bb;flex:1}#plot{width:100%;height:auto}#status{max-width:100%;overflow-wrap:anywhere}#events{max-height:300px;overflow:auto}#events>div{border-bottom:1px solid #e4e6df;padding:11px 0}#events button{padding:7px 10px;font-size:13px}details{margin-top:10px}summary{cursor:pointer}#warn{color:#944121}code{overflow-wrap:anywhere}
+</style></head>
+<body><main><header>Strap Lab <small>Pocket · Local recording</small></header>
+<article><div class="row"><div id="state">Disconnected</div><div class="muted" id="timer">00:00</div></div><h1><b id="bpm">—</b> <span>bpm</span></h1>
+<div class="row muted"><span id="rr">Last interval —</span><span id="count">0 packets</span></div>
+<svg id="plot" viewBox="0 0 340 142" role="img" aria-label="Recent pulse"></svg>
+<div class="row"><button id="connect" class="accent">Connect strap</button><button id="stop" disabled>Stop</button></div>
+<p class="muted" id="status" role="status">Use the heart rate broadcast of a strap you own.</p></article>
+<section><h2>Session notes</h2><p id="warn"></p><div id="events">No sessions saved in this browser.</div><small>Export before clearing your browser data. Your records stay on this device until you transfer the file.</small></section>
+<section><h2>Short recordings</h2>
+<p>Keep this page in the foreground. Stop the PC collector first. Connect only your device and check the pulse is changing. Sessions stop after two hours or a disconnect.</p>
+<small>This uses the standard Bluetooth Heart Rate service. Stored WHOOP history and motion require the PC collector.</small>
+<details><summary>How to transfer a session</summary><p>Press Stop, download the session and transfer the JSON privately to your computer. In the activated Strap Lab folder, run <code>python lab.py import-phone --input FILE.json</code> with your filename. Use the same PC archive as the paired strap.</p></details>
+<details><summary>If Bluetooth is unavailable</summary><p>Use a compatible mobile browser in a secure context. With an authorized USB debugging connection, run the PC server and <code>adb reverse tcp:8765 tcp:8765</code>, then open <code>http://127.0.0.1:8765/pocket</code> on Android. This page works independently after loading while it stays open. It cannot enable heart rate broadcast.</p></details>
+</section></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let db,session,device,server,ch,points=[],timer,starting=false;
+const name=t=>new Date(t).toLocaleString();
+function parse(bytes){
+ if(bytes.length<2)throw Error('short');
+ let f=bytes[0],p=f&1?3:2;
+ if(bytes.length<p)throw Error('short');
+ let hr=bytes[1]+(p===3?bytes[2]*256:0);
+ if(f&8)p+=2;
+ let left=bytes.length-p;
+ if((f&16)?(left<2||left%2!==0):left!==0)throw Error('bad packet');
+ let ms=left?1000*(bytes[bytes.length-2]+256*bytes[bytes.length-1])/1024:null;
+ return {hr,ms,off:!!(f&4)&&!(f&2)}
+}
+function draw(){
+ const end=Date.now(),a=points.filter(p=>p.t>=end-120000&&p.hr>0);
+ let vals=a.map(p=>p.hr),lo=Math.min(...vals,70)-5,hi=Math.max(...vals,90)+5;
+ let body=[lo,(lo+hi)/2,hi].map(v=>{let y=12+100*(hi-v)/(hi-lo);return '<path d="M29 '+y+'h307" stroke="#36625c"/><text x="0" y="'+(y+3)+'" font-size="10" fill="#bbdbd2">'+Math.round(v)+'</text>'}).join('');
+ let prev=0,d='';
+ for(let p of a){d+=(p.t-prev>4000?'M':'L')+(336-(end-p.t)/120000*307).toFixed(2)+' '+(12+100*(hi-p.hr)/(hi-lo)).toFixed(2)+' ';prev=p.t}
+ $('plot').innerHTML=body+'<path d="'+d+'" stroke="#a1e2bb" fill="none" stroke-width="2"/><text x="29" y="134" font-size="10" fill="#bbdbd2">−2 minutes</text><text x="336" y="134" text-anchor="end" font-size="10" fill="#bbdbd2">Now</text>'
+}
+function list(){
+ const q=db.transaction('recordings').objectStore('recordings').getAll();
+ q.onsuccess=()=>{
+  $('events').replaceChildren();if(!q.result.length)$('events').textContent='No sessions saved in this browser.';
+  for(let r of q.result.sort((a,b)=>b.start-a.start)){
+    let box=document.createElement('div'),lab=document.createElement('span');
+    box.className='row';lab.textContent=name(r.start)+' · '+r.rows.length+' packets';box.append(lab);
+    let save=document.createElement('button');save.textContent='Export JSON';
+    save.onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(r)],{type:'application/json'}));a.download='strap-'+r.start+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+    box.append(save);
+    let del=document.createElement('button');del.textContent='Delete';del.onclick=()=>{if(confirm('Remove this recording from this browser?')){const tx=db.transaction('recordings','readwrite');tx.objectStore('recordings').delete(r.start);tx.oncomplete=list}};box.append(del);
+    $('events').append(box)
+  }
+ }
+}
+function persist(last){
+ if(!session?.rows.length)return;
+ let backup=session;let tx=db.transaction('recordings','readwrite');tx.objectStore('recordings').put(backup);tx.oncomplete=()=>{if(last)list()};
+ tx.onabort=()=>{$('warn').textContent='Storage failed. Download the in-memory backup now.';if(backup){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(backup)],{type:'application/json'}));a.textContent=' Save backup';a.download='strap-backup.json';$('warn').append(a);finish('Storage error',false)}}
+}
+function receive(ev){
+ if(!session)return;
+ const view=ev.target.value,b=new Uint8Array(view.buffer,view.byteOffset,view.byteLength);
+ let p;try{p=parse(b)}catch{return}
+ const t=Date.now();session.rows.push([t,Array.from(b,v=>v.toString(16).padStart(2,'0')).join('')]);
+ points.push({t,hr:p.off?0:p.hr});points=points.slice(-600);
+ $('state').textContent=p.off?'Check skin contact':'Receiving';$('bpm').textContent=p.off||!p.hr?'—':p.hr;
+ $('rr').textContent='Last interval '+(p.ms&&!p.off?Math.round(p.ms)+' ms':'—');
+ $('count').textContent=session.rows.length+' packets';$('status').textContent='Keep this page open while recording.';
+ if(session.rows.length===1||session.rows.length%10===0)persist(false);
+ draw()
+}
+function disconnected(){finish('Bluetooth disconnected.')}
+function finish(reason,save=true){
+ clearInterval(timer);if(session&&save)persist(true);session=null;
+ ch?.removeEventListener('characteristicvaluechanged',receive);
+ device?.removeEventListener('gattserverdisconnected',disconnected);
+ if(device?.gatt.connected)device.gatt.disconnect();
+ ch=null;server=null;device=null;starting=false;
+ $('state').textContent='Disconnected';$('stop').disabled=true;$('connect').disabled=!db;$('status').textContent=reason;
+ $('bpm').textContent='—';$('rr').textContent='Last interval —';$('events').hidden=false
+}
+async function connect(){
+ if(starting||session||!db)return;starting=true;$('connect').disabled=true;
+ try{
+  device=await navigator.bluetooth.requestDevice({filters:[{services:['heart_rate']},{namePrefix:'WHOOP'}],optionalServices:['heart_rate']});
+  $('state').textContent='Connecting';server=await device.gatt.connect();
+  let s=await server.getPrimaryService('heart_rate');ch=await s.getCharacteristic('heart_rate_measurement');
+  session={format:'strap-phone-1',start:Date.now(),rows:[]};points=[];$('events').hidden=true;$('count').textContent='0 packets';
+  ch.addEventListener('characteristicvaluechanged',receive);
+  await ch.startNotifications();device.addEventListener('gattserverdisconnected',disconnected);
+  $('stop').disabled=false;$('state').textContent='Listening';starting=false;
+  timer=setInterval(()=>{let sec=Math.floor((Date.now()-session.start)/1000);$('timer').textContent=Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');
+   if(sec>=7200)return finish('Two-hour limit reached.');
+   if(Date.now()-(points.at(-1)?.t??session.start)>10000){$('state').textContent='No recent signal';$('bpm').textContent='—';$('rr').textContent='Last interval —'}
+   draw()
+  },1000)
+ }catch(e){finish('Could not start. '+e.message)}
+}
+$('connect').onclick=connect;$('connect').disabled=true;$('stop').onclick=()=>finish('Stopped. Export the session below.');
+window.addEventListener('pagehide',()=>{if(session)finish('Page closed.')});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&session)persist(false)});
+draw();
+try{
+ const op=indexedDB.open('strap-pocket',1);
+ op.onupgradeneeded=()=>op.result.createObjectStore('recordings',{keyPath:'start'});
+ op.onsuccess=()=>{db=op.result;list();if(navigator.bluetooth&&window.isSecureContext)$('connect').disabled=false;else $('status').textContent='Web Bluetooth unavailable here. See setup below.'};
+ op.onerror=()=>{$('warn').textContent='Browser storage is required.'}
+}catch{$('warn').textContent='Open in a browser with IndexedDB enabled.'}
+</script></body></html>

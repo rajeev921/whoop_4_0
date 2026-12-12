@@ -1,0 +1,61 @@
+<style>
+#daily{background:white;border:1px solid #d6e1d9;border-radius:20px;margin:0 0 24px;padding:24px 28px}
+#daily [hidden]{display:none!important}#daily h2{font-size:23px;letter-spacing:-.7px;font-weight:600}
+#daily h3{margin:0 0 10px;font:600 16px system-ui}#daily .tags{gap:4px;justify-content:flex-start}
+#daily .tags button[aria-pressed=true],#daily button.affirm{background:#123d37;color:#fff}
+#daily .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:20px 0}
+#daily .tile{min-width:0;background:#f1f6f2;border-radius:12px;padding:14px 16px}
+#daily .tile strong{display:block;font:550 32px/1.3 'Avenir Next',system-ui;letter-spacing:-1px;margin:4px 0}
+#daily .tile:first-child{background:#def4e7}
+#daily .two{display:grid;grid-template-columns:1fr 1fr;gap:26px;margin-top:18px}
+#daily .two>*{min-width:0}#daily .note{font-size:13px;line-height:1.55}
+#daily form{display:flex;flex-wrap:wrap;gap:9px;align-items:end;margin:14px 0}
+#daily label{font-size:13px;display:grid;gap:4px;flex:1;min-width:90px;color:#425b57}
+#daily input,#daily select{border:1px solid #cbd9d0;border-radius:8px;min-width:0;width:100%;padding:8px;font:inherit;color:#132f28;background:white}
+#daily button{font-size:14px;padding:8px 11px}#daily details{margin:16px 0 4px}#daily summary{cursor:pointer;font-weight:570}
+#daily .chart{width:100%;display:block;background:#f6f8f6;border-radius:10px}
+#daily .chart text{font:12px system-ui;fill:#445d56}
+#daily table{border-collapse:collapse;width:100%;font-size:14px}#daily th,#daily td{border-bottom:1px solid #e6ece8;padding:9px 3px;text-align:right}#daily table :first-child{text-align:left}
+#daily .dot{display:inline-block;background:var(--ink);border-radius:4px;width:9px;height:9px;margin-right:5px}
+#daily .orb{display:grid;place-items:center;min-height:188px;position:relative;background:#eff8f4;border-radius:14px}
+#breathDisc{border-radius:50%;width:154px;height:154px;background:#a0e1c3;transform:scale(.62)}
+#breathWord{position:absolute;font-weight:580;color:#153a33}
+#daily .feedback{display:block;margin:10px 0;color:#115e4d}#daily .warning{background:#fff3dc;padding:10px;border-radius:10px}
+@media(max-width:750px){#daily{padding:17px}#daily .two{grid-template-columns:1fr;gap:19px}#daily .tiles{grid-template-columns:repeat(2,1fr)}#daily .tile{padding:10px}#daily .tile strong{font-size:26px}#daily .tags{margin-top:5px}#daily button{font-size:13px}#daily table{font-size:12px}#daily .row.detail b{max-width:52%}}
+</style>
+<section id="daily" hidden aria-label="Daily coaching">
+<div class="row"><div><div class="cap" id="dayStamp">Daily view</div><h2>Today</h2></div><div class="tags" id="coachNav"></div></div>
+<div class="tiles" id="coachScores"></div>
+<div id="coachAlerts" role="status" hidden></div>
+<div id="overviewPane" class="two">
+<div><h3>Vitals</h3><div id="coachVitals"></div></div>
+<div><h3>Last seven days</h3><div id="coachTrend"></div></div>
+</div>
+<div id="sleepPane" class="two" hidden>
+<div><h3>Four-stage estimate</h3><div id="coachNight"></div></div>
+<div><h3>Sleep plan</h3><div id="coachPlan"></div>
+<div data-control>
+<form id="sleepPlan"><label>Goal · min<input id="planGoal" type="number" min="240" max="840" required></label><label>Wake · Berlin<input id="planWake" type="time" required></label><button>Save plan</button></form>
+<details><summary>Silent strap alarm</summary><p class="note">One wake time, within 48 hours. This can replace an existing strap alarm. Keep a backup alarm until you verify vibration.</p>
+<form id="wakeForm"><label style="min-width:190px">Local date and time<input type="datetime-local" id="wakeTime" required></label><button class="affirm">Set alarm</button><button type="button" id="disableAlarm">Disable</button></form><small id="alarmInfo" role="status"></small></details>
+</div></div></div>
+<div id="trainPane" class="two" hidden>
+<div><h3>Heart rate zones</h3><div id="coachZones"></div><div id="coachFitness"></div>
+<form data-control id="hrForm"><label>Measured maximum pulse · bpm<input id="maxHR" type="number" min="80" max="245"></label><button>Save maximum</button></form></div>
+<div><h3>Activity &amp; strength</h3><div id="coachSessions"></div>
+<div data-control><form id="workout">
+<label style="min-width:100%">Activity or exercise<input id="activity" list="catalog" maxlength="60" required placeholder="Search activities or type an exercise"><datalist id="catalog"></datalist></label>
+<label>Minutes<input id="duration" type="number" min="1" max="1440" required></label><label>Effort · 1–10<input id="effort" type="number" min="1" max="10" required></label>
+<label>Sets<input id="sets" type="number" min="1" max="1000"></label><label>Reps / set<input id="reps" type="number" min="1" max="1000"></label><label>Load · kg<input id="weight" type="number" min="0" max="1500" step=".1"></label>
+<button type="button" id="repcounter">Count a set</button><button class="affirm">Log session</button></form>
+<small id="setHint">Optional strength fields go together. Use 0 kg for bodyweight.</small>
+</div></div></div>
+<div id="stressPane" class="two" hidden>
+<div><h3>Physiological stress · 0–3</h3><div id="coachStress"></div></div>
+<div><h3>Guided breathing</h3><div class="orb"><div id="breathDisc"></div><span id="breathWord">Ready</span></div>
+<div class="row" style="margin-top:10px"><button class="affirm" id="breathStart">Start two minutes</button><small id="breathLeft">4 s in · 6 s out</small></div>
+<p class="note">Follow a comfortable pace. Stop if uncomfortable.</p></div></div>
+<div id="weekPane" hidden><div id="coachWeek"></div></div>
+<small class="feedback" role="status" id="coachMsg"></small>
+<small>Local estimates · gaps stay blank · independent of WHOOP scoring · for personal trends</small>
+</section>

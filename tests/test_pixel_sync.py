@@ -1,0 +1,254 @@
+import asyncio
+import base64
+import json
+from pathlib import Path
+import struct
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import archive
+import continuous
+import live
+import monitor
+import ownership
+import pixel_sync as sync
+import protocol as p
+import strap_sim as sim
+
+
+DEVICE = SimpleNamespace(address='synthetic')
+PIN = continuous.identity(DEVICE)
+HR = bytes([22, 72, 0, 4])
+
+
+def pulse(t):
+    return p.frame(struct.pack('<BBIHBBH', 40, 4, t, 3, 74, 1, 827) + bytes(8))
+
+
+def burst(t, version):
+    frame = bytearray(1920 if version == 10 else 1924)
+    frame[:2] = bytes([43, version])
+    struct.pack_into('<I', frame, 7, t)
+    return p.frame(frame)
+
+
+class PixelTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.now = int(time.time())
+        self.start = self.now - 32*86400 + .125
+        (self.base / 'collection-start').write_text(str(self.start))
+        (self.base / 'selected-whoop.sha256').write_text(PIN)
+        self.store = archive.Archive(self.base / 'strap.sqlite', PIN, pinned=True, compact=True)
+        self.addCleanup(self.store.close)
+        self.db = self.store.db
+        ownership.initialize(self.db, self.start)
+        self.store.since = self.start
+        self.handoff = sync.Handoff(self.db)
+
+    def send(self, *rows, mode='off', **kw):
+        request = dict(v=1, mode=mode, source='a'*32, after=0, rows=list(rows))
+        request.update(kw)
+        return sync.sync(self.base, request)
+
+    def row(self, seq, channel='hr', raw=HR, when=None):
+        t = self.now if when is None else when
+        return [seq, int(t*1000), channel, base64.b64encode(raw).decode('ascii')]
+
+    def test_import_persists_frames_and_only_verified_prefix(self):
+        rows = [self.row(1), self.row(2, 'battery', bytes([78])),
+                self.row(3, 'data', pulse(self.now)),
+                self.row(4, 'data', burst(self.now, 10)),
+                self.row(5, 'data', burst(self.now, 11)),
+                self.row(6, 'response', p.frame(bytes([36, 0, 26, 2, 1, 32, 3])))]
+        result = self.send(*rows)
+        self.assertEqual((result['ack'], result['verified'], result['macVerified']), (6, 0, 0))
+        self.assertEqual((result['rows'], result['after'], result['more']), ([], 6, False))
+        self.assertEqual(result['since'], int(self.start * 1000))
+        archived = self.db.execute('SELECT received,t,raw,wave FROM packets ORDER BY id')
+        self.assertEqual(archived.fetchall(), [(r[1]/1000, r[1]/1000,
+                                                base64.b64decode(r[3]), '{}') for r in rows])
+        self.assertEqual(self.send(*rows), result)
+        with self.db:
+            self.db.execute('UPDATE pixel_sources SET verified=3')
+            self.db.execute("INSERT INTO meta VALUES('mac_verified_packet_id','3')")
+            self.db.execute("UPDATE packets SET raw=x'' WHERE id=2")
+        repeated = self.send(*rows)
+        self.assertEqual((repeated['ack'], repeated['verified'], repeated['macVerified']), (6, 3, 3))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 6)
+        with self.assertRaises(ValueError):
+            self.send(self.row(2, 'battery', bytes([77])))
+
+    def test_batch_is_atomic_and_restored_mac_reports_real_prefix(self):
+        self.assertEqual(self.send(self.row(2))['ack'], 0)
+        self.assertEqual(self.send(self.row(1))['ack'], 1)
+        with self.assertRaises(ValueError):
+            self.send(self.row(2), self.row(4))
+        self.db.execute("""CREATE TRIGGER stop_batch BEFORE INSERT ON pixel_packets
+                           WHEN new.seq=3 BEGIN SELECT RAISE(ABORT,'disk error'); END""")
+        with self.assertRaises(sync.sqlite3.Error):
+            self.send(self.row(2), self.row(3), mode='claim')
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 1)
+        self.assertFalse(self.handoff.requested())
+        self.assertEqual(self.send()['ack'], 1)
+        self.assertEqual(self.send(source='b'*32)['ack'], 0)
+
+    def test_rejects_malformed_control_history_and_bad_clocks(self):
+        for row in (self.row(2, 'battery', bytes([101])), self.row(2, 'hr', bytes([16, 65])),
+                    self.row(2, 'data', p.command(26)), self.row(2, 'event', p.command(26)),
+                    self.row(2, 'data', pulse(self.now) + b'0'),
+                    self.row(2, 'data', pulse(self.now)[:-1] + bytes([pulse(self.now)[-1] ^ 1])),
+                    self.row(2, 'data', sim.historical(0, 24)),
+                    self.row(2, 'data', burst(self.now, 12)),
+                    self.row(2, 'response', p.frame(bytes([36, 0, 23, 2, 1, 0, 0]))),
+                    self.row(2, 'response', p.frame(bytes([36, 0, 26, 2, 0, 0, 0]))),
+                    self.row(2, 'response', p.frame(bytes([36, 0, 26, 2, 1, 255, 255]))),
+                    self.row(2, 'data', pulse(int(self.start))),
+                    self.row(2, 'data', pulse(self.now+500)),
+                    self.row(2, when=self.start-.001), self.row(2, when=self.now+500),
+                    [2, self.now*1000, 'hr', '@@@@']):
+            with self.assertRaises(ValueError):
+                self.send(self.row(1), row, mode='claim')
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM packets').fetchone()[0], 0)
+        self.assertFalse(self.handoff.requested())
+
+    def test_request_validation_and_ownership_guard(self):
+        for fields in (dict(mode='other'), dict(source='x'*32), dict(unknown=0),
+                       dict(rows=[self.row(1)]*129), dict(after=-1), dict(after=True),
+                       dict(v=True), dict(after=2**63)):
+            with self.assertRaises(ValueError):
+                self.send(**fields)
+        (self.base / 'collection-start').write_text(str(self.start-1))
+        with self.assertRaises(ValueError):
+            self.send(self.row(1))
+        (self.base / 'collection-start').write_text(str(self.start))
+        (self.base / 'selected-whoop.sha256').write_text('0'*64)
+        with self.assertRaises(ValueError):
+            self.send(self.row(1))
+
+    def test_mac_pull_is_bounded_no_echo_no_double_rr(self):
+        with self.db:
+            self.store.add(p.HR, HR, self.start+1)
+            self.store.add(p.HR, HR, self.now)
+            self.store.add(p.BATTERY, bytes([46]), self.now)
+            for i in range(512):
+                self.store.add(p.HR, HR, self.now-1000+i)
+        page = self.send(self.row(1), self.row(2, 'battery', bytes([45])))
+        self.assertEqual(len(page['rows']), 512)
+        self.assertEqual(page['rows'][:2], [[2, self.now*1000, 72, [1000], None],
+                                             [3, self.now*1000, None, [], 46]])
+        self.assertTrue(page['more'])
+        rest = self.send(after=page['after'])
+        self.assertFalse(rest['more'])
+        self.assertEqual(len(rest['rows']), 2)
+        self.assertEqual(rest['after'], 517)
+        self.assertEqual(monitor.overview(self.db, {}, 300, self.now)['rr']['n'], 1)
+
+    def test_handoff_requires_a_fresh_claim_and_disconnected_mac(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.assertEqual(self.send(mode='standby')['role'], 'wait')
+            self.assertFalse(self.handoff.released())
+            self.assertEqual(self.send(mode='claim')['role'], 'wait')
+            self.assertTrue(self.handoff.requested())
+            self.assertEqual(self.send(mode='claim')['role'], 'wait')
+            self.assertTrue(self.handoff.released())
+            self.assertEqual(self.send(mode='claim')['role'], 'pixel')
+            self.assertEqual(self.send(self.row(1), mode='live')['role'], 'pixel')
+            feed = live.Feed()
+            state = {}
+            self.handoff.stream(feed, state)
+            self.handoff.stream(feed, state)
+            self.assertEqual(feed.seq, 1)
+            self.assertEqual(state['lastPulse'], self.now)
+            clock.return_value += sync.HEARTBEAT_TTL
+            self.assertFalse(self.handoff.released())
+            self.assertEqual(self.send(mode='claim')['role'], 'wait')
+            self.assertTrue(self.handoff.released())
+            self.assertEqual(self.send()['role'], 'mac')
+            self.assertFalse(self.handoff.requested())
+
+    def test_failed_claim_and_history_both_yield_bounded_slots(self):
+        plan = dict(archive_after=True, since=self.start, pending=55, cursor=50)
+        with self.db:
+            self.db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            for attempt, mode in ((sync.ACQUIRE_SECONDS, 'claim'), (sync.HISTORY_INTERVAL, 'live')):
+                self.assertEqual(self.send(mode=mode)['role'], 'wait')
+                self.assertTrue(self.handoff.released())
+                for elapsed in range(10, attempt, 10):
+                    clock.return_value += 10
+                    self.assertEqual(self.send(mode=mode)['role'], 'pixel')
+                clock.return_value += 10
+                self.assertEqual(self.send(mode=mode)['role'], 'mac')
+                self.assertTrue(self.handoff.released())  # GATT stop hasn't completed
+                for elapsed in range(0, sync.MAC_WINDOW, 10):
+                    self.assertEqual(self.send(mode='standby')['role'], 'mac')
+                    self.assertFalse(self.handoff.released())
+                    clock.return_value += 10
+                self.assertEqual(self.send(mode='standby')['role'], 'wait')
+        self.assertEqual(json.loads(self.db.execute(
+            "SELECT v FROM meta WHERE k='history4'").fetchone()[0]), plan)
+
+    def test_session_hands_off_after_stopping_streams(self):
+        client = sim.Strap()
+        status = {}
+        recorder = continuous.Recorder(self.store, PIN, status, handoff=self.handoff)
+
+        async def watch():
+            task = asyncio.create_task(recorder.session(client, DEVICE))
+            try:
+                while not client.raw:
+                    await asyncio.sleep(.01)
+                self.assertTrue(client.is_connected)
+                reply = await asyncio.to_thread(self.send, mode='claim')
+                self.assertEqual(reply['role'], 'wait')
+                await task
+                self.assertFalse(client.raw or client.is_connected or recorder.stop_pending)
+                self.assertEqual(self.send(mode='claim')['role'], 'wait')
+                self.assertTrue(self.handoff.released())
+                self.assertEqual(self.send(mode='claim')['role'], 'pixel')
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        with patch.object(continuous, 'RAW_DELAY', 0), patch(
+                'continuous.shutil.disk_usage', return_value=SimpleNamespace(free=8*continuous.GB)):
+            asyncio.run(asyncio.wait_for(watch(), 6))
+
+    def test_disconnect_failure_delays_grant(self):
+        state = {}
+        recorder = continuous.Recorder(self.store, PIN, state, handoff=self.handoff)
+
+        class Adapter:
+            is_connected = True
+            attempts = 0
+
+            async def disconnect(self):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise OSError()
+                self.is_connected = False
+
+        adapter = recorder.link = Adapter()
+        self.assertEqual(self.send(mode='claim')['role'], 'wait')
+
+        async def watch(delay):
+            reply = self.send(mode='claim')
+            if adapter.attempts == 1:
+                self.assertEqual(reply['role'], 'wait')
+            else:
+                self.assertFalse(adapter.is_connected)
+                self.assertEqual(reply['role'], 'pixel')
+                raise asyncio.CancelledError
+
+        with patch.object(continuous, 'bleak_api', return_value=(None, None)), patch(
+                'asyncio.sleep', watch):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(recorder.run())
+        self.assertEqual(adapter.attempts, 2)

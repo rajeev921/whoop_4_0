@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strap Lab • Sensor monitor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f2;color:#182f33;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1120px;width:92%;margin:auto}header,.row,nav,.logo,.tags{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding:24px 0;border-bottom:1px solid #d5deda}.logo{font-size:20px;letter-spacing:-.7px;font-weight:700;gap:10px}b{font-weight:620}a,button,select{font:inherit;color:inherit;text-decoration:none;cursor:pointer}nav a{font-size:14px;font-weight:550;padding:7px 12px;border-radius:8px}nav a:hover,button:hover{background:#d4ede1}h1,h2,p{margin:0}h1{font-size:clamp(30px,4vw,48px);font-weight:560;letter-spacing:-1.6px;line-height:1.2;margin:5px 0 7px}h2{font-size:19px;letter-spacing:-.5px;font-weight:620}small,.sub,footer{font-size:13px;color:#52666b}.intro{margin:30px 0 24px}.cap{font:600 11px/1.6 ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.5px;color:#397568}.pill{display:inline-flex;align-items:center;gap:8px;border-radius:30px;background:#dfe7e5;padding:7px 13px;font-size:13px;font-weight:600}.pill:before{content:'';border-radius:100%;width:8px;height:8px;background:currentColor}.ok{color:#10694b;background:#d7f0e2}.grid{display:grid;grid-template-columns:1.5fr 1fr;gap:16px;margin:16px 0}.box,.hero{border-radius:19px;background:white;border:1px solid #dde4de;padding:24px;min-width:0}.hero{background:#103638;color:#effbf5;border:0;padding:27px 29px}.hero .sub,.hero small{color:#bdd2ca}.hero h2{color:#d5eee3}.hero strong{display:inline-block;font-size:55px;letter-spacing:-2.6px;line-height:1.15;font-weight:510;margin-right:8px}.hero svg{width:100%;display:block;overflow:visible}.chart{margin:17px 0 6px;min-height:120px}.tags{justify-content:flex-start;gap:6px}button,select{padding:7px 12px;background:white;color:#1c383b;border-radius:9px;font-size:13px;font-weight:600;border:1px solid #dce5e2}button.active{background:#19504b;color:white;border-color:#19504b}.big{font-size:31px;letter-spacing:-1px;margin:5px 0;font-weight:560}.detail{border-top:1px solid #ecf0ec;padding:11px 0;gap:14px}.detail:last-child{padding-bottom:0}.detail span{font-size:14px}.detail b{font-size:14px;text-align:right}.muted{color:#607776}.bar{height:10px;background:#e6eeea;border-radius:20px;overflow:hidden;display:flex;margin:14px 0}.bar span{display:block;background:#19826b}.bar span+span{background:#e8bc78}.bar span+span+span{background:#738eab}.note{font-size:14px;color:#455f62;margin:12px 0 0}.notice{padding:14px 17px;border-radius:10px;background:#fff0d6;color:#604513;font-size:14px;margin:12px 0}footer{margin:25px 0 35px}.hide,[hidden]{display:none!important}.group{margin:15px 0 0}.label{margin-top:8px}.scale{height:4px;background:#3e6260;border-radius:10px;margin:24px 0 12px;position:relative}.scale span{display:block;position:absolute;top:-2px;height:8px;background:#93e5c4;border-radius:4px}.scale i{position:absolute;height:22px;width:4px;top:-9px;background:#fff;border-radius:4px}.range{padding:8px 0 20px}.range+.range{border-top:1px solid #456463;padding-top:22px}.range b{font-size:20px;font-weight:500;letter-spacing:-.4px}.legend{display:flex;gap:20px;flex-wrap:wrap;font-size:13px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}.sep{margin:20px 0 12px}.hero .tags button{color:#d7ece3;border:1px solid #50716b;background:transparent}.hero .tags button.active{background:#aff2ce;color:#103638;border-color:transparent}.hero .tags button:hover{border-color:#aff2ce}.hero .row{align-items:flex-end}.empty{padding:44px 0;color:#d4e4df}
+@media(max-width:720px){.grid{grid-template-columns:1fr}.box,.hero{padding:19px}.intro{margin:20px 0}h1{letter-spacing:-1px}nav{gap:4px}nav a{padding:4px 5px}header{padding:18px 0}.hero strong{font-size:42px}.range b{font-size:16px}.tags{gap:5px}.tags button{padding:7px 9px}}
+.console{background:#0b302f;color:#eafff6;border-radius:20px;margin:0 0 24px;padding:24px 28px;display:grid;grid-template-columns:1fr 1.15fr 1.15fr;gap:26px}
+.console article{min-width:0}.console article+article{border-left:1px solid #335451;padding-left:24px}
+.console .cap{color:#98e9c2}.console small{display:block;color:#b8cfc8;line-height:1.55}.console strong{font:500 66px/1.2 'Avenir Next','Helvetica Neue',sans-serif;letter-spacing:-3px;margin-right:8px}.console b{font:500 15px/1.5 ui-monospace,monospace}.trace{height:92px;display:flex;align-items:center;color:#abc6be;font-size:13px}.trace svg{width:100%;height:84px}.console button{background:transparent;color:#def5ed;padding:3px 8px;border-color:#587771}.console .cap{font-size:11px}.row .cap{flex:1}
+#pulseState{color:#ffe0a2}.charge{height:8px;border-radius:8px;background:#e6eeea;margin:8px 0 16px;overflow:hidden}.charge i{display:block;height:100%;background:#16745f}.warning{color:#995315}.intro h1,.big{font-family:'Avenir Next','Helvetica Neue',sans-serif}#downloadMsg{max-width:540px}
+@media(max-width:850px){.console{grid-template-columns:1fr 1fr}.console article:first-child{grid-column:1/-1}.console article:nth-child(2){border:0;padding:0}}
+@media(max-width:580px){.console{grid-template-columns:1fr;gap:16px;padding:20px}.console article+article{border-left:0;border-top:1px solid #335451;padding:16px 0 0}.trace{height:78px}#nav{gap:7px}.intro h1{font-size:32px}.row.detail{gap:6px}.detail b{max-width:65%;overflow-wrap:anywhere}}
+.matrix{margin:16px 0}.lane{display:grid;grid-template-columns:92px repeat(30,minmax(0,1fr));align-items:center;gap:3px;margin-top:8px;font-size:13px;font-weight:550}
+.lane i{display:block;height:16px;background:#edf1ef;border-radius:3px}
+.lane i.present{background:#22836e}.lane i.focus{outline:2px solid #163b36;outline-offset:1px}
+#position{width:calc(100% - 95px);margin:12px 0 0 95px;accent-color:#196655;cursor:pointer}
+#slice{font:500 13px/1.6 ui-monospace,monospace;margin:12px 0 0}
+@media(max-width:600px){.lane{grid-template-columns:68px repeat(30,minmax(0,1fr));gap:1px;font-size:12px}.lane i{border-radius:1px}#position{width:calc(100% - 69px);margin-left:69px}}
+.epochs{height:28px;display:flex;align-items:stretch;background:#edf1ef;border-radius:6px;overflow:hidden;margin:17px 0 10px}.epochs span{display:block}
+#night .legend{gap:12px}#night small{display:block;margin-top:12px}
+#retained{margin:16px 0}#retained select{min-height:44px}#retainedRows{margin-top:16px}
+#retainedRows .detail b{font-weight:550}#retainedRows .detail span{font-weight:620}
+@media(max-width:580px){#retainedRows .detail{display:grid;gap:3px}#retainedRows .detail b{max-width:100%;text-align:left}}
+</style></head>
+<body><main><header><div class="logo"><svg width="35" height="35" viewBox="0 0 36 36"><rect width="36" height="36" rx="11" fill="#103638"/><path d="M5 19H11L15 9L20 27L24 15L27 19H31" stroke="#a9f5d5" stroke-width="2.6" fill="none" stroke-linejoin="round"/></svg>Strap Lab</div>
+<nav id="nav" hidden><a href="/">Signal explorer ↗</a><a href="/patterns">Personal patterns ↗</a><button id="save">Readings CSV</button><button id="waves" title="Raw counts from the last hour of this window">Waveforms CSV</button><button id="portable">Phone snapshot ↓</button></nav><small id="type">Personal recording</small></header>
+<div class="intro row"><div><div class="cap" id="model">Local sensor archive</div><h1 id="heading">Sensor monitor</h1><p class="sub" id="time">Opening local archive…</p></div><div id="status" class="pill">Opening</div></div>
+<div class="notice" id="error" hidden></div>
+<p id="downloadMsg" class="sub" hidden></p>
+<section class="console" id="console" hidden>
+<article><div class="cap" id="scopeTitle">Live pulse</div><div><strong id="pulseNow">—</strong>bpm</div><small id="pulseState">Waiting for pulse</small><small id="beats"></small><small id="coverage"></small></article>
+<article><div class="row"><div class="cap">Wrist motion</div><button id="axis" aria-label="Switch motion axis">AX ↻</button></div><div class="trace" id="imu">No motion burst yet</div><small id="imuLabel">Accelerometer · gyroscope</small></article>
+<article><div class="row"><div class="cap">Optical channels</div><button id="lane" aria-label="Switch optical channel" hidden>A ↻</button></div><div class="trace" id="light">No optical burst yet</div><small id="lightLabel">Raw counts · uncalibrated</small></article>
+</section>
+<!--DAILY-->
+<div id="controls" class="row" hidden><div class="tags" id="windows"></div><small id="stamp"></small></div>
+<div class="grid">
+<section class="hero"><div id="tabs" class="tags"></div><div id="primary"></div></section>
+<section class="box"><div class="cap">Power</div><h2 class="label">Battery observations</h2><div id="battery"></div></section>
+</div>
+<section class="box matrix" id="matrix" hidden>
+<div class="row"><div><div class="cap">Last hour · two minutes per column</div><h2>Which signals arrived together?</h2></div><small id="overlap"></small></div>
+<div id="tracks"></div><input id="position" aria-label="Inspect a two-minute interval" type="range" min="0" max="29" value="29">
+<p id="slice"></p><small>Green means at least one observation. Move the slider to inspect a window. Shared windows do not establish synchronized sampling.</small>
+</section>
+<div class="grid" id="research" hidden><section class="box"><div class="cap">Overnight · experimental</div><h2 class="label">Sleep stages</h2><div id="night"></div></section>
+<section class="box"><div class="cap">Device clock · last 2 minutes</div><h2 class="label">Sensor coverage</h2><div id="pairs"></div></section></div>
+<section class="box" id="retained" hidden>
+<div class="row"><div><div class="cap">30+ days ago · Berlin time</div><h2>Daily archive</h2></div>
+<select id="retainedDate" aria-label="Choose an archived date"></select></div>
+<div id="retainedRows"></div>
+<p class="note">Up to seven recent archived dates. A day can be partial. Each stream has its own count and average because their readings can overlap.</p>
+</section>
+<div class="grid"><section class="box"><div class="cap">Coverage</div><h2 class="label">Packet inventory</h2><div id="inventory"></div></section>
+<section class="box"><div class="cap">Connection</div><h2 class="label">Device &amp; streams</h2><div id="device"></div></section></div>
+<footer>Times use the Mac clock. Measurements are for personal exploration. Gaps are left visible. *Motion scales are experimental. The live preview can precede disk commit.</footer></main>
+<script>
+'use strict';
+const portableData=/*PORTABLE*/null;
+const review=/*REVIEW*/null;
+const el=id=>document.getElementById(id);
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const detail=(a,b)=>'<div class="row detail"><span>'+esc(a)+'</span><b>'+esc(b)+'</b></div>';
+const note=t=>'<p class="note">'+esc(t)+'</p>';
+const number=x=>x==null?'—':Number(x).toLocaleString('en-GB',{maximumFractionDigits:1});
+const dt=t=>t?new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'No packets yet';
+let span=3600,key='hr',data,token,busy=false;
+const metrics={hr:['Heart rate','bpm'],rr:['Beat intervals','ms'],battery:['Battery','%']};
+function showRetained(days){
+ const panel=el('retained'),select=el('retainedDate'),rows=el('retainedRows');
+ panel.hidden=!Array.isArray(days)||!days.length;
+ if(panel.hidden)return;
+ const dates=days.map(day=>day.date).join(',');
+ if(select.dataset.dates!==dates){
+  const previous=select.value;
+  select.replaceChildren();
+  for(const day of days){
+   const option=document.createElement('option');
+   option.value=option.textContent=day.date;
+   select.append(option);
+  }
+  if(days.some(day=>day.date===previous))select.value=previous;
+  select.dataset.dates=dates;
+ }
+ select.onchange=()=>{
+  const day=days[select.selectedIndex];
+  rows.innerHTML=day.streams.map(s=>detail(s.source,number(s.records)+(s.records===1?' packet':' packets')+
+   (s.readings>0&&Number.isFinite(s.mean)?' · '+number(s.mean)+' bpm mean from '+number(s.readings)+(s.readings===1?' reading':' readings'):''))).join('');
+ };
+ select.onchange();
+}
+function inventory(counts){
+ const total=Object.values(counts).reduce((a,b)=>a+b,0), parts=[['Pulse',counts.standard||0,'#19826b'],['Battery',counts.battery||0,'#e8bc78'],['Other',total-(counts.standard||0)-(counts.battery||0),'#738eab']];
+ el('inventory').innerHTML='<div class="big">'+number(total)+' packets</div><div class="bar">'+parts.map(([k,n])=>'<span style="width:'+n*100/(total||1)+'%"></span>').join('')+'</div><div class="legend">'+parts.map(([k,n,c])=>'<span><i style="background:'+c+'"></i>'+k+' '+number(n)+'</span>').join('')+'</div><div class="sep"></div>'+detail('Motion bursts',counts.motion||0)+detail('Optical bursts',counts.optical||0)+detail('Strap events',counts.event||0);
+}
+function range(name,f,unit){
+ const m=100*(f.median-f.lo)/(f.hi-f.lo||1);
+ return '<div class="range"><div class="row"><b>'+name+'</b><span>'+number(f.count)+' values</span></div><div class="scale"><span style="width:100%"></span><i style="left:'+m+'%"></i></div><div class="row"><small>'+number(f.lo)+'</small><b>'+number(f.median)+' '+unit+'</b><small>'+number(f.hi)+'</small></div></div>';
+}
+function snapshot(d){
+ el('heading').textContent='First recording';
+ el('model').textContent=d.model;
+ el('time').textContent='Local capture · '+d.records+' trace records · '+d.bytes+' bytes';
+ el('status').textContent='Pulse received';el('status').classList.add('ok');
+ const f=Object.fromEntries(d.fields.map(x=>[x.key,x]));
+ el('primary').innerHTML=range('Heart rate',f.hr,'bpm')+range('Beat intervals',f.rr,'ms')+'<p class="sub">Each line runs from minimum to maximum. The white mark is the median. Beat timing is too sparse and variable for a reliable HRV estimate.</p>';
+ el('battery').innerHTML='<div class="big">'+f.battery.lo+'–'+f.battery.hi+'%</div>'+detail('Level reports',f.battery.count)+detail('Median',f.battery.median+'%')+detail('Charging direction','Unknown')+note('The uploaded summary has no sample order. These levels cannot establish whether the pack charged the strap or how long it holds a charge.');
+ inventory(d.kinds);
+ el('inventory').innerHTML+=detail('Pulse packets without a nonzero value',d.kinds.standard-f.hr.count);
+ el('device').innerHTML='<div class="group">'+detail('Subscribed channels',d.subscribed.length)+detail('Decoding errors',Object.keys(d.errors).length)+detail('Firmware','Unavailable')+'</div>'+note('The Bluetooth service indicates a 4.0-generation strap. No motion or optical bursts were recorded in this run. Those channels remain untested.');
+}
+function draw(){
+ showRetained(data.retained);
+ const s=data[key], [title,unit]=metrics[key],host=el('primary');
+ [...el('tabs').children].forEach(b=>b.classList.toggle('active',b.dataset.key===key));
+ if(!s.n){host.innerHTML='<div class="empty">No '+title.toLowerCase()+' received in this window.</div>';return}
+ let t0=data.start,t1=data.end, points=s.points,lo=s.low,hi=s.high;
+ const first=points[0][0],last=points.at(-1)[0],step=key==='battery'?420:5;
+ if(first===last){t0=first-1;t1=last+1}else{t0=first;t1=last}
+ let pad=Math.max(2,(hi-lo)*.15);lo=Math.max(0,lo-pad);hi=hi+pad;
+ const w=Math.max(275,host.clientWidth),h=176,l=42,r=w-9,x=t=>l+(r-l)*(t-t0)/(t1-t0),y=v=>12+(h-26)*(hi-v)/(hi-lo);
+ let paths='',dots='',axis='',prev=null;
+ for(let i=0;i<4;i++){let v=lo+(hi-lo)*i/3;axis+='<path d="M'+l+' '+y(v)+'H'+r+'" stroke="#34595a"/><text x="0" y="'+(y(v)+4)+'" fill="#c6d9d4" font-size="11">'+number(v)+'</text>'}
+ for(const [t,v,missing] of points){
+  const gap=prev==null||(missing??(t-prev>step));
+  if(key!=='rr')paths+=(gap?'M':key==='battery'?'H'+x(t)+'V':'L')+(!gap&&key==='battery'?y(v):x(t)+' '+y(v));
+  if(gap||key==='rr'||points.length<100)dots+='<circle cx="'+x(t)+'" cy="'+y(v)+'" r="2" fill="#adf6cf"/>';
+  prev=t;
+ }
+ host.innerHTML='<div class="row sep"><div><strong>'+number(s.median)+'</strong>'+unit+' median</div><small>'+number(s.low)+' – '+number(s.high)+' '+unit+'</small></div><div class="chart"><svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+title+' over time">'+axis+'<path d="'+paths+'" fill="none" stroke="#93e5c4" stroke-width="2" stroke-linejoin="round"/>'+dots+'</svg><div class="row"><small>'+dt(first)+'</small><small>'+dt(last)+'</small></div></div><small>'+number(s.n)+(key==='hr'?' seconds with pulse':' values')+' · '+(s.n>points.length?'Reduced for display':'Recorded values')+'</small>';
+}
+function show(d){
+ data=d;const st=d.state,bt=d.trend;
+ el('status').textContent=d.demo?'Simulation':st.state;
+ el('status').classList.toggle('ok',st.state==='Connected');
+ el('model').textContent=st.model||'Selected strap';
+ el('time').textContent='Last packet · '+dt(d.latest);
+ el('stamp').textContent=d.now-d.end>60?'Showing last recorded window':'Updated '+dt(d.now);
+ el('error').hidden=!st.error;el('error').textContent=st.error||'';
+ inventory(d.counts);
+ el('inventory').innerHTML+=detail('Pulse gaps over 5 seconds',d.gaps)+detail('Zero-value HR packets',d.zero);
+ el('battery').innerHTML=bt.samples?'<div class="big">'+bt.level+'%</div><small>Last reading · '+dt(bt.end)+'</small><div class="group">'+detail('Latest trend',bt.direction)+detail('Change',number(bt.delta)+' points')+detail('Readings in trend',bt.samples)+detail('Points per hour',number(bt.per_hour))+'</div>'+note('The rate needs at least one hour, six readings and a two-point change in one direction. A change in level alone does not measure capacity.'):note('Waiting for the first battery report.');
+ if(d.power)showPower(d);
+ if(d.evidence)showEvidence(d);
+ if(portableData){
+  el('device').parentElement.hidden=true;
+  el('inventory').parentElement.parentElement.style.gridTemplateColumns='1fr';
+ }
+ el('device').innerHTML='<div class="group">'+detail('High-rate capture',st.raw||'Waiting')+detail('Queue peak',number(st.peakQueue)+' / 4,096')+detail('Charge source',st.powerSource||'Waiting')+detail('Subscriptions',st.channels?.length||0)+detail('Connections this run',st.connections||0)+detail('Dropped chunks',st.drops||0)+detail('Parser errors',st.invalid||0)+detail('Pulse channel',st.pulseTransport||'Bluetooth')+detail('Firmware',st.firmware||st.device_firmware||'Not exposed')+detail('History',st.historyStatus||'Off')+(st.historyProgress?detail('Earlier records acknowledged',number(st.historyProgress.cleared))+detail('New history acknowledged',number(st.historyProgress.backedUp||0)):'')+(st.strapStorage?detail('Strap history capacity',number(st.strapStorage.pages)+' pages')+
+  detail('Pending at last range check',number(st.strapStorage.outstanding)+' pages · '+dt(st.strapStorage.checked)):'')+detail('Free space on Mac',st.freeGiB==null?'—':st.freeGiB+' GiB')+'</div>';
+ if(d.backup){
+  const b=d.backup;
+  const delay=d.now-b.snapshot>3600?' · delayed':'';
+  el('device').innerHTML+='<div class="group">'+detail('Verified Drive snapshot',dt(b.snapshot)+delay)+
+   (b.lastSync?detail('Last Pixel sync',dt(b.lastSync))+detail('Pixel frames verified on Drive',number(b.verified)+' / '+number(b.received)):'')+'</div>';
+ }
+ draw();
+}
+async function load(){
+ if(busy)return; busy=true;
+ const want=span;
+ try{
+  const res=await fetch('/api/monitor?span='+want,{headers:{Authorization:'Bearer '+token}});
+  if(!res.ok)throw Error('Local archive unavailable. Reopen using start.sh.');
+  const d=await res.json(); if(want===span){show(d);initLanes(d);if(d.state.station&&!streamStarted){streamStarted=true;stream();signalMap();setInterval(signalMap,30000)}}
+ }catch(e){el('status').textContent='Offline';el('status').classList.remove('ok');el('error').textContent='Collector unreachable. Displayed readings may be old.';el('error').hidden=false}
+ finally{busy=false;if(want!==span)load()}
+}
+let mapBusy=false, mapTime=0;
+async function signalMap(){
+ if(mapBusy||Date.now()-mapTime<30000||document.hidden)return;
+ mapBusy=true;
+ try{
+  const end=Math.floor(Date.now()/1000), start=end-3600;
+  const r=await fetch('/api/series?source=live&start='+start+'&end='+end,{headers:{Authorization:'Bearer '+token}});
+  if(!r.ok){el('matrix').hidden=true;return}
+  const {series}=await r.json();
+  const lines=[['Pulse','hr'],['RR','rr'],['Motion','ax'],['Optical','ppg_span'],['Events','event']];
+  const cells=lines.map(([,key])=>{
+   const counts=Array(30).fill(0);
+   for(const [stamp,,,,n] of series[key]||[])counts[Math.min(29,Math.floor((stamp-start)/120))]+=n;
+   return counts;
+  });
+  const shared=cells[0].filter((n,i)=>n&&cells[2][i]&&cells[3][i]).length;
+  el('overlap').textContent=shared+' / 30 windows with pulse, motion and optical data';
+  el('tracks').innerHTML=lines.map(([label],k)=>'<div class="lane"><span>'+label+'</span>'+cells[k].map((n,i)=>'<i data-column="'+i+'" class="'+(n?'present':'')+'"></i>').join('')+'</div>').join('');
+  const input=el('position');
+  function select(){
+   const i=+input.value,t=start+i*120;
+   el('tracks').querySelectorAll('i').forEach(cell=>cell.classList.toggle('focus',+cell.dataset.column===i));
+   el('slice').textContent=dt(t)+' – '+dt(t+120)+' · '+lines.map(([label],j)=>label+' '+cells[j][i]).join(' · ');
+  }
+  input.oninput=select;
+  el('tracks').onclick=e=>{if(e.target.dataset.column!=null){input.value=e.target.dataset.column;select()}};
+  select();el('matrix').hidden=false;mapTime=Date.now();
+ }catch{el('matrix').hidden=true}finally{mapBusy=false}
+}
+let cursor=-1, streamStarted=false, pulse=null, beat=null, imu=null, light=null, axisIndex=0, missed=0;
+const axes=['ax','ay','az','wx','wy','wz'];
+function showPower(d){
+ const p=d.power,t=d.trend,e=p.event;
+ if(!t.samples)return;
+ const charge=p.charging==null?'Unknown':p.charging?'Charging':'Unplugged';
+ const rate=p.discharge==null?'Pending discharge data':number(p.discharge)+' points / h';
+ el('battery').innerHTML='<div class="big">'+number(t.level)+'% <small>'+esc(p.source)+(p.stale?' · stale':'')+'</small></div>'+
+ '<div class="charge"><i style="width:'+t.level+'%"></i></div>'+
+ detail('Last report',dt(t.end))+detail('Charge state',charge)+
+ (e?detail('Last event voltage',number(e.voltage_mv)+' mV · '+dt(e.t)):'')+
+ (p.standard?detail('Bluetooth level',number(p.standard[1])+'% · '+dt(p.standard[0])):'')+
+ (p.conflict?'<p class="note warning">Sources disagree. Using the strap reading.</p>':'')+
+ detail('Current segment',number(t.delta)+' points · '+number(t.hours*60)+' min')+
+ detail('Rate',t.per_hour==null?'Collecting data':number(t.per_hour)+' points / h')+
+ detail('Discharge check',rate)+note('Health unknown. A discharge check needs at least four continuous hours and five percentage points of loss. Charge readings alone cannot measure capacity.')
+}
+function showEvidence(d){
+ const e=d.evidence,p=e.pairs,n=e.sleep,thermal=e.thermal;
+ el('research').hidden=false;
+ el('pairs').innerHTML=detail('Clock-matched pairs',number(p.paired))+
+  detail('Motion · per axis',p.motionHz?number(p.motionHz)+' Hz':'Gathering frames')+
+  detail('Optical · each of four lanes',p.opticalHz?number(p.opticalHz)+' Hz':'Gathering frames')+
+  detail('Pair discontinuities',number(p.gaps))+
+  detail('Temperature · selected window',thermal.samples?thermal.lo+'–'+thermal.hi+' counts':'No raw readings')+
+  detail('Red / IR candidate pairs',number(e.redIr))+
+  note('Channel assignments are experimental. Calibrated oxygen saturation and skin temperature are unavailable.');
+ if(e.runtime)el('battery').innerHTML+=detail('Estimated time left',number(e.runtime.remainingHours)+' h')+
+  detail('Full discharge at this rate',number(e.runtime.fullHours)+' h');
+ const stages=n?.stages||[], colors={NREM:'#216956',REM:'#7084af',WAKE:'#d49b4d'};
+ if(!stages.length){
+  el('night').innerHTML=note(d.state.sleepStatus?.startsWith('Unavailable')?d.state.sleepStatus:'Waiting for a continuous 30-minute stretch of usable beat intervals between 20:00 and noon, Berlin time.')+
+   (n?detail('Longest stretch',number(n.seconds/60)+' min')+detail('Last check',dt(n.checked)):'')+
+   note('The local model estimates wake, REM and non-REM every 30 seconds. It leaves gaps unclassified.');
+  return;
+ }
+ const start=stages[0][0],end=stages.at(-1)[1],totals={NREM:0,REM:0,WAKE:0};
+ let pos=start,bar='';
+ for(const [a,b,label] of stages){
+  if(!Object.hasOwn(colors,label))continue;
+  totals[label]+=(b-a)/60;
+  bar+='<span title="'+label+' · '+esc(dt(a))+'" style="margin-left:'+100*(a-pos)/(end-start)+'%;width:'+100*(b-a)/(end-start)+'%;background:'+colors[label]+'"></span>';
+  pos=b;
+ }
+ el('night').innerHTML='<div class="big">'+number(totals.NREM+totals.REM)+' min <small>Estimated asleep in this segment</small></div>'+
+  '<div class="epochs" role="img" aria-label="Estimated sleep stage timeline">'+bar+'</div><div class="legend">'+
+  Object.keys(colors).map(k=>'<span><i style="background:'+colors[k]+'"></i>'+k+' '+number(totals[k])+' min</span>').join('')+'</div>'+
+  detail('Segment',dt(start)+' – '+dt(end))+detail('RR source',n.source)+
+  note('SleepECG · experimental transfer from ECG to wrist pulse intervals. Only the longest continuous overnight segment is scored.');
+}
+let lightIndex=0;
+function cycleLight(){lightIndex=(lightIndex+1)%4;lanes()}
+el('lane').onclick=cycleLight;
+function paintTrace(id,arr,col){
+ if(!arr?.length)return;
+ const lo=Math.min(...arr),hi=Math.max(...arr),y=v=>hi===lo?42:78-(v-lo)*72/(hi-lo);
+ const line=arr.map((v,i)=>(i?'L':'M')+(320*i/(arr.length-1)).toFixed(2)+' '+y(v).toFixed(2)).join('');
+ el(id).innerHTML='<svg viewBox="0 0 320 84" preserveAspectRatio="none" role="img" aria-label="Latest recorded burst"><path stroke="#335451" d="M0 10H320M0 42H320M0 74H320"/><path fill="none" stroke="'+col+'" stroke-width="1.5" vector-effect="non-scaling-stroke" d="'+line+'"/></svg>';
+}
+function lanes(){
+ const k=axes[axisIndex];
+ if(imu){
+  const a=imu.wave[k];paintTrace('imu',a,'#9cebc3');
+  if(a?.length)el('imuLabel').textContent=a.length+' positions · '+(Math.max(...a)-Math.min(...a)).toFixed(3)+(k[0]==='a'?' g':' °/s')+' span* · '+dt(imu.t);
+ }
+ if(light){
+  const key='ABCD'[lightIndex],multi=!!light.wave.A;
+  el('lane').hidden=!multi;el('lane').textContent=key+' ↻';
+  const a=multi?light.wave[key]:light.wave.ppg;
+  if(a?.length){
+   paintTrace('light',a,'#ffcb83');
+   el('lightLabel').textContent=a.length+' positions · '+new Set(a).size+' distinct counts · '+dt(light.t);
+  }else{
+   el('light').textContent='No samples in this burst';
+   el('lightLabel').textContent=(multi?'Channel '+key+' · ':'')+dt(light.t);
+  }
+ }
+}
+function cycleAxis(){axisIndex=(axisIndex+1)%axes.length;el('axis').textContent=axes[axisIndex].toUpperCase()+' ↻';lanes()}
+function currentPulse(){
+ const fresh=pulse&&(portableData||Date.now()/1000-pulse.t<6);
+ el('pulseNow').textContent=fresh?pulse.v:'—';
+ el('pulseState').textContent=pulse?(fresh?'':'Last '+pulse.v+' bpm · ')+dt(pulse.t):'Waiting for pulse';
+ el('beats').textContent=beat?'Last RR · '+number(beat.v)+' ms · '+dt(beat.t):'No beat intervals yet';
+}
+function initLanes(d){
+ el('console').hidden=false;
+ for(const [s,k] of [[d.hr,'hr'],[d.rr,'rr']]){
+  const point=s.points.at(-1);
+  if(!point)continue;
+  const [t,v]=point;
+  if(k==='hr'&&(!pulse||t>pulse.t))pulse={t,v,rank:0};
+  if(k==='rr'&&(!beat||t>beat.t))beat={t,v};
+ }
+ if(d.motion&&(!imu||imu.t<d.motion.t))imu=d.motion;
+ if(d.optical&&(!light||light.t<d.optical.t))light=d.optical;
+ if(d.check)el('coverage').textContent=d.check.seconds+' / 120 usable seconds · '+d.check.off+' flagged off wrist';
+ currentPulse();lanes()
+}
+async function stream(){
+ for(;;){
+  if(document.hidden){await new Promise(r=>setTimeout(r,1500));continue}
+  try{
+   const r=await fetch('/api/live?after='+cursor,{headers:{Authorization:'Bearer '+token}});
+   if(!r.ok){if([401,404].includes(r.status))return;throw Error()}
+   const d=await r.json();cursor=d.seq;missed+=d.missed;
+   if(missed)el('scopeTitle').textContent='Live pulse · '+missed+' preview packets missed';
+   for(const row of d.rows){
+    const v=row.values,t=row.t, rank=({standard:3,realtime:2,motion:1})[row.kind]||0;
+    if(v.hr&&v.contact!==0&&(!pulse||Math.floor(t)>Math.floor(pulse.t)||(Math.floor(t)===Math.floor(pulse.t)&&rank>=pulse.rank)))pulse={t,v:v.hr,rank};
+    if(v.rr?.length&&v.contact!==0&&(!beat||t>=beat.t))beat={t,v:v.rr.at(-1)};
+    if(row.kind==='motion'&&(!imu||t>imu.t)){
+     imu=row;
+     if(window.setMotion)window.setMotion(row);
+    }
+    if(row.kind==='optical'&&(!light||t>light.t))light=row;
+   }
+   currentPulse();if(d.rows.some(r=>r.wave))lanes();
+  }catch{await new Promise(r=>setTimeout(r,2000))}
+ }
+}
+async function downloadSnapshot(){
+ const msg=el('downloadMsg');msg.hidden=false;msg.textContent='Preparing private report…';
+ try{
+  const r=await fetch('/api/portable?span='+span,{headers:{Authorization:'Bearer '+token}});
+  if(!r.ok)throw Error();
+  const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='Strap-Lab-private.html';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+  msg.textContent='Saved a private offline report. Transfer it locally to your phone and open in a browser. It contains health data.'
+ }catch{msg.textContent='Report unavailable. Check the local recorder.'}
+}
+
+if(portableData){
+ el('type').textContent='Offline snapshot';
+ el('heading').textContent='Sensor report';
+ el('scopeTitle').textContent='Last recorded pulse';
+ show(portableData);
+ el('status').textContent='Snapshot';
+ el('stamp').textContent='Saved '+dt(portableData.now);
+ el('console').hidden=false;
+ initLanes(portableData);
+ el('axis').onclick=cycleAxis;
+ for(const [k,[name]] of Object.entries(metrics)){
+  const b=document.createElement('button');b.textContent=name;b.dataset.key=k;b.onclick=()=>{key=k;draw()};el('tabs').append(b)
+ }
+ draw()
+}else if(review){snapshot(review)}else{
+ el('nav').hidden=el('controls').hidden=false;el('type').hidden=true;
+ token=location.hash.slice(1)||sessionStorage.getItem('key');
+ if(token){sessionStorage.setItem('key',token);history.replaceState(null,'',location.pathname)}
+ for(const a of document.querySelectorAll('nav a'))a.href+='#'+token;
+ for(const [k,[name]] of Object.entries(metrics)){
+  let b=document.createElement('button');b.textContent=name;b.dataset.key=k;b.onclick=()=>{key=k;if(data)draw()};el('tabs').append(b)
+ }
+ for(const [n,title] of [[300,'5m'],[3600,'1h'],[21600,'6h'],[86400,'24h'],[604800,'7d']]){
+  let b=document.createElement('button');b.textContent=title;b.classList.toggle('active',span===n);
+  b.onclick=()=>{span=n;for(let el of b.parentElement.children)el.classList.toggle('active',el===b);load()};el('windows').append(b)
+ }
+ async function exportFile(waves){
+  const button=el(waves?'waves':'save');
+  if(!data||button.disabled)return;
+  button.disabled=true;
+  const start=waves?Math.max(data.start,data.end-3600):data.start;
+  const msg=el('downloadMsg');msg.hidden=false;
+  msg.textContent=waves?'Preparing up to one hour of raw samples…':'Preparing readings…';
+  try{
+   const r=await fetch('/api/'+(waves?'waves':'export')+'?start='+start+'&end='+data.end,{headers:{Authorization:'Bearer '+token}});
+   if(!r.ok)throw Error();
+   const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());
+   a.download=waves?'strap-waveforms.csv':'strap-readings.csv';a.click();
+   setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+   msg.textContent=waves?'Waveform export covers up to one hour of recognized packets. Values are uncalibrated counts.':'Readings exported for the selected window.'
+  }catch{msg.textContent='Export unavailable. Check the recorder.'}
+  finally{button.disabled=false}
+ }
+ el('save').onclick=()=>exportFile(false);
+ el('waves').onclick=()=>exportFile(true);
+ window.addEventListener('resize',()=>{if(data)draw()});
+ el('axis').onclick=cycleAxis;
+ el('portable').onclick=downloadSnapshot;
+ setInterval(currentPulse,1000);
+ load();setInterval(()=>{if(!document.hidden&&span<=21600)load()},5000);
+ setInterval(()=>{if(!document.hidden&&span>21600)load()},120000);
+}
+</script><!--DAILY_SCRIPT--></body></html>
