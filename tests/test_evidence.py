@@ -112,7 +112,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual([r[6:9] for r in rows], [['C', 50, -1317], ['D', 50, -1517]])
         self.assertEqual(evidence.paired(db, 1700000001)['optical'], 0)
         with tempfile.TemporaryDirectory() as out:
-            sensorlab.export_waves(db, Path(out))
+            sensorlab.export_waves(db, Path(out), owned_since=1700000000)
             with (Path(out)/'optical.csv').open() as f:
                 data = list(csv.DictReader(f))
         self.assertEqual(len(data), 50)

@@ -1,17 +1,17 @@
 # Recover Strap Lab after losing a Mac
 
-**Retrieve `github.share` from the separate private recovery repository first.** You also need the original personal Google Drive account. The public source repository contains neither share. Protect access to both accounts and keep an existing Pixel installation and its queued recordings intact.
+**Retrieve `github.share` from the separate private recovery repository or a verified offline copy first.** You also need the original personal Google Drive account. The software repository contains neither share. Verify the separate recovery copy before relying on it. Protect access to both accounts and keep an existing Pixel installation and its queued recordings intact.
 
 ## What survives
 
 | Location | Contents |
 | --- | --- |
-| Public GitHub repository | Source, pinned dependencies, build tools, tests and setup instructions. |
+| Software repository | Source, pinned dependencies, build tools, tests and setup instructions. |
 | Private recovery repository | `github.share`, a header plus 32 random bytes, with a short README and Git attributes. |
 | Drive → Strap Lab Encrypted Archive → Mac | Encrypted measurement segments and `recovery-<sha256 of github.share>.slk`. This object contains the second random share and the AES-GCM encrypted recovery package. |
 | Drive → Strap Lab Encrypted Archive → Pixel | Encrypted phone uploads, including available readings that may still be missing from the Mac segments. |
 
-Together the two shares unlock the archive key, original Drive folder IDs, selected strap hash, collection start, paired phone identity, server certificate and key, trust anchor, host list, Android signer and password, APK and installer ZIP. Keep the private file off the archive Drive and outside the public checkout. Anyone with both shares and access to the archive can recover the recordings and private keys.
+Together the two shares unlock the archive key, original Drive folder IDs, selected strap hash, collection start, paired phone identity, server certificate and key, trust anchor, host list, Android signer and password, APK and installer ZIP. Keep the private file off the archive Drive and outside the source checkout. Anyone with both shares and access to the archive can recover the recordings and private keys.
 
 The package excludes the live SQLite database, Google credentials and temporary upload grants. Only measurements that reached Drive can be rebuilt after total device loss. Recent journal edits travel with the next Mac measurement upload. A surviving Pixel may still sync queued readings. Historical summaries cannot replace missing live waveforms.
 
@@ -21,7 +21,7 @@ Use a fresh Apple Silicon macOS user installation with enough space for the full
 
 ### 1. Retrieve the private share and prepare the tools
 
-Install Xcode Command Line Tools with `xcode-select --install` if needed. Authenticate Git for the private repository under the login that will run Strap Lab. Use a new private destination outside the public source checkout and cloud-synced folders.
+Install Xcode Command Line Tools with `xcode-select --install` if needed. Authenticate Git for the private repository under the login that will run Strap Lab. Use a new private destination outside the software checkout and cloud-synced folders.
 
 ```sh
 umask 077
@@ -50,11 +50,15 @@ On the replacement Mac, use `/opt/homebrew/bin/rclone config` to configure the o
 
 ### 2. Clone and restore
 
-Use a new local directory outside cloud-synced folders. If already in a trusted public clone, skip the clone and directory change.
+Use a new local directory outside cloud-synced folders. Copy the HTTPS or SSH clone URL from **Code** in the software repository. If already in a trusted source clone, skip the clone and directory change. Stop if the clone or directory change fails.
 
 ```sh
-git clone https://github.com/rajeev921/whoop_4_0.git
-cd whoop_4_0
+printf '%s' 'Paste the software repository clone URL > '
+read -r software_url
+git clone -- "$software_url" local-ble-recorder && cd local-ble-recorder
+```
+
+```sh
 python3 -B provision_mac.py prepare
 python3 -B recover.py verify --share "$share"
 python3 -B recover.py restore --share "$share"
@@ -77,7 +81,7 @@ CoreBluetooth may assign the same physical strap a new identifier on a replaceme
 
 ```sh
 base="$HOME/Library/Application Support/Strap Lab"
-"$base/runtime/bin/python" -I -B "$base/app-0.7/whoop_local.py" scan
+"$base/runtime/bin/python" -I -B "$base/app-0.7/ble_recorder.py" scan
 ```
 
 Confirm the strap independently using its known device identity. A name or strongest signal alone is insufficient. If uncertain, stop here. If the identifier changed, run the following before registration and enter the confirmed Mac UUID at the hidden prompt.
@@ -91,8 +95,10 @@ The one-time binding saves a local radio hash and preserves the archive identity
 
 ### 4. Start and verify
 
+Only continue if you authorize background control of this specific strap, automatic paired-device sync and encrypted Drive backups. The recorder can query the strap and start or stop streams. Alarms require separate confirmation. Restored history receipts remain quarantined. For standard-only standalone recording, use the [Mac instructions](README.md#record-on-a-mac) in a separate archive instead.
+
 ```sh
-python3 -B provision_mac.py register
+python3 -B provision_mac.py register --allow-vendor-controls
 ./start.sh
 ```
 
@@ -109,9 +115,9 @@ do
 done
 ```
 
-When **Registration pending** appears, resolve the reported error, then run `python3 -B provision_mac.py register --resume` from the same checkout. The command matches the pending installation, compares existing login files byte for byte and checks loaded paths and arguments. Before starting any missing job, it rechecks the software, certificates, database and Drive. It leaves loaded jobs running. If all three are already loaded, it only finishes the pending registration.
+When **Registration pending** appears, resolve the reported error, then run `python3 -B provision_mac.py register --resume --allow-vendor-controls` from the same checkout. The command matches the pending installation, compares existing login files byte for byte and checks loaded paths and arguments. Before starting any missing job, it rechecks the software, certificates, database and Drive. It leaves loaded jobs running. If all three are already loaded, it only finishes the pending registration.
 
-If registration failed before creating the marker and no login files or jobs exist, correct the original problem and retry plain `register`. If files or jobs conflict, preserve them for review. Do not remove login files, manufacture a marker or repeat the restore on top of the installation.
+If registration failed before creating the marker and no login files or jobs exist, correct the original problem and retry `register --allow-vendor-controls`. If files or jobs conflict, preserve them for review. Do not remove login files, manufacture a marker or repeat the restore on top of the installation.
 
 Bring the original Pixel onto the same trusted Wi-Fi. Open Strap Lab and tap **Record** if needed. Check recent timestamps, phone handoff, the last synced report and the next verified Drive upload. Keep the existing pairing when it works. See [Pixel operation](ANDROID.md) or [Android rebuild](ANDROID-REBUILD.md) for a replacement phone, a signing issue or an expired certificate. Strap history acknowledgments remain disabled pending separate reconciliation.
 

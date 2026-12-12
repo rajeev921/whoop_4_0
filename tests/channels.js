@@ -1,7 +1,9 @@
 // UI logic checks against standalone exports, independent of BLE.
 const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
 function check(path){
- const src=fs.readFileSync(path,'utf8').split('<script>')[1].split('</script>')[0];
+ const html=fs.readFileSync(path,'utf8');
+ assert.match(html,/CSV exports are unencrypted/);
+ const src=html.split('<script>')[1].split('</script>')[0];
  const dom={};
  const el=id=>dom[id]??={value:id==='filter'?'all':'',style:{},clientWidth:320,
   setAttribute(){},querySelector(){return {getBoundingClientRect:()=>({left:0,width:300})}}};

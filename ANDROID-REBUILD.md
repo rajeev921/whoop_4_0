@@ -2,7 +2,7 @@
 
 ## If the original phone still works
 
-Keep the app, its data and the original signing identity. Follow [Mac recovery](RECOVERY.md) to retrieve the private share and restore `Phone/` and `collection-start` from the original Drive. The public repository contains no private keys or recovery shares. With the restored certificate, key, public CA, `hosts.txt`, enrollment hash and outbound phone service, the original app can reconnect without a rebuild while its certificate remains valid.
+Keep the app, its data and the original signing identity. Follow [Mac recovery](RECOVERY.md) to retrieve the private share and restore `Phone/` and `collection-start` from the original Drive. The software repository contains no private keys or recovery shares. With the restored certificate, key, public CA, `hosts.txt`, enrollment hash and outbound phone service, the original app can reconnect without a rebuild while its certificate remains valid.
 
 On the same private Wi-Fi, open Strap Lab. The Mac discovers the phone by a name derived from the CA and initiates the connection. The app checks the original certified name on that socket. DHCP changes or a different Mac computer name do not require a new certificate. Leave the recovered `hosts.txt` unchanged. The Mac helper currently checks `en0` for the local subnet. If discovery fails, verify that interface and see [Pixel troubleshooting](ANDROID.md).
 
@@ -16,7 +16,7 @@ The restored `Phone/Strap-Lab.apk` is the quickest installer if the original cer
 python3 -B mobile/rebuild.py --output "$HOME/Strap-Lab-rebuild"
 ```
 
-The output directory must be new and outside the installation and public checkout. Use `--base PATH` for a separate offline restore directory containing `collection-start` and `Phone/`. The builder verifies the original APK, the signing certificate, package name, version floor, TLS key and certificate, trust anchor and collection cutoff. It does not update the Mac services or overwrite the old installer. Preserve `signing.p12` and `signing.pass` privately.
+The output directory must be new and outside the installation and source checkout. Use `--base PATH` for a separate offline restore directory containing `collection-start` and `Phone/`. The builder verifies the original APK, the signing certificate, package name, version floor, TLS key and certificate, trust anchor and collection cutoff. It does not update the Mac services or overwrite the old installer. Preserve `signing.p12` and `signing.pass` privately.
 
 Transfer only `Strap-Lab-Pixel-1.2.zip` to the Pixel. Extract the archive in Files. Open `Strap-Lab.apk` and choose **Update** for the existing app. Keep Android security checks enabled. If Android refuses an update, keep the installed app intact and check the package signer and version. A different signing key cannot update the existing installation. See [Android app signing](https://developer.android.com/studio/publish/app-signing) and [apksigner verification](https://developer.android.com/tools/apksigner).
 

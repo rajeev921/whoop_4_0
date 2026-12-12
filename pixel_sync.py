@@ -218,7 +218,7 @@ def _history_available(db, now):
     return True
 
 
-def _heartbeat(db, source, mode, now, raw):
+def _heartbeat(db, source, mode, now, controls):
     """Only this authenticated writer may renew a lease. Only the Mac grants it."""
     row = db.execute("""SELECT source,mode,updated,released,acquiring,due,fallback
                         FROM pixel_lease WHERE slot=1""").fetchone()
@@ -240,7 +240,9 @@ def _heartbeat(db, source, mode, now, raw):
             acquiring = now
         failed = acquiring and now - acquiring >= ACQUIRE_SECONDS
         if not fallback and (failed or now >= due):
-            if failed or (raw and _history_available(db, now)):
+            # A failed phone acquisition can always fall back to standard Mac
+            # recording. Only authorized backfill may interrupt a live Pixel.
+            if failed or (controls and _history_available(db, now)):
                 fallback = now + MAC_WINDOW
             due = now + HISTORY_INTERVAL
         if mode == 'standby':
@@ -294,7 +296,7 @@ def sync(base: Path, request: dict) -> dict:
                                   through=max(through,excluded.through)""",
                                (source, packets[0][0]-1))
             role = _heartbeat(db, source, request['mode'], time.time(),
-                              not (base / 'standard-only').exists())
+                              ownership.controls_allowed(base, pin, since))
         # The transaction and its FULL sync have completed. Read pagination
         # outside the write lock so the receiver can continue processing BLE.
         db.execute("BEGIN")

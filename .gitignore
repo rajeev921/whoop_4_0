@@ -1,13 +1,14 @@
 *
 !/.gitignore
 !/README.md
+!/NOTICE.md
 !/dashboard.html
 !/requirements.txt
 !/archive.py
 !/protocol.py
 !/collector.py
 !/lab.py
-!/whoop_local.py
+!/ble_recorder.py
 !/setup.sh
 !/tests/
 !/tests/test_whoop.py
@@ -102,7 +103,7 @@
 !/tests/test_recovery_db.py
 !/tests/test_recover.py
 
-# Public source only. Never stage recordings, private keys or local work logs.
+# Source only, even in a private repository. Keep recovery shares separate.
 /traces/
 /.codex-attachments/
 /recovery/

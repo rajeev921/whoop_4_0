@@ -16,6 +16,14 @@ For a new Mac, follow [Recovery](RECOVERY.md). `./setup.sh` prepares software on
 
 The Mac can collect when signed in, awake and in Bluetooth range. Allow Bluetooth and background items for the expected local software when macOS prompts. The [Pixel recorder](ANDROID.md) can keep recording away from home. Start it with **Record** and restart recording after a phone reboot or force stop. When both devices return to the same trusted Wi-Fi, the Mac can contact the phone without changing the Mac firewall. A paired phone normally needs no new pairing code.
 
+## Permission to control the strap
+
+The [standalone Mac recorder](README.md#record-on-a-mac) defaults to standard Bluetooth heart rate and battery readings. On the Pixel, **Standard** makes the same choice for that recording session. **Allow controls** permits vendor queries and high-rate stream controls for the session, including reconnects. A request to stop a stream can affect another recorder.
+
+On an enrolled Mac running this version, background controls require approval for the selected strap and collection start. [Replacement Mac registration](RECOVERY.md) requires `--allow-vendor-controls`. Missing or mismatched approval leaves the Mac in standard mode. In that mode the Mac can take over if the Pixel loses its connection, and it won't interrupt the Pixel for a history preview. Backup and phone sync have their own settings.
+
+On an existing compatible installation, the station manager's `--standard` option revokes permission and `--full` grants it again. Both restart the recorder and can install software from the current checkout. Use them only during a planned update with a verified backup. Full mode allows stream controls and queries. Setting a vibration alarm requires a separate request. A previously authorized history plan can let the strap discard acknowledged readings. Restoring a Mac archive does not reactivate that plan.
+
 ## Startup and sync checks
 
 - **Dashboard unavailable.** Wait for login startup to finish. Check that the recorder is loaded with `launchctl print "gui/$(id -u)/local.straplab.recorder"`. If it fails, inspect the local `errors.log` in the application support directory. Keep diagnostic output private.
@@ -29,9 +37,9 @@ The top strip follows incoming measurements. The pulse preview expires after six
 
 Select AX through WZ for the six motion axes. On the R11 layout, A through D cycle four candidate optical arrays. **Waveforms CSV** exports up to the final hour of recognized packets in the selected window, one row per channel and packet with samples in acquisition order. The overlap chart counts observations in two-minute windows by Mac arrival time. Select a column to compare channels.
 
-The [daily dashboard](COACH.md) covers Vitals, Sleep, Training, Stress and Healthspan. Missing inputs or poor coverage can leave results blank. The overnight SleepECG view separately estimates wake, REM and non-REM from a continuous sequence of beat intervals lasting at least 30 minutes between 20:00 and noon in Berlin. Its ECG-trained model has unverified accuracy on wrist intervals. The four-stage pulse model and SleepECG can disagree.
+The [daily dashboard](COACH.md) covers Vitals, Sleep, Training, Stress and Weekly trends. Missing inputs or poor coverage can leave results blank. The overnight SleepECG view separately estimates wake, REM and non-REM from a continuous sequence of beat intervals lasting at least 30 minutes between 20:00 and noon in Berlin. Its ECG-trained model has unverified accuracy on wrist intervals. The four-stage pulse model and SleepECG can disagree.
 
-**Phone snapshot** saves a standalone private HTML report for the selected window. It contains sensitive readings and shows the export time. Open the file in a JavaScript-capable browser. The installed Pixel app can also record live while displaying a previously synced report. The Mac handles manual entries and explicit strap alarm requests. Saving a sleep plan leaves the alarm unchanged.
+**Phone snapshot** saves a standalone, unencrypted HTML report for the selected window. It contains sensitive readings and shows the export time. Open the file in a JavaScript-capable browser. The installed Pixel app can also record live while displaying a previously synced report. The Mac handles manual entries and explicit strap alarm requests. Saving a sleep plan leaves the alarm unchanged.
 
 ## Stream and storage limits
 

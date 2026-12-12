@@ -25,7 +25,7 @@ const embedded=/*ARCHIVE*/null;
 const $=id=>document.getElementById(id);
 let rangeEnd='',spanDays=42;
 let db, days, index=0, tab=0, key='hr', heatKey='hr', focus=null, quality=240, compare=-1, source='auto', lag=1, outcome='morning', match=true, tag='Late dinner', selectedEffort=0, notes=[], token='', sessionOnly=false, useMotion=false;
-const labels={hr:['Heart rate','bpm',2],rmssd:['Beat variability','ms',3],motion:['Wrist motion','mg',4],temp:['Temperature signal','counts',5],green:['Green optical','counts',6],coverage:['Pulse coverage','%',7]};
+const labels={hr:['Heart rate','bpm',2],rmssd:['Beat variability','ms',3],motion:['Wrist motion','mg',4],temp:['Thermal signal · uncalibrated','counts',5],green:['Green optical candidate','counts',6],coverage:['Pulse coverage','%',7]};
 const tabs=['My day','Rhythms','After movement','Experiments','Data quality','Review','Rest','Training','Logbook'];
 /*INSIGHTS*/
 const N=Number.isFinite, values=a=>a.filter(N);
@@ -292,7 +292,7 @@ function render(){
  $('content').innerHTML=[dayView,heatView,effortView,experiments,qualityView,review,nights,trainingView,logView][tab]()+(tab===3?robustness():'');
  if(days[index].excluded&&(tab===0||tab>=4))$('content').innerHTML='<div class="remark">Sensor history hidden before your chosen start date.</div>'+$('content').innerHTML;
  $('tools').innerHTML='<div class="group">'+btn('Export 5-minute CSV','exportRows()')+btn('Export journal','saveJournal()')+btn('Daily CSV','stats=days.map(summarizeDay);dailyCSV()')+btn('Print','window.print()')+'</div>'+(!embedded?'<div class="group"><a href="/pocket">Phone recorder</a>'+(!db.demo?sel('src',[['auto','Best coverage'],['history','History'],['standard','Standard BLE'],['realtime','Realtime'],['phone','Phone'],['motion','IMU pulse']],source,'Archive source'):'')+(!db.demo?sel('spanDays',[[14,'14 days'],[28,'28 days'],[42,'42 days'],[90,'90 days']],spanDays,'Days in view')+'<label>End <input id="rangeEnd" type="date" value="'+escapeText(rangeEnd)+'"></label>':'')+btn('Refresh','reloadData()')+btn('Raw signals','rawView()')+'</div>':'');
- $('footer').textContent=(db.demo?'All measurements and habit examples are simulated. ':'')+'Five-minute summaries · '+(embedded?'Offline file. ':'Local API. ')+'Motion estimates changes between consecutive historical gravity vectors or live acceleration means. The scales are experimental. Optical and temperature values are uncalibrated. No sleep stages or diagnoses are inferred.'+(days.some(d=>d.length!==288)?' On clock changes the better-covered repeated time is shown. Coverage uses the actual day length.':'');
+ $('footer').textContent=(db.demo?'All measurements and habit examples are simulated. ':'')+'Five-minute fitness summaries · '+(embedded?'Unencrypted offline file. ':'Local archive. ')+'Journal and CSV exports are unencrypted. Keep these files private. Motion uses changes between consecutive historical gravity vectors or live acceleration means. The scales are experimental. Optical and thermal signals are uncalibrated. This view does not infer sleep stages or diagnose conditions.'+(days.some(d=>d.length!==288)?' On clock changes the better-covered repeated time is shown. Coverage uses the actual day length.':'');
  const on=(id,fn)=>{if($(id))$(id).onchange=e=>{fn(e.target);render()}};
  if(tab===8)bindBook();
  on('rating',el=>targetRating=el.value);on('future',el=>future=+el.value);on('scenario',el=>scenario=+el.value);on('trend',el=>trend=el.value);on('control',el=>control=el.value);

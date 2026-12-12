@@ -1,7 +1,7 @@
 (()=>{
 'use strict';
 if(review)return;
-const names=['Vitals','Sleep','Training','Stress','Healthspan'],pane=['overview','sleep','train','stress','week'];
+const names=['Vitals','Sleep','Training','Stress','Weekly trends'],pane=['overview','sleep','train','stress','week'];
 const daily=el('daily'),msg=el('coachMsg');
 const fixed=!!portableData;
 const text=(x,s='')=>x==null?'—':number(x)+s;
@@ -23,6 +23,12 @@ for(const [i,name] of names.entries()){
 }
 choose(0);
 daily.querySelectorAll('[data-control]').forEach(x=>x.hidden=fixed);
+// The offline Android reader keeps the printed source URLs without external navigation.
+el('sleepCredit').querySelectorAll('span').forEach((source,i)=>{
+ const link=document.createElement('a');
+ link.href=source.textContent;link.rel='noopener noreferrer';link.target='_blank';
+ link.textContent=i?'License':'Dataset';source.replaceWith(link);
+});
 el('catalog').innerHTML=activities.map(a=>'<option value="'+esc(a)+'"></option>').join('');
 el('activity').placeholder='Search '+activities.length+' activities or type your own';
 function tile(title,x,sub){
@@ -47,10 +53,10 @@ function render(c){
  snapshot=c;daily.hidden=false;
  const d=c.today, night=d.sleep, tr=d.training, v=c.current;
  el('dayStamp').textContent=d.date+' · Berlin · '+(fixed?'offline':'updated '+local(c.now));
- el('coachScores').innerHTML=tile('Recovery',text(d.recovery,'%'),d.recovery==null?'Needs baseline nights':'Daily estimate')+
-  tile('Sleep',text(night.performance,'%'),night.complete?number(night.asleep)+' min asleep':'Awaiting coverage')+
+ el('coachScores').innerHTML=tile('Recovery estimate',text(d.recovery),d.recovery==null?'Needs baseline nights':'Out of 100')+
+  tile('Sleep goal',text(night.performance,'%'),night.complete?number(night.asleep)+' min estimated':'Awaiting coverage')+
   tile('Cardio strain',text(tr.cardio),number(tr.observed/60)+' min observed')+
-  tile('Stress',text(c.stress),c.stress==null?'Needs quiet periods':'Recent · out of 3');
+  tile('Stress estimate',text(c.stress),c.stress==null?'Needs quiet periods':'Quiet periods · out of 3');
  const alerts=el('coachAlerts');alerts.hidden=!d.alerts.length;alerts.className='warning';alerts.textContent=d.alerts.join(' · ');
  const ev=data?.evidence,thermal=ev?.thermal;
  el('coachVitals').innerHTML=detail('Pulse · 5 min median',text(v.hr,' bpm'))+
@@ -58,18 +64,18 @@ function render(c){
   detail('Respiration · estimated',text(v.resp,' / min'))+
   (c.opticalRhythm==null?'':detail('Optical rhythm · candidate',text(c.opticalRhythm,' / min')))+
   detail('Night HRV',text(d.hrv,' ms'))+detail('Night respiration',text(d.resp,' / min'))+
-  detail('Skin temperature',thermal?.samples?thermal.lo+'–'+thermal.hi+' raw':'Uncalibrated')+
-  detail('SpO₂',c.oxygen!=null?text(c.oxygen,'% · manual'):'Uncalibrated')+
+  detail('Thermal signal · uncalibrated',thermal?.samples?thermal.lo+'–'+thermal.hi+' counts':'No counts')+
+  detail('SpO₂ · manual entry only',text(c.oxygen,'%'))+
   (c.referenceBreaths!=null?detail('Respiration · manual',text(c.referenceBreaths,' / min')):'')+
   note(v.seconds+' of 300 pulse seconds · '+v.pairs+' accepted beat pairs. Respiration requires a consistent spectral peak. Raw optics do not establish blood oxygen.');
- el('coachTrend').innerHTML=chart(c.trend.map(([date,...scores])=>[date.slice(-2),...scores]),100,['Recovery','Cardio strain'],['#176f5e','#d39e47'])+
-  note('Recovery uses sleep performance, quiet overnight pulse, HRV and breathing against at least three prior nights. Resting pulse and breathing changes appear here after a baseline forms.');
+ el('coachTrend').innerHTML=chart(c.trend.map(([date,...scores])=>[date.slice(-2),...scores]),100,['Recovery estimate','Cardio strain'],['#176f5e','#d39e47'])+
+  note('The recovery estimate combines progress toward your sleep goal with changes in quiet overnight pulse, HRV and breathing over at least three prior nights. Scores run from 0 to 100. Gaps indicate insufficient data.');
  const shades={Awake:'#d69a4c',Light:'#7cccb4',Deep:'#0c6557',REM:'#8073b7'};
  const segments=night.stages.map(([a,b,label])=>'<rect x="'+100*(a-night.start)/(night.end-night.start)+'%" y="0" height="28" width="'+100*(b-a)/(night.end-night.start)+'%" fill="'+shades[label]+'"><title>'+label+' · '+local(a)+'–'+local(b)+'</title></rect>').join('');
  el('coachNight').innerHTML='<svg style="background:#eff3ef;width:100%;height:28px;border-radius:6px" aria-label="Estimated sleep timeline">'+segments+'</svg>'+
   '<div class="row"><small>'+local(night.start)+'</small><small>'+local(night.end)+'</small></div>'+
   Object.entries(shades).map(([k,col])=>'<div class="row detail"><span>'+dot(col)+k+'</span><b>'+text(night.covered?night.minutes[k]:null,' min')+'</b></div>').join('')+
-  note('Wrist pulse model · '+number(night.covered)+' min classified in '+(night.planned?'the planned':'your logged')+' window. Gray areas lack data. Experimental, 61% balanced accuracy on a separate public study. The interval model below runs independently.');
+  note('Wrist pulse model · '+number(night.covered)+' min classified in '+(night.planned?'the planned':'your logged')+' window. Gray areas lack data. This experimental model used training data from a different device. Accuracy on this strap is unknown. The beat interval model runs independently.');
  el('coachPlan').innerHTML=detail('Suggested bedtime',local(c.bedtime))+detail('Target wake time',local(c.wake))+
   detail('Time reserved',number((c.wake-c.bedtime)/60)+' min')+note('Based on your goal and recent sleep shortfall. Saving a plan never arms an alarm. Log actual sleep times in Personal patterns.');
  el('coachZones').innerHTML=tr.zones.map((n,i)=>'<div class="row detail"><span>'+dot(colors[i])+(i?'Z'+i+' · '+c.thresholds[i-1]+(i<5?'–'+(c.thresholds[i]-1):'+'):'Below '+c.thresholds[0])+' bpm</span><b>'+number(n/60)+' min</b></div>').join('')+
@@ -85,7 +91,7 @@ function render(c){
   note('Five-minute windows compare pulse and HRV with earlier quiet periods. Physical activity and missing data leave gaps. This is a physiological proxy, independent of how you feel.');
  el('coachWeek').innerHTML='<h3>Two completed weeks · nine measures</h3><table><thead><tr><th>Measure</th><th>Prior</th><th>Latest</th><th>Change</th></tr></thead><tbody>'+
   c.week.map(row=>'<tr><td>'+esc(row.name)+' <small>'+esc(row.unit)+'</small></td><td>'+text(row.previous)+'</td><td>'+text(row.current)+'</td><td>'+(row.current==null||row.previous==null?'—':(row.current>row.previous?'+':'')+number(row.current-row.previous))+'</td></tr>').join('')+
-  '</tbody></table>'+note('Weekly trends are shown in their original units. Biological age and Pace of Aging need a validated model. Add steps and lean mass to your daily log in Personal patterns.');
+  '</tbody></table>'+note('These comparisons use the original units. Missing days can distort the change. Add steps and lean mass to your daily log in Personal patterns.');
  if(!loaded){
   el('planWake').value=local(c.wake);el('planGoal').value=night.goal;
   el('maxHR').value=c.measuredMax??'';loaded=true;

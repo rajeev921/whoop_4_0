@@ -2,20 +2,24 @@
 import argparse
 import asyncio
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager, redirect_stdout
 import csv
 import hashlib
+import io
+from itertools import zip_longest
 import tempfile
 import json
 import math
 import os
 from pathlib import Path
 import statistics
+import sqlite3
 import sys
 import time
 from types import SimpleNamespace
 import archive
 import collector
+import ownership
 import protocol as p
 import strap_sim
 
@@ -38,9 +42,11 @@ for axis in 'xyz':
 
 
 class Trace:
-    """Measurements and a service inventory. Never persist an identity response."""
-    def __init__(self,out,demo):
+    """Real traces retain only accepted complete live measurements."""
+    def __init__(self,out,demo,*,since=None,fixture=None):
         self.out=Path(out)
+        self.demo = demo
+        self.since = since
         self.file=(self.out/'capture.ndjson').open('x',encoding='utf8')
         self.rows=0
         self.sha=hashlib.sha256()
@@ -48,7 +54,7 @@ class Trace:
         self.services={}
         self.subscribed=set()
         self.response=p.Stream()
-        self.line(dict(format='strap-trace-1',simulation=demo))
+        self.line(dict(format='strap-trace-1',simulation=demo,fixture=fixture,owned_since=since))
 
     def line(self,obj):
         raw=json.dumps(obj,allow_nan=False,separators=(',',':'))+'\n'
@@ -66,7 +72,12 @@ class Trace:
         self.warnings.append([phase,channel,msg])
 
     def record(self,c,chunk,when):
-        if c==p.RESPONSE:
+        if not self.demo:
+            # The collector delivers complete frames after filtering. Recheck
+            # here as well. History is excluded even if accepted into SQLite.
+            if archive.standalone_measurement(c, chunk, when, self.since):
+                self.append(c, chunk, when)
+        elif c==p.RESPONSE:
             # Response fragments can contain identity data. Record only complete short battery replies.
             for f in self.response.feed(chunk):
                 if f[4]==36 and f[6]==26 and 15<=len(f)<=20:
@@ -84,39 +95,122 @@ class Trace:
         self.file.close()
 
 
-def read_trace(path,store):
-    transfer=collector.Transfer(store,False)
-    digest=hashlib.sha256()
-    count=0
-    trailer=None
-    with path.open(encoding='utf8') as fp:
-        for i,line in enumerate(fp):
-            if len(line)>200000 or trailer is not None:
-                raise ValueError('Unexpected trace data')
-            obj=json.loads(line)
-            if i==0:
-                if obj.get('format')!='strap-trace-1' or type(obj.get('simulation'))!=bool:
-                    raise ValueError('Invalid header')
-            elif isinstance(obj,dict):
-                trailer=obj
-                continue
-            else:
-                number,when,channel,raw=obj
-                if channel not in DATA_CHANNELS or number!=count+1 or not 0<when<1e11:
-                    raise ValueError('Bad notification order or channel')
-                count=number
-                transfer.ingest(channel,bytes.fromhex(raw),when)
-            digest.update(line.encode())
-    if not trailer or trailer.get('rows')!=count or trailer.get('sha256')!=digest.hexdigest():
+@contextmanager
+def _regenerate(fixture):
+    """Recreate a bounded, known simulator profile without any BLE access."""
+    if not isinstance(fixture, list) or len(fixture) != 3:
+        raise ValueError('Recreate the synthetic trace with this simulator')
+    profile, seconds, chunk = fixture
+    if (profile not in strap_sim.PROFILES or type(seconds) != int or not 1 <= seconds <= 300
+            or type(chunk) != int or not 2 <= chunk <= 512):
+        raise ValueError('Invalid simulator settings')
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+        asyncio.run(acquire(Path(tmp), None, profile, seconds, 'raw', chunk))
+        yield Path(tmp)
+
+
+def verify_fixture(header, data):
+    """A user-editable simulation flag cannot turn real data into a demo."""
+    with _regenerate(header.get('fixture')) as folder:
+        if (folder/'capture.ndjson').read_bytes() != data:
+            raise ValueError('Trace does not match the synthetic fixture')
+
+
+def verified_demo(db):
+    """Recognize only an exact, offline-reproducible Sensor Lab database."""
+    try:
+        config = db.execute("SELECT v FROM meta WHERE k='sensorlab_fixture'").fetchone()
+        if not config or db.execute("SELECT v FROM meta WHERE k='device'").fetchone() != ('demo',):
+            return False
+        queries = ('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name',
+                   'SELECT * FROM meta ORDER BY k', 'SELECT * FROM packets ORDER BY id')
+        with _regenerate(json.loads(config[0])) as folder, \
+                closing(archive.readonly(folder/'recording.sqlite')) as expected:
+            for query in queries:
+                if any(a != b for a, b in zip_longest(db.execute(query), expected.execute(query))):
+                    return False
+        return True
+    except (ValueError, TypeError, OSError, sqlite3.Error):
+        return False
+
+
+def _save_fixture(db, fixture):
+    db.execute("INSERT INTO meta VALUES('sensorlab_fixture', ?)", (json.dumps(fixture),))
+
+
+def read_trace(path, store, *, owned_since=None):
+    # Check the immutable input before ingesting it. Never copy a real
+    # trace's untrusted trailer fields into a new report.
+    limit = 64 * 1024**2
+    with path.open('rb') as fp:
+        data = fp.read(limit+1)
+    if not data.endswith(b'\n') or len(data) > limit:
+        raise ValueError('Trace incomplete or too large')
+    body, _, last = data[:-1].rpartition(b'\n')
+    trailer = json.loads(last)
+    if trailer.get('sha256') != hashlib.sha256(body+b'\n').hexdigest():
         raise ValueError('Trace incomplete or changed')
-    if any(s.buf for s in transfer.streams.values()):
-        raise ValueError('Trace ended mid-frame')
-    store.db.commit()
-    return trailer
+    fp = io.BytesIO(body)
+    header = json.loads(fp.readline(1000))
+    if header.get('format') != 'strap-trace-1' or header.get('simulation') is not store.demo:
+        raise ValueError('Invalid trace identity')
+    if store.demo:
+        verify_fixture(header, data)
+    else:
+        start = ownership.authorized_start(owned_since)
+        saved = header.get('owned_since')
+        if saved is not None and start < ownership.authorized_start(saved):
+            raise ValueError('Cannot move the recorded boundary earlier')
+        store.since = ownership.begin(store.db, start)
+    transfer = collector.Transfer(store, history=True)
+    count = 0
+    with store.db:
+        for line in fp:
+            if len(line) > 200000:
+                raise ValueError('Unexpected trace data')
+            number, when, channel, raw = json.loads(line)
+            if (channel not in DATA_CHANNELS or number != count+1 or type(when) not in (int, float)
+                    or not 0 < when < 1e11):
+                raise ValueError('Bad notification order or channel')
+            count += 1
+            transfer.ingest(channel, bytes.fromhex(raw), when)
+        if trailer.get('rows') != count or any(s.buf for s in transfer.streams.values()):
+            raise ValueError('Trace incomplete or changed')
+        if store.demo:
+            _save_fixture(store.db, header['fixture'])
+    return trailer if store.demo else dict(rows=count)
 
 
-def observe(db,limit=12000):
-    """Re-decode a bounded tail, including older archives. Unknown bytes stay in the archive."""
+def source_start(db, requested):
+    saved = ownership.cutoff(db)
+    if requested is not None:
+        ownership.authorized_start(requested)
+    if saved is not None:
+        return max(ownership.authorized_start(saved), requested or 0), False
+    demo = verified_demo(db)
+    if not demo and requested is None:
+        raise ValueError('Missing collection start. Supply an authorized --owned-since.')
+    return requested, demo
+
+
+def _eligible(demo, since, channel, raw, received):
+    if not demo:
+        return archive.standalone_measurement(channel, raw, received, since, history=True)
+    # The deterministic simulator dates live bursts by its own receipt clock.
+    # Stored history carries a separate earlier measurement time.
+    if since is None:
+        return True
+    if received < since:
+        return False
+    return channel != p.DATA or raw[4] != 47 or p.metrics(channel, raw)[1] >= since
+
+
+def observe(db,limit=12000,*,owned_since=None):
+    """Re-decode a bounded tail, applying the boundary to legacy archives too."""
+    return _observe(db, limit, *source_start(db, owned_since))
+
+
+def _observe(db, limit, since, demo):
     kinds=Counter()
     variants=Counter()
     stats=defaultdict(list)
@@ -131,6 +225,8 @@ def observe(db,limit=12000):
     sql="""SELECT id,received,channel,raw,kind FROM
            (SELECT id,received,channel,raw,kind FROM packets ORDER BY id DESC LIMIT ?) ORDER BY id"""
     for pid,at,c,b,stored in db.execute(sql,(limit,)):
+        if not _eligible(demo, since, c, b, at):
+            continue
         seen+=1
         rough_bytes+=len(b)
         if c not in DATA_CHANNELS:
@@ -190,13 +286,16 @@ def observe(db,limit=12000):
         fields.append(row)
     checks={k:dict(n=len(a),value=round(statistics.mean(a) if k=='mirror' else statistics.median(a),5) if a else None)
             for k,a in tests.items()}
-    return dict(simulation=archive.info(db)['demo'],limit=limit,packets=seen,bytes=rough_bytes,kinds=dict(kinds),
+    return dict(simulation=demo,limit=limit,packets=seen,bytes=rough_bytes,kinds=dict(kinds),
                 fields=fields,samples=dict(samples),events=dict(events),unknown=dict(variants),
                 errors=dict(errors),layout=dict(layout),checks=checks)
 
 
-def report(db,out,meta,problem=None):
-    data=observe(db)
+def report(db,out,meta,problem=None,*,owned_since=None):
+    return _write_report(observe(db,owned_since=owned_since), out, meta, problem)
+
+
+def _write_report(data, out, meta, problem=None):
     data['issues']=meta.get('warnings',[])
     if problem:
         data['issues'].append(['session','capture',problem])
@@ -214,19 +313,26 @@ def report(db,out,meta,problem=None):
     return data
 
 
-async def acquire(out,device,profile,seconds,mode,chunk=97):
+async def acquire(out,device,profile,seconds,mode,chunk=97,*,owned_since=None):
     demo=profile is not None
     if not demo and (not device or device.casefold()=='demo'):
         raise ValueError('Select the identifier of your own device')
+    if not demo and (mode=='history' or owned_since is not None):
+        ownership.authorized_start(owned_since)
+    if os.path.lexists(out/'recording.sqlite'):
+        raise FileExistsError('Use a new capture directory')
     store=archive.Archive(out/'recording.sqlite','demo' if demo else device)
-    trace=Trace(out,demo)
     try:
+        if not demo:
+            store.since = ownership.begin(store.db, owned_since)
+        trace=Trace(out,demo,since=store.since,fixture=[profile,seconds,chunk] if demo else None)
         try:
             modes=['listen'] if profile=='standard' else ['raw','history'] if demo and profile in ('full','v25') else [mode]
             for part in modes:
                 fake=strap_sim.Strap(profile,seconds,chunk) if demo else None
                 args=SimpleNamespace(device=device,scan_seconds=12,seconds=seconds if not demo else 120,
-                    standard=False,raw=part=='raw',listen=part=='listen',advance=False,
+                    standard=part=='listen',raw=part=='raw',listen=part=='listen',
+                    vendor=part in ('raw','stream','history'),owned_since=owned_since,
                     action='sync' if part=='history' else 'live')
                 status={}
                 await collector.collect(args,store,status,emulator=fake,trace=trace)
@@ -236,30 +342,38 @@ async def acquire(out,device,profile,seconds,mode,chunk=97):
                 for kind in ('motion','optical'):
                     if not store.db.execute("SELECT 1 FROM packets WHERE kind=?",(kind,)).fetchone():
                         trace.issue('measurement',kind,'No supported bursts received')
-            if trace.rows==0 or store.db.execute("SELECT COUNT(*) FROM packets WHERE kind IN ('motion','optical','history','standard','realtime')").fetchone()[0]==0:
+            if not store.db.execute("""SELECT 1 FROM packets WHERE kind IN
+                    ('motion','optical','history','standard','realtime') LIMIT 1""").fetchone():
                 trace.issue('measurement','all','No supported sensor frames')
+            if demo:
+                _save_fixture(store.db, [profile, seconds, chunk])
         except BaseException as exc:
             trace.issue('capture',mode,type(exc).__name__)
             raise
         finally:
             trace.close()
             store.db.commit()
-            report(store.db,out,dict(mode=profile or mode,services=trace.services,rows=trace.rows,
-                   warnings=trace.warnings,subscribed=sorted(trace.subscribed)))
+            # This is the new file just populated by the selected simulator or
+            # collector. No external database can opt into this initial report.
+            data = _observe(store.db, 12000, store.since, demo)
+            _write_report(data,out,dict(mode=profile or mode,services=trace.services,rows=trace.rows,
+                          warnings=trace.warnings,subscribed=sorted(trace.subscribed)))
     finally:
         store.close()
 
 
-def replay(path,out):
+def replay(path,out,*,owned_since=None):
     with path.open(encoding='utf8') as fp:
         head=json.loads(fp.readline(1000))
     if head.get('format')!='strap-trace-1':
         raise ValueError('Expected capture.ndjson')
+    if head.get('simulation') is not True:
+        ownership.authorized_start(owned_since)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         target=Path(tmp)/'replay.sqlite'
         store=archive.Archive(target,'demo' if head.get('simulation') else 'offline-replay')
         try:
-            meta=read_trace(path,store)
+            meta=read_trace(path,store,owned_since=owned_since)
             meta['mode']='offline replay'
             report(store.db,out,meta)
         finally:
@@ -267,7 +381,8 @@ def replay(path,out):
         target.rename(out/'replay.sqlite')
 
 
-def export_waves(db,out):
+def export_waves(db,out,*,owned_since=None):
+    since, demo = source_start(db, owned_since)
     # Re-run the decoder to cover 0.4 captures kept as raw frames.
     with (out/'optical.csv').open('x',newline='') as light,(out/'motion.csv').open('x',newline='') as imu:
         o,m=csv.writer(light),csv.writer(imu)
@@ -275,6 +390,8 @@ def export_waves(db,out):
         o.writerow(base+['ppg_signed','stride_byte','A','B','C','D'])
         m.writerow(base+[k+'_counts' for k in strap_sim.AXES])
         for pid,t,b in db.execute("SELECT id,received,raw FROM packets WHERE channel=? ORDER BY id",(p.DATA,)):
+            if not _eligible(demo, since, p.DATA, b, t):
+                continue
             if len(b) not in (1928,1932) or b[4]!=43:
                 continue
             if p.Stream().feed(b)!=[b]:
@@ -294,11 +411,14 @@ def export_waves(db,out):
 
 def main():
     os.umask(0o077)
-    cli=argparse.ArgumentParser(description=__doc__)
+    cli=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
     subs=cli.add_subparsers(dest='action',required=True)
     for act in ('simulate','probe','replay','examine','waves'):
-        cmd=subs.add_parser(act)
+        cmd=subs.add_parser(act,allow_abbrev=False)
         cmd.add_argument('--out',type=Path,required=True,help='New directory, never overwritten')
+        if act != 'simulate':
+            cmd.add_argument('--owned-since', type=float,
+                             help='authorized Unix start time, required for history and real replays')
         if act in ('simulate','probe'):
             cmd.add_argument('--seconds',type=int,default=12 if act=='simulate' else 30)
         if act=='simulate':
@@ -306,7 +426,8 @@ def main():
             cmd.add_argument('--chunk',type=int,default=97,help='Vendor notification payload bytes, 2–512')
         if act=='probe':
             cmd.add_argument('--device',required=True)
-            cmd.add_argument('--mode',choices=('listen','stream','raw','history'),default='listen')
+            cmd.add_argument('--mode',choices=('listen','stream','raw','history'),default='listen',
+                             help='listen uses standard HR/battery only. Other modes send vendor commands.')
         if act in ('replay','examine','waves'):
             cmd.add_argument('--input',required=True,type=Path)
     args=cli.parse_args()
@@ -314,20 +435,22 @@ def main():
         cli.error('Choose 1 to 300 seconds')
     if hasattr(args,'chunk') and not 2<=args.chunk<=512:
         cli.error('Choose 2 to 512 bytes')
+    if getattr(args, 'owned_since', None) is not None or getattr(args, 'mode', None) == 'history':
+        ownership.authorized_start(args.owned_since)
     out=args.out.resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
     if args.action=='simulate':
         asyncio.run(acquire(out,None,args.profile,args.seconds,'raw',args.chunk))
     elif args.action=='probe':
-        asyncio.run(acquire(out,args.device,None,args.seconds,args.mode))
+        asyncio.run(acquire(out,args.device,None,args.seconds,args.mode,owned_since=args.owned_since))
     elif args.action=='replay':
-        replay(args.input,out)
+        replay(args.input,out,owned_since=args.owned_since)
     else:
         with closing(archive.readonly(args.input)) as db:
             if args.action=='waves':
-                export_waves(db,out)
+                export_waves(db,out,owned_since=args.owned_since)
             else:
-                report(db,out,{})
+                report(db,out,{},owned_since=args.owned_since)
 
 
 if __name__=='__main__':

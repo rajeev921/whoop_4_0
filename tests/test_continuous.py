@@ -48,7 +48,7 @@ class Continuous(unittest.TestCase):
         self.path=Path(self.tmp.name)
         self.store=archive.Archive(self.path/'db',PIN,pinned=True,compact=True)
         self.s={}
-        self.r=c.Recorder(self.store,PIN,self.s)
+        self.r=c.Recorder(self.store,PIN,self.s,raw=True)
     def tearDown(self):
         self.store.close()
         self.tmp.cleanup()
@@ -104,7 +104,7 @@ class Continuous(unittest.TestCase):
 
     def test_recent_raw_on_restart(self):
         self.store.add(p.DATA, sim.burst(0))
-        self.r = c.Recorder(self.store, PIN, self.s)
+        self.r = c.Recorder(self.store, PIN, self.s, raw=True)
         client = Client()
         async def watch():
             task = asyncio.create_task(self.r.session(client, D, duration=.1))
@@ -121,6 +121,14 @@ class Continuous(unittest.TestCase):
     def accelerated(self,client):
         with patch.object(c,'RAW_DELAY',0),patch('continuous.shutil.disk_usage',return_value=NS(free=8*c.GB)):
             asyncio.run(self.r.session(client,D,duration=.1))
+    def test_default_session_only_uses_standard_channels(self):
+        self.r = c.Recorder(self.store, PIN, self.s)
+        a = Client()
+        self.accelerated(a)
+        self.assertEqual(a.commands, [])
+        self.assertEqual(set(a.cb), {p.HR, p.BATTERY})
+        self.assertIsNone(self.r.recovery)
+
     def test_raw(self):
         a=Client()
         self.accelerated(a)
@@ -164,9 +172,17 @@ class Continuous(unittest.TestCase):
         self.accelerated(a)
         self.r=c.Recorder(self.store,PIN,self.s,raw=False)
         self.assertEqual(self.r.stop_pending,{63})
+        passive=Client()
+        self.accelerated(passive)
+        self.assertEqual(passive.commands,[])
+        self.assertEqual(set(passive.cb), {p.HR, p.BATTERY})
+        self.assertEqual(self.r.stop_pending,{63})
+        # Preserve the unfinished stop until controls have been authorized.
+        self.r=c.Recorder(self.store,PIN,self.s,raw=True)
         a=Client()
         self.accelerated(a)
         self.assertEqual(a.commands,[(63,0)])
+        self.assertFalse(self.r.stop_pending)
     def test_low(self):
         a=Client('low')
         self.accelerated(a)

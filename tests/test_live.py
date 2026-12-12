@@ -33,7 +33,7 @@ class Live(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = archive.Archive(Path(self.tmp.name) / 'db', 'demo', compact=True)
         self.db = self.store.db
-        self.r = continuous.Recorder(self.store, 'demo', {})
+        self.r = continuous.Recorder(self.store, 'demo', {}, raw=True)
         self.r.streams = {c: p.Stream() for c in p.NOTIFY}
 
     def tearDown(self):

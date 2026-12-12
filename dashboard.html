@@ -19,13 +19,14 @@
 <section class="panel" id="optpanel" hidden><div class="row"><h2>Optical burst</h2><select id="lane" aria-label="Optical field"><option value="ppg">Signed optical candidates</option><option value="aux">Unidentified fourth bytes</option></select></div><div class="muted" id="optwhen"></div><canvas id="optplot" style="width:100%;height:220px" aria-label="Optical samples"></canvas></section>
 <section class="panel" id="checkcard" hidden><h2>Two-minute signal check</h2><p id="checktime" class="muted"></p><strong id="checksummary"></strong><p id="checkmore"></p><details><summary>Channels received · seconds out of 120</summary><p id="checkfields"></p></details><p class="muted">Uses the best-covered pulse stream across all sources. The range is hidden with fewer than 96 usable seconds. Channel counts describe packet contents before contact filtering.</p></section>
 <section class="panel"><div class="row"><h2>Packet archive</h2><button id="download">Export visible data ↓</button></div><div class="tags" id="counts"></div><p class="muted" id="explain"></p></section>
-<footer>Strap Lab · Personal data stays on this device unless you share an export. Raw counts have no clinical units.</footer>
+<footer>Strap Lab · Personal fitness trends only. Raw counts have no clinical units.
+Standalone recording saves data locally. Paired devices can sync over Wi-Fi. When configured, both devices can upload encrypted backups to Google Drive. HTML and CSV exports contain unencrypted personal data. Keep them private.</footer>
 </main><script>
 const snap=/*SNAPSHOT*/null;
 const $=id=>document.getElementById(id);
 let token=location.hash.slice(1);
 if(!snap){if(token){sessionStorage.setItem('key',token);history.replaceState(null,'',location.pathname)}else token=sessionStorage.getItem('key')}
-const labels={hr:['Heart rate','bpm'],rr:['Beat interval','ms'],battery:['Bluetooth charge','%'],strap_charge:['Strap charge','%'],voltage_mv:['Battery voltage','mV'],charging:['Charging flag','0–1'],contact:['Skin contact','0–1'],energy:['Energy','kJ'],green:['Green optical','ADC'],red_ir:['Red / IR optical','ADC'],red:['Red channel','ADC'],ir:['Infrared channel','ADC'],temp:['Skin temperature','raw'],resp:['Legacy word 80','raw'],quality:['Legacy word 82','raw'],word80:['Word 80 · unresolved','raw'],word82:['Word 82 · unresolved','raw'],contact_raw:['Contact field','raw'],vendor_battery:['Battery · vendor estimate','%'],ppg_span:['Optical packet span','counts'],ambient:['Ambient light','ADC'],drive1:['LED drive 1','raw'],drive2:['LED drive 2','raw'],event:['Event code','ID'],marker:['History marker','ID']};
+const labels={hr:['Heart rate','bpm'],rr:['Beat interval','ms'],battery:['Bluetooth charge','%'],strap_charge:['Strap charge','%'],voltage_mv:['Battery voltage','mV'],charging:['Charging flag','0–1'],contact:['Skin contact','0–1'],energy:['Energy','kJ'],green:['Green candidate','ADC'],red_ir:['Red / IR candidate','ADC'],red:['Red candidate','ADC'],ir:['Infrared candidate','ADC'],temp:['Thermal signal · uncalibrated','counts'],resp:['Legacy word 80','raw'],quality:['Legacy word 82','raw'],word80:['Word 80 · unresolved','raw'],word82:['Word 82 · unresolved','raw'],contact_raw:['Contact field','raw'],vendor_battery:['Battery · vendor estimate','%'],ppg_span:['Optical packet span','counts'],ambient:['Ambient light','ADC'],drive1:['LED drive 1','raw'],drive2:['LED drive 2','raw'],event:['Event code','ID'],marker:['History marker','ID']};
 for(let [prefix,label,unit] of [['g','Gravity','g'],['g2','Gravity 2','g'],['a','Acceleration','g'],['w','Rotation','°/s']])for(let x of 'xyz')labels[prefix+x]=[label+' '+x.toUpperCase(),unit];
 let key='hr',span=snap&&snap.chart.end-snap.chart.start<3600?900:3600,anchor=null,data,info,motion,optical,revision=0;
 const fmt=(x,n=1)=>Number(x.toFixed(n)).toLocaleString(undefined,{maximumFractionDigits:n});
@@ -93,7 +94,7 @@ b.innerHTML='<small>'+labels[k][0]+'</small><strong>'+(row?fmt(row[1]):'—')+'<
 let rows=data.series[key]||[],[label,unit]=labels[key];$('title').textContent=label;
 $('range').textContent=rows.length?fmt(Math.min(...rows.map(r=>r[2])),3)+' – '+fmt(Math.max(...rows.map(r=>r[3])),3)+' '+unit+'   ·   '+rows.reduce((n,r)=>n+r[4],0).toLocaleString()+' readings':'No samples for this channel in the selected window';
 $('readout').textContent=rows.length?'Touch or hover over the chart to inspect a reading.':'Select a different signal, time window or source.';
-$('note').textContent='Points show averages in '+fmt(data.step,2)+' s bins. Gaps indicate missing samples.'+(unit==='raw'||unit==='ADC'?' Uncalibrated sensor values.':'');
+$('note').textContent='Points show averages in '+fmt(data.step,2)+' s bins. Gaps indicate missing samples.'+(['raw','ADC','counts'].includes(unit)?' Uncalibrated sensor values.':'');
 plot($('plot'),[rows.map(r=>[r[0],r[1]])],data.start,data.end,unit);
 $('optpanel').hidden=!optical;
 if(optical){

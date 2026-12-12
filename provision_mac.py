@@ -38,10 +38,10 @@ RUNTIMES = (
 APP_FILES = """
     station.py continuous.py pixel_sync.py pixel_drive.py vault.py vault_service.py
     drive_api.py retention.py live.py monitor.py monitor.html archive.py lab.py
-    whoop_local.py ownership.py history4.py evidence.py sleep_worker.py collector.py
+    ble_recorder.py ownership.py history4.py evidence.py sleep_worker.py collector.py
     patterns.py patterns.html insights.js protocol.py logbook.py phone.py pocket.html
     exchange.py dashboard.html PROJECT-GOAL.md coach.py coach.html coach.js staging.py
-    stages.json alarm4.py channels.html
+    stages.json alarm4.py channels.html NOTICE.md
 """.split()
 PHONE_FILES = 'bridge.py discover.py outbound.py pair_page.py setup_phone.py'.split()
 
@@ -273,8 +273,9 @@ def loaded(launchctl, domain, path, job):
     return True
 
 
-def register(*, resume=False):
+def register(*, resume=False, allow_vendor_controls=False):
     """Only for a restored Mac. Never replace a plist, stop a job or register a test path."""
+    require(allow_vendor_controls is True, 'Registration requires --allow-vendor-controls')
     base = station.BASE
     launchctl = tool('launchctl')
     domain = f'gui/{os.getuid()}'
@@ -313,6 +314,8 @@ def register(*, resume=False):
     plist_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not resume:
         publish_new(pending, registration_id(base, specs))
+    # Resume rechecks the same installation before renewing this local choice.
+    station.authorize_controls(base)
     for path, spec in plans:
         if spec['Label'] in active:
             print('Already loaded', spec['Label'])
@@ -332,18 +335,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
     for action in ('prepare', 'check', 'bind'):
-        sub = commands.add_parser(action)
+        sub = commands.add_parser(action, allow_abbrev=False)
         sub.add_argument('--base', type=Path, default=station.BASE)
         if action == 'bind':
             sub.add_argument('--same-physical-strap', action='store_true')
-    registration = commands.add_parser('register')
+    registration = commands.add_parser('register', allow_abbrev=False)
+    registration.add_argument(
+        '--allow-vendor-controls', action='store_true', required=True,
+        help='Allow background strap controls on the selected device. Enrollment '
+             'can enable high-rate streams and verified history receipts that '
+             'release strap records. The paired phone and Drive jobs also start.')
     registration.add_argument('--resume', action='store_true',
                               help='Finish an interrupted, checked registration only')
     args = parser.parse_args()
     require(sys.platform == 'darwin' and platform.machine() == 'arm64',
             'Use this installer on an Apple Silicon Mac')
     if args.action == 'register':
-        register(resume=args.resume)
+        register(resume=args.resume, allow_vendor_controls=args.allow_vendor_controls)
     elif args.action == 'bind':
         bind(args.base, args.same_physical_strap)
     elif args.action == 'check':

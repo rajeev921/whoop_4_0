@@ -24,8 +24,9 @@ import logbook
 import exchange
 import phone
 import collector
+import ownership
 import protocol as p
-from whoop_local import scan, inspect_device, positive
+from ble_recorder import scan, inspect_device, positive
 
 PAGE = Path(__file__).with_name('dashboard.html')
 ROOT = Path.home()/'.local'/'share'/'strap-lab'
@@ -85,8 +86,27 @@ def last_wave(db, start, end):
     return dict(t=row[0],wave=unpack_wave(row[1],row[2],row[3])) if row else None
 
 
+def check_standalone_archive(db):
+    """Keep earlier or unbounded history out of standalone reports and exports."""
+    since = ownership.cutoff(db)
+    if since is None:
+        if db.execute("SELECT v FROM meta WHERE k='device'").fetchone() == ('demo',):
+            # Only the source checkout ships the offline simulator.
+            import sensorlab
+            if sensorlab.verified_demo(db):
+                return
+        raise ValueError('No verified collection start. Use a new --db or examine a '
+                         'trusted legacy file with sensorlab.py examine --owned-since.')
+    ownership.authorized_start(since)
+    if db.execute("""SELECT 1 FROM packets
+                     WHERE t IS NULL OR received IS NULL OR t < ? OR received < ?
+                     LIMIT 1""", (since, since)).fetchone():
+        raise ValueError('Archive contains missing dates or readings before the collection start.')
+
+
 def report(path, output, hours):
     with closing(archive.readonly(path)) as db:
+        check_standalone_archive(db)
         info=archive.info(db)
         end=info['last'] or time.time()
         start=end-hours*3600
@@ -94,7 +114,7 @@ def report(path, output, hours):
                   motion=last_wave(db,start,end), optical=optical_wave(db,start,end))
     with output.open('x',encoding='utf8') as file:
         file.write(PAGE.read_text().replace('/*SNAPSHOT*/null',json.dumps(data,allow_nan=False).replace('<',r'\u003c')))
-    print('Saved standalone private snapshot',output)
+    print('Saved unencrypted HTML snapshot',output)
 
 
 def api(db, route, params, status):
@@ -300,21 +320,23 @@ def server(path, status, port, token, *, feed=None, alarm=None):
 
 
 def export(path, output):
-    with closing(archive.readonly(path)) as db,output.open('x',newline='') as file:
-        writer=csv.writer(file)
-        writer.writerow(['id','unix_seconds','received','kind',*archive.FIELDS])
-        for item in packets(db,limit=-1):
-            writer.writerow([item['id'],item['t'],item['received'],item['kind'],
-                             *(item['values'].get(k,'') for k in archive.FIELDS)])
+    with closing(archive.readonly(path)) as db:
+        check_standalone_archive(db)
+        with output.open('x',newline='') as file:
+            writer=csv.writer(file)
+            writer.writerow(['id','unix_seconds','received','kind',*archive.FIELDS])
+            for item in packets(db,limit=-1):
+                writer.writerow([item['id'],item['t'],item['received'],item['kind'],
+                                 *(item['values'].get(k,'') for k in archive.FIELDS)])
 
 
 def main():
     os.umask(0o077)
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     subs=parser.add_subparsers(dest='action',required=True)
     for act in ('scan','inspect','sync','live','serve','demo','report','export','atlas','journal','watch','check','import-health','import-phone'):
-        a=subs.add_parser(act)
-        a.set_defaults(standard=False,raw=False,advance=False)
+        a=subs.add_parser(act, allow_abbrev=False)
+        a.set_defaults(standard=False,raw=False,vendor=False)
         if act=='scan':
             a.add_argument('--all',action='store_true')
         if act in ('scan','inspect','sync','live','watch'):
@@ -329,9 +351,15 @@ def main():
             a.add_argument('--output',type=Path,required=True)
         if act=='report':
             a.add_argument('--hours',type=positive,default=24)
+        if act in ('live', 'sync', 'watch'):
+            a.add_argument('--owned-since', type=float, required=act != 'live',
+                           help='authorized collection start in Unix seconds, fixed on first use')
         if act=='live':
-            a.add_argument('--standard',action='store_true',help='only standard HR and battery, no custom commands')
-            a.add_argument('--raw',action='store_true',help='request high-rate motion and optical frames')
+            modes = a.add_mutually_exclusive_group()
+            modes.add_argument('--standard', action='store_true', help='standard HR and battery (default)')
+            modes.add_argument('--vendor', action='store_true', help='allow vendor live stream controls')
+            modes.add_argument('--raw', action='store_true',
+                               help='allow high-rate vendor controls, up to 300 seconds, uses more battery')
             a.add_argument('--seconds',type=positive,default=0,help='default: continuous')
         if act=='atlas':
             a.add_argument('--example',action='store_true')
@@ -347,16 +375,20 @@ def main():
         if act=='watch':
             a.add_argument('--interval',type=positive,default=900,help='seconds after each transfer')
         if act in ('sync','watch'):
-            a.add_argument('--advance',action='store_true',help='acknowledge saved batches, allowing deletion on strap')
+            a.add_argument('--vendor', action='store_true', required=True,
+                           help='request a stored batch for preview only, without releasing data')
             a.add_argument('--seconds',type=positive,default=1200)
     args=parser.parse_args()
     action=args.action
+    if action in ('live', 'sync', 'watch') and args.owned_since is not None:
+        ownership.authorized_start(args.owned_since)
     if action=='scan':
         return asyncio.run(scan(args.scan_seconds,args.all))
     if action=='inspect':
         return asyncio.run(inspect_device(args))
     if action=='check':
         with closing(archive.readonly(args.db)) as db:
+            check_standalone_archive(db)
             print(json.dumps(patterns.check(db),indent=2))
         return
     if action=='report':
@@ -368,15 +400,20 @@ def main():
             data=patterns.example(42)
         else:
             with closing(archive.readonly(args.db)) as db:
+                check_standalone_archive(db)
                 data=patterns.build(db,args.days,args.tz,args.source,args.until)
         patterns.snapshot(data,args.output)
         print('Saved',args.output)
         return
     if action=='import-health':
         with closing(sqlite3.connect(args.db.resolve().as_uri()+'?mode=rw',uri=True)) as db:
+            if args.apply:
+                ownership.authorized_start(ownership.cutoff(db))
             print(json.dumps(exchange.import_file(db,args.input,args.fields.split(','),args.apply),indent=2))
         return
     if action=='import-phone':
+        with closing(archive.readonly(args.db)) as db:
+            ownership.authorized_start(ownership.cutoff(db))
         print('New phone measurements:',phone.merge(args.db,args.input))
         return
     if action=='journal':
@@ -414,15 +451,16 @@ def main():
                 raise ValueError('Use a Bluetooth identifier.')
             if args.raw and not 0 < args.seconds <= 300:
                 raise ValueError('For raw mode select a bounded window with --seconds, up to 300.')
-            if args.standard and args.raw:
-                raise ValueError('Choose either --standard or --raw')
             store=archive.Archive(args.db,args.device)
+            store.since = ownership.begin(store.db, args.owned_since)
+            print('Collection started at Unix time', store.since, flush=True)
             if action=='sync':
                 asyncio.run(collector.run(args,store,status))
                 print('Archive totals:',archive.info(store.db)['counts'])
                 return
         else:
             with closing(archive.readonly(args.db)) as db:
+                check_standalone_archive(db)
                 archive.info(db)
         token=secrets.token_urlsafe(24)
         http=server(args.db,status,args.port,token)

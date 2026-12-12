@@ -77,8 +77,8 @@ public final class RecorderService extends Service implements StrapReader.Listen
         if (viewer.get() == ui) viewer.clear();
     }
 
-    static void start(Context context) {
-        context.startForegroundService(new Intent(context,RecorderService.class));
+    static void start(Context context, RecordingMode choice) {
+        context.startForegroundService(new Intent(context,RecorderService.class).setAction(choice.action));
     }
 
     static void stopRecording() {
@@ -112,7 +112,9 @@ public final class RecorderService extends Service implements StrapReader.Listen
             disable();
             return START_NOT_STICKY;
         }
-        if (running == this) return stopping ? START_NOT_STICKY : START_STICKY;
+        if (running == this) return stopping ? START_NOT_STICKY : START_REDELIVER_INTENT;
+        RecordingMode choice = RecordingMode.fromAction(intent == null ? null : intent.getAction());
+        if (choice == null) return fail("Tap Record and choose a recording mode.");
         if (!allowed()) return fail("Allow nearby devices and notifications to record.");
         notices = getSystemService(NotificationManager.class);
         notices.createNotificationChannel(new NotificationChannel(CHANNEL,"Strap recorder",
@@ -132,13 +134,15 @@ public final class RecorderService extends Service implements StrapReader.Listen
         }
         running = this;
         store = PixelStore.get(this);
-        reader = new StrapReader(this,this,cutoff);
+        reader = new StrapReader(this,this,cutoff,choice);
         client = MacClient.shared(this);
         main.postDelayed(checkStorage,5000);
         status(text);
         // Even a pinned strap waits for the authenticated Mac lease first.
         report("claim");
-        return START_STICKY;
+        // Android may redeliver the same active recording after process loss.
+        // No preference, pairing or saved device can authorize a new session.
+        return START_REDELIVER_INTENT;
     }
 
     private int fail(String reason) {

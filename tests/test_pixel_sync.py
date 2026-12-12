@@ -16,6 +16,7 @@ import monitor
 import ownership
 import pixel_sync as sync
 import protocol as p
+import station
 import strap_sim as sim
 
 
@@ -131,6 +132,22 @@ class PixelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.send(self.row(1))
 
+    def test_worker_validates_collection_start_before_opening_archive(self):
+        base = self.base / 'worker'
+        base.mkdir()
+        pin = base / 'selected-whoop.sha256'
+        pin.write_text(PIN)
+        with patch.multiple(station, BASE=base, PIN=pin, DB=base / 'strap.sqlite',
+                            LOCK=base / 'collector.lock', STOP=base / 'stop'), \
+                patch.object(station.archive, 'Archive') as open_archive:
+            for value in (None, '', 'invalid', 'nan', '0', str(self.now + 3600)):
+                with self.subTest(value=value):
+                    if value is not None:
+                        (base / 'collection-start').write_text(value)
+                    with self.assertRaisesRegex(SystemExit, 'collection start'):
+                        asyncio.run(station.worker())
+                    open_archive.assert_not_called()
+
     def test_mac_pull_is_bounded_no_echo_no_double_rr(self):
         with self.db:
             self.store.add(p.HR, HR, self.start+1)
@@ -178,6 +195,10 @@ class PixelTests(unittest.TestCase):
             self.db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
         with patch.object(sync.time, 'time', return_value=self.now) as clock:
             for attempt, mode in ((sync.ACQUIRE_SECONDS, 'claim'), (sync.HISTORY_INTERVAL, 'live')):
+                # The failed acquisition needs no vendor permission. A live
+                # phone only yields a history window after explicit consent.
+                if mode == 'live':
+                    station.authorize_controls(self.base)
                 self.assertEqual(self.send(mode=mode)['role'], 'wait')
                 self.assertTrue(self.handoff.released())
                 for elapsed in range(10, attempt, 10):
@@ -194,10 +215,35 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(json.loads(self.db.execute(
             "SELECT v FROM meta WHERE k='history4'").fetchone()[0]), plan)
 
+    def test_history_cannot_interrupt_live_pixel_without_matching_consent(self):
+        plan = dict(archive_after=True, since=self.start, pending=55, cursor=50)
+        with self.db:
+            self.db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
+        grant = self.base / 'vendor-controls.json'
+        self.assertEqual(self.send(mode='live')['role'], 'wait')
+        self.assertTrue(self.handoff.released())
+        cases = {
+            'missing': None,
+            'malformed': 'invalid',
+            'wrong strap': json.dumps(['0' * 64, self.start]),
+            'wrong start': json.dumps([PIN, self.start - 1]),
+            'standard only': json.dumps([PIN, self.start]),
+        }
+        for reason, content in cases.items():
+            with self.subTest(reason=reason):
+                if content is not None:
+                    grant.write_text(content)
+                if reason == 'standard only':
+                    (self.base / 'standard-only').touch()
+                with self.db:
+                    self.db.execute('UPDATE pixel_lease SET due=0')
+                self.assertEqual(self.send(mode='live')['role'], 'pixel')
+                self.assertEqual(self.db.execute('SELECT fallback FROM pixel_lease').fetchone(), (0,))
+
     def test_session_hands_off_after_stopping_streams(self):
         client = sim.Strap()
         status = {}
-        recorder = continuous.Recorder(self.store, PIN, status, handoff=self.handoff)
+        recorder = continuous.Recorder(self.store, PIN, status, raw=True, handoff=self.handoff)
 
         async def watch():
             task = asyncio.create_task(recorder.session(client, DEVICE))

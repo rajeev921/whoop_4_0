@@ -4,7 +4,8 @@ from pathlib import Path
 from contextlib import suppress
 SRC=Path(__file__).resolve().parent
 sys.path.insert(0,str(SRC))
-import archive,continuous,lab,pixel_sync
+import archive,continuous,lab,ownership,pixel_sync
+from ownership import controls_allowed
 
 HOME=Path.home()
 OLD=HOME/'Downloads'/'Strap-Check'
@@ -49,7 +50,19 @@ def radio_pin(base, archive_pin):
         raise ValueError('Local radio binding does not match the archive')
     return binding['radio']
 
+def authorize_controls(base):
+    """Grant background controls only for this archive and collection start."""
+    pin = (base/'selected-whoop.sha256').read_text().strip()
+    start = ownership.authorized_start(float((base/'collection-start').read_text()))
+    if not re.fullmatch('[a-f0-9]{64}', pin):
+        raise ValueError('Invalid strap selection')
+    atomic(base/'vendor-controls.json', json.dumps([pin, start]).encode())
+
+
 def install():
+    if not (BASE/'collection-start').is_file():
+        raise SystemExit('Missing collection start. Use the standalone recorder or restore enrollment.')
+    start = ownership.authorized_start(float((BASE/'collection-start').read_text()))
     if not PIN.exists():
         if not (OLD/PIN.name).exists():
             raise SystemExit('Missing the saved strap selection in Downloads/Strap-Check. Restore that folder from your first run.')
@@ -69,23 +82,17 @@ def install():
     subprocess.run([str(PYTHON),'-I','-c','from bleak import BleakClient,BleakScanner'],check=True)
     APP.mkdir(exist_ok=True)
     for name in ('station.py','continuous.py','pixel_sync.py','pixel_drive.py','vault.py','vault_service.py','drive_api.py','retention.py',
-                 'live.py','monitor.py','monitor.html','archive.py','lab.py','whoop_local.py','ownership.py','history4.py','evidence.py','sleep_worker.py',
+                 'live.py','monitor.py','monitor.html','archive.py','lab.py','ble_recorder.py','ownership.py','history4.py','evidence.py','sleep_worker.py',
                  'collector.py','patterns.py','patterns.html','insights.js','protocol.py','logbook.py','phone.py',
                  'pocket.html','exchange.py','dashboard.html','PROJECT-GOAL.md',
-                 'coach.py','coach.html','coach.js','staging.py','stages.json','alarm4.py'):
+                 'coach.py','coach.html','coach.js','staging.py','stages.json','alarm4.py','NOTICE.md'):
         atomic(APP/name,(SRC/name).read_bytes())
     db=archive.Archive(DB,pin,pinned=True,compact=True)
     try:
-        if (BASE/'collection-start').exists():
-            import ownership
-            start = float((BASE/'collection-start').read_text())
-            if db.since is None:
-                ownership.initialize(db.db, start)
-                db.since = start
-            elif db.since != start:
-                raise SystemExit('Collection boundary mismatch')
-        n,failed=continuous.import_previous(OLD,db,pin)
-        print('Imported earlier packets:',n,'Skipped unreadable captures:',failed)
+        if db.since is None:
+            ownership.initialize(db.db, start)
+        elif db.since != start:
+            raise SystemExit('Collection boundary mismatch')
     finally:
         db.close()
 
@@ -158,13 +165,21 @@ async def worker():
         if STOP.exists():
             return
         pin=PIN.read_text().strip()
+        try:
+            start = ownership.authorized_start(float((BASE/'collection-start').read_text()))
+        except (OSError, ValueError) as exc:
+            raise SystemExit('Missing or invalid collection start. Recording stopped.') from exc
         store=archive.Archive(DB,pin,pinned=True,compact=True)
-        status={'station':True, 'version':'1.0'}
-        handoff = pixel_sync.Handoff(store.db) if store.since is not None else None
-        recorder=continuous.Recorder(store,radio_pin(BASE,pin),status,raw=not (BASE/'standard-only').exists(),
+        if store.since != start:
+            store.close()
+            raise SystemExit('Missing or inconsistent collection start. Recording stopped.')
+        controls = controls_allowed(BASE, pin, store.since)
+        status={'station':True, 'version':'1.0', 'vendorControls':controls}
+        handoff = pixel_sync.Handoff(store.db)
+        recorder=continuous.Recorder(store,radio_pin(BASE,pin),status,raw=controls,
                                      handoff=handoff)
         token=secrets.token_urlsafe(32)
-        server=lab.server(DB,status,0,token,feed=recorder.feed,alarm=recorder.alarm)
+        server=lab.server(DB,status,0,token,feed=recorder.feed,alarm=recorder.alarm if controls else None)
         thread=threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
         loop=asyncio.get_running_loop()
@@ -228,10 +243,12 @@ def show():
 
 def main():
     os.umask(0o077)
-    parser=argparse.ArgumentParser()
+    parser=argparse.ArgumentParser(allow_abbrev=False)
     opts=parser.add_mutually_exclusive_group()
-    for flag in ('login','stop','worker','standard','full'):
+    for flag in ('login','stop','worker','standard'):
         opts.add_argument('--'+flag,action='store_true')
+    opts.add_argument('--full',action='store_true',
+                      help='Authorize background vendor stream controls and enrolled history operations for the selected strap')
     args=parser.parse_args()
     BASE.mkdir(parents=True,exist_ok=True,mode=0o700)
     if args.worker:
@@ -245,7 +262,9 @@ def main():
         stop()
     if args.standard:
         (BASE/'standard-only').touch()
+        (BASE/'vendor-controls.json').unlink(missing_ok=True)
     if args.full:
+        authorize_controls(BASE)
         (BASE/'standard-only').unlink(missing_ok=True)
     if not locked():
         install()

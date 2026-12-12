@@ -1,12 +1,12 @@
-# Strap Lab 0.4 • What is possible with a WHOOP 4.0?
+# Strap Lab 0.4 • Historical feature comparison
 
-**Historical comparison.** See [the v0.9 coaching guide](COACH.md) for the installed daily views and remaining limits. The v0.4 comparison below predates live device work and the four-class model.
+This comparison describes an early prototype before live testing, Pixel recording, cloud backups or the four-stage sleep estimate. For current functionality and limitations see [the setup guide](README.md) and [daily coaching](COACH.md).
 
-Personal analytics review · 12 December 2026 · Germany
+Strap Lab is an independent fitness recorder. It has no affiliation with or endorsement from WHOOP, Inc. or the other companies listed below. Product names identify comparison points. The project uses its own calculations and grants no access to vendor services.
 
-**Start with the actual recordings.** A feature advertised for a subscription does not establish that the 4.0 transmits its inputs in a documented format. This build works locally with no WHOOP API calls. Whether this particular second-hand strap can deliver usable records remains untested. Features vary by generation, region, account and firmware.
+The prototype used locally recorded data without calling the WHOOP API. Advertised features may require inputs unavailable through Bluetooth. The comparisons may vary with device generation, region, account and firmware. Do not use these estimates for diagnosis, treatment, clinical monitoring or emergencies.
 
-## 1 • WHOOP first
+## 1 • Features associated with WHOOP devices
 
 | WHOOP offering | Local counterpart | Limit or missing input |
 | --- | --- | --- |
@@ -23,11 +23,9 @@ Personal analytics review · 12 December 2026 · Germany
 | Life • ECG, irregular rhythm notifications and blood pressure | Separate log for externally measured blood pressure | WHOOP markets these with MG. 4.0 cannot supply an MG ECG. No arrhythmia screening or inferred blood pressure. |
 | Other services • labs and cycle insights | Cycle-day input and habit tags | No lab interpretation, fertility, pregnancy, contraception or cycle predictions. |
 
-The most useful target on this hardware is the nonclinical functionality of One and Peak. WHOOP Life is the comparison ceiling, not a feature guarantee. No paid service is unlocked by this project.
-
 ## 2 • Additional platform comparisons
 
-| Ecosystem and documented feature | Implemented here | Remaining difference |
+| Ecosystem and documented feature | Implemented in the prototype | Remaining difference |
 | --- | --- | --- |
 | Apple Watch • Activity rings and Vitals | Three editable goals for overnight time, movement hours and seven-day zone time. Overnight personal ranges. | Movement hours use wrist motion. A wrist sensor does not confirm standing. No active calorie ring or push notifications. |
 | Apple • training load and workout effort | Latest seven vs preceding 28 days, effort × minutes, scenario planning | Simple thresholds use five-minute medians. Short bursts can disappear. |
@@ -39,26 +37,24 @@ The most useful target on this hardware is the nonclinical functionality of One 
 | Garmin • Body Battery and stress | Logged energy, historical estimates and comparison error | No continuous energy reserve estimate. |
 | Garmin • Health Snapshot, sleep and sports tools | Rolling two-minute pulse and packet check, rest chart, nap logging, lap totals, session effort and pace | No Pulse Ox from the strap, dedicated respiration measurement, onboard navigation, elevation, running dynamics or native FIT parser. |
 
-## 3 • What is distinctive about this implementation?
-
-The reviewed vendor pages do not establish that any idea is unique worldwide. These combinations prioritize auditability and control.
+## 3 • How to interpret prototype results
 
 1. **Revisit a spike in context.** Compare pulse against the same time and then against the same time with similar movement. The sustained-difference table repeats its search at 95% coverage and shows how many earlier days support it.
 2. **Check a habit claim.** In Experiments set Late dinner, next day, pulse 01–05. Hold Training constant. Compare alternative weekday and signal-quality rules, then inspect the dates and the range obtained by dropping one pair. This is exploratory. A stable association still has possible confounders.
 3. **Make a model compete against a simple baseline.** In Review, compare how well the five closest earlier nights estimated your reported energy, stress or mood against the usual historical rating. Each replay uses only prior dates. Lower mean absolute error wins. Self-reports, incomplete logs, later edits and changing routines can distort both estimates.
 4. **Separate effort from pulse.** A strength session can have substantial external volume and moderate pulse. Load, volume and measured pulse stay separate. TCX imports stay separate too, so another app cannot silently double a workout.
-5. **See how little the hardware reported.** Select Data quality or run the two-minute check. Count usable seconds, gaps, off-wrist flags and accepted intervals. Raw records remain local. Missing data is never interpreted as a low pulse.
-6. **Keep the archive reusable.** The date filter suppresses older sensor days in Patterns, and the local APIs, packet records and calculation source allow independent analysis. The filter leaves raw history accessible. Avoid collecting or inspecting a previous owner's measurements.
+5. **Check coverage.** Select Data quality or run the two-minute check. Count usable seconds, gaps, off-wrist flags and accepted intervals. Missing data is never interpreted as a low pulse.
+6. **Protect personal data.** The date filter in Patterns only changes the display. Verify the collection start before gathering history. Do not collect or inspect someone else's measurements.
 
 ## 4 • How to validate on the first week
 
-* First 2 minutes • inspect services, live pulse and contact. Review channels and timestamps with the check command. Keep history sync in preview mode.
+* First 2 minutes • inspect services, live pulse and contact. Review channels and timestamps with the check command. Leave history collection disabled.
 * First 15 minutes • compare a quiet stretch and an ordinary walk. Verify pulse changes, motion if available, missing sections, charge and clock. Do not equate packet counts with individual beats.
 * First night • record actual rest times separately. Compare the next morning against the quiet-wrist rule. Tune the movement threshold or enter a manual interval. Check whether valid RR intervals cover enough of the night.
 * First week • log explicit yes and no answers and record ratings independently before looking at estimates. Compare recordings with a trusted reference if available. Do not use this prototype to make medical decisions.
 * After five weeks • check seven qualifying recent days and at least 24 qualifying days in the earlier 28. Only interpret estimates alongside the number of earlier observations and data quality.
 
-## 5 • What would unlock more?
+## 5 • Evidence needed to extend the prototype
 
 | Needed input | Potential next development | Validation gate |
 | --- | --- | --- |

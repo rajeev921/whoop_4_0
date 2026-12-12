@@ -2,7 +2,7 @@
 import struct
 import math
 import zlib
-from whoop_local import HR_MEASUREMENT as HR, BATTERY, parse_hr
+from ble_recorder import HR_MEASUREMENT as HR, BATTERY, parse_hr
 
 SERVICE, WRITE, RESPONSE, EVENT, DATA = [
     f"6108000{i}-8d6d-82b8-614a-1c8cb0f8dcc6" for i in range(1, 6)

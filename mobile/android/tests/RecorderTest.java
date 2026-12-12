@@ -50,6 +50,25 @@ public final class RecorderTest {
         check(!PulseDecoder.supportedFirmware(version,2));
     }
 
+    private static void consent() {
+        check(RecordingMode.fromAction(null) == null);
+        check(RecordingMode.fromAction("") == null);
+        check(RecordingMode.fromAction("local.straplab.phone.STOP") == null);
+        check(RecordingMode.fromAction("local.straplab.phone.CONTROLS ") == null);
+        RecordingMode passive = RecordingMode.fromAction(RecordingMode.STANDARD.action);
+        RecordingMode explicit = RecordingMode.fromAction(RecordingMode.CONTROLS.action);
+        check(passive == RecordingMode.STANDARD && explicit == RecordingMode.CONTROLS);
+        // Automatic retries keep the selected mode. A saved pin, a previous
+        // session or pending stop cannot authorize a vendor command in Standard.
+        for (int op = -255; op <= 255; ++op) {
+            check(!passive.allowsCommand(op));
+            check(explicit.allowsCommand(op) == (op == 3 || op == -3 || op == 63
+                    || op == -63 || op == 7 || op == 26));
+        }
+        check(RecordingMode.fromAction(explicit.action).allowsCommand(-63));
+        check(!RecordingMode.fromAction(passive.action).allowsCommand(-63));
+    }
+
     private static void frames() {
         long clock = 1700000000000L;
         byte[] compact = new PulseDecoder().frames(hex("aa1800ff280100f1536500000000000000000000000000004ad4a696")).get(0);
@@ -142,10 +161,11 @@ public final class RecorderTest {
     }
 
     public static void main(String[] args) {
+        consent();
         commands();
         frames();
         highRate();
         handoff();
-        System.out.println("Recorder guards passed: command whitelist, firmware, charge, R10/R11, cutoff, CRC, cooldown and handoff");
+        System.out.println("Recorder consent, command whitelist, firmware, charge, R10/R11, cutoff, CRC, cooldown and handoff passed");
     }
 }

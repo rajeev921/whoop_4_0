@@ -1,6 +1,7 @@
 """Local archive. A single database belongs to one strap or one simulation."""
 import hashlib
 import json
+import math
 import sqlite3
 import time
 from pathlib import Path
@@ -8,6 +9,38 @@ import protocol as p
 import ownership
 
 FIELDS = 'hr rr battery contact energy green red_ir red ir temp ambient drive1 drive2 resp quality gx gy gz g2x g2y g2z ax ay az wx wy wz event marker contact_raw word80 word82 ppg_span vendor_battery sensor_sec subticks record_index span_A span_B span_C span_D strap_charge voltage_mv charging'.split()
+
+
+def standalone_measurement(channel, raw, received, since, *, history=False):
+    """Allow only complete, dated measurements in standalone captures and exports."""
+    if (since is None or type(received) not in (float, int) or not math.isfinite(received)
+            or not since <= received <= time.time() + 5 or not raw):
+        return False
+    if channel == p.BATTERY:
+        return len(raw) == 1 and raw[0] <= 100
+    if channel == p.HR:
+        try:
+            return (len(raw) <= 69 and not raw[0] & 0xe0 and p.parse_hr(raw).bpm <= 255)
+        except ValueError:
+            return False
+    # Never infer a measurement time from arrival for stored or vendor data.
+    # Exclude logs, metadata, unsolicited history, markers and unknown layouts.
+    if channel != p.DATA or len(raw) < 11 or p.frame(raw[4:-4]) != raw:
+        return False
+    if raw[4] == 47:
+        if not history or (raw[5], len(raw)) not in ((12, 104), (24, 104), (25, 84)):
+            return False
+    elif raw[4] == 43:
+        if (raw[5], len(raw)) not in ((10, 1928), (11, 1932)):
+            return False
+    elif raw[4] != 40:
+        return False
+    try:
+        kind, stamp, values, _ = p.metrics(channel, raw)
+    except (ValueError, IndexError, p.struct.error):
+        return False
+    clock = stamp if kind == 'history' else values.get('sensor_sec')
+    return clock is not None and since <= clock <= received + 5
 
 
 class Archive:
@@ -34,10 +67,14 @@ class Archive:
             if self.db.execute("SELECT v FROM meta WHERE k='device'").fetchone()[0] != signature:
                 raise ValueError('This database belongs to another device or demo. Choose a new --db.')
         self.path = path
+        self.demo = signature == 'demo'
         self.since = ownership.cutoff(self.db)
 
     def add(self, channel, raw, received=None, *, publish=None):
         received = time.time() if received is None else received
+        if not self.demo and channel in p.NOTIFY and len(raw) >= 5 and raw[4] == 47:
+            if self.since is None or channel != p.DATA or raw != p.frame(raw[4:-4]):
+                return 'outside-history-window'
         # Identity responses can contain private material unrelated to sensors.
         if channel==p.RESPONSE and (len(raw)<11 or raw[4]!=36 or raw[6]!=26):
             return 'omitted-response'

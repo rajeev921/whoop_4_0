@@ -19,9 +19,22 @@ import coach
 
 def panes(page):
     page.locator('#daily').wait_for()
+    assert 'unencrypted' in page.locator('#reportNotice').inner_text()
+    assert 'Weekly trends' in page.locator('#coachNav').inner_text()
+    assert 'Recovery estimate' in page.locator('#coachScores').inner_text()
+    assert 'SpO₂ · manual entry only' in page.locator('#coachVitals').inner_text()
+    assert 'Thermal signal · uncalibrated' in page.locator('#coachVitals').inner_text()
+    assert 'clinical monitoring' in page.locator('#daily').inner_text()
     for i, name in enumerate(['overview','sleep','train','stress','week']):
         page.locator('#coachNav button').nth(i).click()
         page.locator('#'+name+'Pane').wait_for()
+        if name == 'sleep':
+            assert 'Accuracy on this strap is unknown' in page.locator('#coachNight').inner_text()
+            refs = page.locator('#sleepCredit a')
+            assert refs.count() == 2
+            assert refs.first.get_attribute('href') == 'https://physionet.org/content/sleep-accel/1.0.0/'
+            assert refs.last.get_attribute('href') == 'https://opendatacommons.org/licenses/by/1-0/'
+            assert all('noreferrer' in ref.get_attribute('rel') for ref in refs.all())
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), name
         assert 'NaN' not in page.locator('#daily').inner_text()
     assert page.locator('#coachWeek tbody tr').count() == 9
@@ -84,6 +97,7 @@ def verify(browser, folder):
         assert alarm.view()['pending']
         with page.expect_download() as downloaded:
             page.locator('#portable').click()
+        assert 'unencrypted report' in page.locator('#downloadMsg').inner_text()
         output=folder/'snapshot.html'
         downloaded.value.save_as(output)
         assert 'testing-secret' not in output.read_text()

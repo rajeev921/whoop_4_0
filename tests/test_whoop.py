@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import whoop_local as w
+import ble_recorder as w
 
 
 class ParserTests(unittest.TestCase):

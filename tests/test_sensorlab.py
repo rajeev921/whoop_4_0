@@ -1,7 +1,8 @@
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stdout, redirect_stderr
 import io
 import asyncio
 import csv
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import archive
 import collector
 import lab
+import ownership
 import patterns
 import protocol as p
 import sensorlab as sl
@@ -97,6 +99,7 @@ class Bench(unittest.TestCase):
         self.assertEqual(a['samples']['ppg'][0]['a'][86],sim.waveform(86))
         with closing(archive.readonly(dest/'replay.sqlite')) as db:
             self.assertTrue(archive.info(db)['demo'])
+            self.assertTrue(sl.verified_demo(db))
             self.assertEqual(lab.api(db,'/api/optical',dict(start=0,end=1),{}),None)
             self.assertEqual(lab.api(db,'/api/optical',dict(start=sim.BASE,end=sim.BASE+6),{})['wave']['ppg'][0],sim.waveform(419*3))
 
@@ -156,6 +159,27 @@ class Bench(unittest.TestCase):
             with (self.out/(file+'.csv')).open() as f:
                 self.assertEqual(len(list(csv.DictReader(f))),count)
 
+    def test_verified_fixture_respects_requested_cutoff(self):
+        self.sim()
+        with closing(archive.readonly(self.out/'recording.sqlite')) as db:
+            with patch.object(collector, 'bleak_api', side_effect=AssertionError('unexpected BLE call')):
+                self.assertTrue(sl.verified_demo(db))
+                filtered = sl.observe(db, owned_since=sim.BASE+2)
+                self.assertEqual(filtered['kinds']['motion'], 2)
+                self.assertNotIn('history', filtered['kinds'])
+                sl.export_waves(db, self.out, owned_since=sim.BASE+2)
+        with (self.out/'motion.csv').open() as stream:
+            self.assertEqual(len(list(csv.DictReader(stream))), 200)
+
+    def test_changed_fixture_cannot_bypass_boundary(self):
+        self.sim()
+        with closing(archive.Archive(self.out/'recording.sqlite', 'demo')) as store:
+            store.db.execute("UPDATE packets SET vals='{}' WHERE id=1")
+            self.assertFalse(sl.verified_demo(store.db))
+            with self.assertRaises(ValueError):
+                sl.export_waves(store.db, self.out)
+            self.assertFalse((self.out/'motion.csv').exists())
+
     def test_listen_and_cleanup(self):
         for raw in (False,True):
             store=archive.Archive(self.out/'stub.db','demo')
@@ -183,3 +207,168 @@ class Bench(unittest.TestCase):
             self.assertEqual(archive.info(store.db)['counts'],{})
         finally:
             store.close()
+
+
+class PrivateCapture(unittest.TestCase):
+    since = sim.BASE - 3599
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.out = Path(work.name)
+        self.store = archive.Archive(self.out/'session.sqlite', 'owned')
+        self.addCleanup(self.store.close)
+        self.store.since = ownership.begin(self.store.db, self.since)
+
+    def raw(self, stamp):
+        body = bytearray(sim.burst(0)[4:-4])
+        body[1] = 10
+        struct.pack_into('<I', body, 7, stamp)
+        return sim.envelope(body)
+
+    def mixed(self):
+        return (sim.marker(1) + sim.historical(0, 24) + sim.historical(1, 77)
+                + sim.historical(2, 24) + sim.historical(9999, 24)
+                + sim.envelope(bytes([48, 0, 3]) + b'private-event')
+                + sim.envelope(bytes([50, 0, 3]) + b'private-log') + sim.marker(2))
+
+    def test_fragmented_preview_keeps_only_owned_history_and_no_trace_payloads(self):
+        trace = sl.Trace(self.out, False, since=self.since)
+        session = collector.Transfer(self.store, history=True, trace=trace)
+        body = self.mixed()
+        for i in range(0, len(body), 41):
+            self.assertEqual(session.ingest(p.DATA, body[i:i+41], sim.BASE), [])
+        trace.close()
+        self.store.db.commit()
+        self.assertIn('Preview', session.finished)
+        self.assertEqual(self.store.db.execute('SELECT raw FROM packets').fetchall(),
+                         [(sim.historical(2, 24),)])
+        self.assertEqual(trace.rows, 0)
+        self.assertEqual(len((self.out/'capture.ndjson').read_text().splitlines()), 2)
+        out = self.out/'result.csv'
+        lab.export(self.store.path, out)
+        with out.open() as stream:
+            data = list(csv.DictReader(stream))
+        self.assertEqual([float(r['unix_seconds']) for r in data], [self.since+1])
+
+    def test_live_filters_prestart_undated_and_unsolicited_history_before_tracing(self):
+        trace = sl.Trace(self.out, False, since=self.since)
+        session = collector.Transfer(self.store, trace=trace)
+        kept = self.raw(self.since)
+        raw = (self.raw(0) + self.raw(self.since-1) + sim.historical(2, 24) + kept
+               + self.raw(self.since-1)[:67])
+        session.ingest(p.DATA, raw[:90], sim.BASE)
+        session.ingest(p.DATA, raw[90:], sim.BASE)
+        session.ingest(p.HR, bytes([0, 69]), self.since-1)
+        trace.close()
+        self.assertEqual(self.store.db.execute('SELECT raw FROM packets').fetchall(), [(kept,)])
+        rows = (self.out/'capture.ndjson').read_text().splitlines()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(json.loads(rows[1])[3], kept.hex())
+        with redirect_stdout(io.StringIO()):
+            sl.replay(self.out/'capture.ndjson', self.out, owned_since=self.since)
+        with closing(archive.readonly(self.out/'replay.sqlite')) as db:
+            self.assertEqual(db.execute('SELECT raw FROM packets').fetchall(), [(kept,)])
+
+    def test_missing_start_prevents_real_preview(self):
+        with patch.object(collector, 'bleak_api') as radio, self.assertRaises(ValueError):
+            asyncio.run(sl.acquire(self.out, 'example', None, 2, 'history'))
+        radio.assert_not_called()
+        self.assertFalse((self.out/'recording.sqlite').exists())
+
+    def test_real_history_only_probe_does_not_report_missing_measurements(self):
+        class HistoryOnly(sim.Strap):
+            async def write_gatt_char(self, ch, data, response):
+                await super().write_gatt_char(ch, data, response)
+                if data[6] == 22:
+                    self.emit(p.DATA, sim.marker(1) + sim.historical(2, 24) + sim.marker(2))
+
+        fake = HistoryOnly(mtu=12)
+        with patch.object(collector, 'bleak_api', return_value=(fake, None)), \
+                patch.object(collector, 'select_device', return_value='owned'), \
+                redirect_stdout(io.StringIO()):
+            asyncio.run(sl.acquire(self.out, 'owned', None, 2, 'history', owned_since=self.since))
+        report = json.loads((self.out/'channels.json').read_text())
+        self.assertEqual(report['records'], 0)
+        self.assertEqual(report['kinds'], {'history': 1})
+        self.assertEqual(report['issues'], [])
+        self.assertEqual(len((self.out/'capture.ndjson').read_text().splitlines()), 2)
+
+    def test_abbreviated_permissions_refused(self):
+        argv = ['sensorlab.py', 'probe', '--device', 'owned', '--mode', 'history',
+                '--owned', str(self.since), '--out', str(self.out/'probe')]
+        with patch('sys.argv', argv), redirect_stderr(io.StringIO()), \
+                patch.object(collector, 'bleak_api') as radio, self.assertRaises(SystemExit) as result:
+            sl.main()
+        self.assertEqual(result.exception.code, 2)
+        radio.assert_not_called()
+        self.assertFalse((self.out/'probe').exists())
+
+    def test_standard_default_on_vendor_capable_strap(self):
+        fake = sim.Strap(seconds=3)
+        args = SimpleNamespace(action='live', raw=False, standard=False, seconds=3)
+        asyncio.run(collector.collect(args, self.store, {}, emulator=fake))
+        self.assertEqual(fake.commands, [])
+        self.assertEqual(set(fake.callbacks), {p.HR, p.BATTERY})
+        self.assertEqual(archive.info(self.store.db)['counts'], dict(standard=3, battery=1))
+
+    def legacy_trace(self, simulation=False):
+        payload = self.mixed()
+        header = dict(format='strap-trace-1', simulation=simulation,
+                      fixture=['standard', 1, 32] if simulation else None)
+        parts = [header, [1, sim.BASE, p.DATA, payload[:40].hex()],
+                 [2, sim.BASE, p.DATA, payload[40:].hex()]]
+        body = ''.join(json.dumps(item)+'\n' for item in parts)
+        trailer = dict(rows=2, sha256=hashlib.sha256(body.encode()).hexdigest(),
+                       warnings=[['secret', 'legacy', 'sensitive']])
+        path = self.out/'legacy.ndjson'
+        path.write_text(body+json.dumps(trailer)+'\n')
+        return path
+
+    def test_real_legacy_replay_filters_history_and_untrusted_fields(self):
+        path = self.legacy_trace()
+        with self.assertRaises(ValueError):
+            sl.replay(path, self.out)
+        self.assertFalse((self.out/'replay.sqlite').exists())
+        with redirect_stdout(io.StringIO()):
+            sl.replay(path, self.out, owned_since=self.since)
+        with closing(archive.readonly(self.out/'replay.sqlite')) as db:
+            self.assertEqual(db.execute('SELECT raw FROM packets').fetchall(),
+                             [(sim.historical(2, 24),)])
+        self.assertNotIn('sensitive', (self.out/'channels.json').read_text())
+
+    def test_spoofed_simulation_header_cannot_bypass_cutoff(self):
+        path = self.legacy_trace(simulation=True)
+        with self.assertRaises(ValueError):
+            sl.replay(path, self.out)
+        self.assertFalse((self.out/'replay.sqlite').exists())
+
+    def test_legacy_export_checks_clock_and_requires_boundary(self):
+        with closing(archive.Archive(self.out/'old.sqlite', 'owned')) as old:
+            for stamp in (0, self.since-1, self.since):
+                old.add(p.DATA, self.raw(stamp), sim.BASE)
+            with self.assertRaises(ValueError):
+                sl.export_waves(old.db, self.out)
+            self.assertFalse((self.out/'motion.csv').exists())
+            sl.export_waves(old.db, self.out, owned_since=self.since)
+            self.assertEqual(sl.observe(old.db, owned_since=self.since)['packets'], 1)
+            with (self.out/'motion.csv').open() as stream:
+                self.assertEqual({int(row['device_seconds']) for row in csv.DictReader(stream)},
+                                 {self.since})
+
+    def test_legacy_demo_label_never_relaxes_either_boundary(self):
+        with closing(archive.Archive(self.out/'legacy.sqlite', 'demo')) as old:
+            for stamp in (self.since-1, self.since, self.since+1):
+                old.add(p.DATA, self.raw(stamp), sim.BASE)
+            self.assertFalse(sl.verified_demo(old.db))
+            for operation in (lambda: sl.observe(old.db), lambda: sl.export_waves(old.db, self.out)):
+                with self.assertRaises(ValueError):
+                    operation()
+            self.assertEqual(sl.observe(old.db, owned_since=self.since)['packets'], 2)
+            old.db.execute("INSERT INTO meta VALUES('collect_since',?)", (str(self.since),))
+            self.assertEqual(sl.observe(old.db)['packets'], 2)
+            self.assertEqual(sl.observe(old.db, owned_since=self.since+1)['packets'], 1)
+            sl.export_waves(old.db, self.out, owned_since=self.since-1)
+        with (self.out/'motion.csv').open() as stream:
+            self.assertEqual({int(r['device_seconds']) for r in csv.DictReader(stream)},
+                             {self.since, self.since+1})

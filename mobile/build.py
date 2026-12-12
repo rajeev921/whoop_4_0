@@ -92,6 +92,7 @@ def build(sdk, dest):
             raise RuntimeError('Invalid collection boundary')
         (assets/'cutoff.txt').write_text(str(math.ceil(since * 1000)), encoding='ascii')
         (assets/'index.html').write_text(shell.page(),encoding='utf-8')
+        shutil.copyfile(HERE.parent/'NOTICE.md', assets/'NOTICE.md')
         run(tools/'aapt2','compile','--dir',res,'-o',work/'resources.zip')
         unsigned = work/'base.apk'
         run(tools/'aapt2','link','-I',platform,'--manifest',android/'AndroidManifest.xml',
@@ -112,7 +113,7 @@ def build(sdk, dest):
         run(tools/'zipalign','-c','4',apk)
         with zipfile.ZipFile(apk) as z:
             names = set(z.namelist())
-            if not {'classes.dex','AndroidManifest.xml','assets/index.html',
+            if not {'classes.dex','AndroidManifest.xml','assets/index.html','assets/NOTICE.md',
                     'assets/hosts.txt','assets/cutoff.txt','res/raw/strap_ca.pem'} <= names:
                 raise RuntimeError('Missing app assets')
             if any(name.endswith(('.p12','.pass','.key','.sqlite','.json')) for name in names):

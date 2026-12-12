@@ -1,4 +1,5 @@
-from contextlib import closing
+from contextlib import closing, redirect_stderr
+import io
 from pathlib import Path
 import tempfile
 import threading
@@ -14,6 +15,7 @@ from urllib.error import HTTPError
 import archive
 import collector
 import lab
+import ownership
 import protocol as p
 
 
@@ -80,7 +82,8 @@ class Pipeline(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory()
         self.path=Path(self.temp.name)/'test.sqlite'
         self.s=archive.Archive(self.path,'example')
-        self.x=collector.Transfer(self.s,True)
+        self.s.since = ownership.begin(self.s.db, 1699999999)
+        self.x=collector.Transfer(self.s,history=True)
         self.send=lambda b:self.x.ingest(p.DATA,b,1700001000)
 
     def tearDown(self):
@@ -88,16 +91,17 @@ class Pipeline(unittest.TestCase):
         self.temp.cleanup()
 
     def test_preview(self):
-        self.x.advance=False
         self.assertEqual(self.send(marker(1)+history()+marker(2)),[])
         self.assertIn('Preview',self.x.finished)
 
-    def test_receipt_after_commit(self):
+    def test_no_receipt_even_after_commit(self):
         self.send(marker(1))
         self.send(history())
         self.send(history())
-        self.assertEqual(self.send(marker(2)),[struct.pack('<II',123,0)])
+        self.assertEqual(self.send(marker(2)),[])
+        self.s.db.commit()
         with closing(archive.readonly(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM meta WHERE k='last_saved_cursor'").fetchone())
             self.assertEqual(archive.info(db)['counts']['history'],1)
             self.assertEqual(archive.query(db,1699999999,1700000001)['series']['hr'][0][1],75)
             self.assertIn('hex',next(lab.packets(db,raw=True)))
@@ -111,19 +115,87 @@ class Pipeline(unittest.TestCase):
 
     def test_no_unknown_ack(self):
         self.send(marker(1)+history(77))
-        with self.assertRaises(ValueError):
-            self.send(marker(2))
+        self.assertEqual(self.send(marker(2)), [])
+        self.assertEqual(archive.info(self.s.db)['counts'], {})
 
     def test_no_start_ack(self):
-        with self.assertRaises(ValueError):
-            self.send(history()+marker(2))
+        self.assertEqual(self.send(history()+marker(2)), [])
 
     def test_commit_failure(self):
-        self.send(marker(1)+history())
-        with patch.object(self.s,'receipt',side_effect=OSError('disk error')):
+        with patch.object(self.s,'add',side_effect=OSError('disk error')), \
+                patch.object(self.s, 'receipt') as receipt:
             with self.assertRaises(OSError):
-                self.send(marker(2))
-        self.assertFalse(self.x.receipts)
+                self.send(marker(1)+history()+marker(2))
+            receipt.assert_not_called()
+
+    def test_programmatic_advance_and_missing_permissions_refused_before_ble(self):
+        with self.assertRaises(ValueError):
+            collector.Transfer(self.s, advance=True)
+        args = SimpleNamespace(action='sync', advance=True, standard=False, raw=False,
+                               vendor=True, owned_since=self.s.since)
+        with patch.object(collector, 'bleak_api') as radio:
+            for advance, vendor, since in [(True, True, self.s.since), (False, False, self.s.since),
+                                            (False, True, None), (False, True, self.s.since-1)]:
+                args.advance, args.vendor, args.owned_since = advance, vendor, since
+                with self.assertRaises(ValueError):
+                    asyncio.run(collector.collect(args, self.s, {}))
+            radio.assert_not_called()
+
+    def test_cli_cannot_advance_or_open_unowned_previews(self):
+        target = self.path.with_name('unused.sqlite')
+        with patch.object(collector, 'bleak_api') as radio, redirect_stderr(io.StringIO()):
+            for mode in ('sync', 'watch'):
+                for flags in (['--vendor'], ['--owned-since', '1700000000'],
+                              ['--vendor', '--owned-since', '1700000000', '--advance']):
+                    argv = ['lab.py', mode, '--db', str(target), '--device', 'example', *flags]
+                    with patch('sys.argv', argv), self.assertRaises(SystemExit) as failure:
+                        lab.main()
+                    self.assertEqual(failure.exception.code, 2)
+            radio.assert_not_called()
+        self.assertFalse(target.exists())
+
+    def test_control_flags_cannot_be_abbreviated(self):
+        examples = (('live', ['--v']), ('live', ['--r', '--seconds', '10']),
+                    ('sync', ['--v']), ('watch', ['--v']))
+        with patch.object(archive, 'Archive') as open_db, redirect_stderr(io.StringIO()):
+            for mode, flags in examples:
+                argv = ['lab.py', mode, '--device', 'example', '--owned-since', '1700000000', *flags]
+                with self.subTest(argv=argv), patch('sys.argv', argv), self.assertRaises(SystemExit) as error:
+                    lab.main()
+                self.assertEqual(error.exception.code, 2)
+            open_db.assert_not_called()
+
+    def test_legacy_or_out_of_window_packets_are_not_exported(self):
+        self.send(history())
+        self.s.db.commit()
+        out = self.path.with_suffix('.csv')
+        for boundary in (1700000001, None):
+            with self.s.db:
+                if boundary:
+                    self.s.db.execute("UPDATE meta SET v=? WHERE k='collect_since'", (boundary,))
+                else:
+                    self.s.db.execute("DELETE FROM meta WHERE k='collect_since'")
+            for action in ('serve', 'report', 'export', 'check', 'atlas'):
+                argv = ['lab.py', action, '--db', str(self.path)]
+                if action in ('report', 'export', 'atlas'):
+                    argv.extend(['--output', str(out)])
+                with self.subTest(action=action, boundary=boundary), patch('sys.argv', argv), \
+                        patch.object(lab, 'server') as server, self.assertRaises(ValueError):
+                    lab.main()
+                server.assert_not_called()
+                self.assertFalse(out.exists())
+
+    def test_standalone_imports_require_saved_collection_start(self):
+        target = self.path.with_name('legacy.sqlite')
+        with closing(archive.Archive(target, 'legacy')):
+            pass
+        with patch.object(lab.phone, 'merge') as merge, patch.object(lab.exchange, 'import_file') as apply:
+            for mode, flags in [('import-phone', []), ('import-health', ['--fields','weight','--apply'])]:
+                argv = ['lab.py', mode, '--db', str(target), '--input', 'unread', *flags]
+                with patch('sys.argv', argv), self.assertRaises(ValueError):
+                    lab.main()
+            merge.assert_not_called()
+            apply.assert_not_called()
 
     def test_motion_export(self):
         lab.make_demo(self.s,120)
@@ -148,12 +220,14 @@ class Pipeline(unittest.TestCase):
             with self.assertRaises(HTTPError) as err:
                 urlopen(base+'/api/status')
             self.assertEqual(err.exception.code,401)
+            err.exception.close()
             self.assertEqual(request('/api/status')['counts'],{'history':1})
             self.assertEqual(request('/api/packets?raw=1')[0]['hex'],history().hex())
             self.assertIn('rr',request('/api/series?start=1699999999&end=1700000100')['series'])
             with self.assertRaises(HTTPError) as exc:
                 request('/api/series?start=0')
             self.assertEqual(exc.exception.code,400)
+            exc.exception.close()
         finally:
             http.shutdown()
             http.server_close()
@@ -179,7 +253,9 @@ class Pipeline(unittest.TestCase):
                     self.push(history()[4:]+marker(2))
                 if data[6]==23:
                     self.push(marker(3))
-        args=SimpleNamespace(action='sync',advance=True,standard=False,raw=False,device='example',scan_seconds=1,seconds=4)
+        args=SimpleNamespace(action='sync',vendor=True,owned_since=self.s.since,
+                             standard=False,raw=False,device='example',scan_seconds=1,seconds=4)
         with patch.object(collector,'bleak_api',return_value=(Client,None)), patch.object(collector,'select_device',return_value='band'):
             asyncio.run(collector.collect(args,self.s,{}))
-        self.assertEqual(writes,[26,35,22,23])
+        self.assertEqual(writes,[26,35,22])
+        self.assertEqual(archive.info(self.s.db)['counts'], {'history':1})

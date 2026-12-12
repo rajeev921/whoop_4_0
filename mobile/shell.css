@@ -6,6 +6,10 @@ header{padding:18px 0 14px;gap:8px}header .logo{font-size:20px;letter-spacing:-.
 .pill.ok{color:#075339;background:#d3eddf}
 #phoneMessage{font-size:14px;line-height:1.55;color:var(--dim);margin:10px 0 18px;overflow-wrap:anywhere}
 #phoneMessage:empty{display:none}
+#privacy{margin:8px 0 16px;border-block:1px solid var(--line);font-size:14px;line-height:1.55}
+#privacy summary{padding:12px 0;cursor:pointer;font-weight:650}
+#privacy p{margin:0 0 12px;color:var(--dim)}
+#privacy b{color:var(--text)}
 #phoneEmpty{margin:30px 0;padding:24px;border:1px solid var(--line);border-radius:20px;background:#fff}
 #phoneEmpty p{margin-top:14px;color:var(--dim)}
 .phoneTitle{margin:20px 0 8px;gap:8px}

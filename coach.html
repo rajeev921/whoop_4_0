@@ -9,6 +9,7 @@
 #daily .tile:first-child{background:#def4e7}
 #daily .two{display:grid;grid-template-columns:1fr 1fr;gap:26px;margin-top:18px}
 #daily .two>*{min-width:0}#daily .note{font-size:13px;line-height:1.55}
+#sleepCredit{display:block;overflow-wrap:anywhere}#sleepCredit a{text-decoration:underline}
 #daily form{display:flex;flex-wrap:wrap;gap:9px;align-items:end;margin:14px 0}
 #daily label{font-size:13px;display:grid;gap:4px;flex:1;min-width:90px;color:#425b57}
 #daily input,#daily select{border:1px solid #cbd9d0;border-radius:8px;min-width:0;width:100%;padding:8px;font:inherit;color:#132f28;background:white}
@@ -32,7 +33,10 @@
 <div><h3>Last seven days</h3><div id="coachTrend"></div></div>
 </div>
 <div id="sleepPane" class="two" hidden>
-<div><h3>Four-stage estimate</h3><div id="coachNight"></div></div>
+<div><h3>Four-stage estimate</h3><div id="coachNight"></div>
+<small id="sleepCredit">Training data from Olivia Walch’s PhysioNet sleep-accel v1.0.0
+<span>https://physionet.org/content/sleep-accel/1.0.0/</span> under ODC-By 1.0
+<span>https://opendatacommons.org/licenses/by/1-0/</span></small></div>
 <div><h3>Sleep plan</h3><div id="coachPlan"></div>
 <div data-control>
 <form id="sleepPlan"><label>Goal · min<input id="planGoal" type="number" min="240" max="840" required></label><label>Wake · Berlin<input id="planWake" type="time" required></label><button>Save plan</button></form>
@@ -51,11 +55,11 @@
 <small id="setHint">Optional strength fields go together. Use 0 kg for bodyweight.</small>
 </div></div></div>
 <div id="stressPane" class="two" hidden>
-<div><h3>Physiological stress · 0–3</h3><div id="coachStress"></div></div>
+<div><h3>Quiet-period stress estimate · 0–3</h3><div id="coachStress"></div></div>
 <div><h3>Guided breathing</h3><div class="orb"><div id="breathDisc"></div><span id="breathWord">Ready</span></div>
 <div class="row" style="margin-top:10px"><button class="affirm" id="breathStart">Start two minutes</button><small id="breathLeft">4 s in · 6 s out</small></div>
 <p class="note">Follow a comfortable pace. Stop if uncomfortable.</p></div></div>
 <div id="weekPane" hidden><div id="coachWeek"></div></div>
 <small class="feedback" role="status" id="coachMsg"></small>
-<small>Local estimates · gaps stay blank · independent of WHOOP scoring · for personal trends</small>
+<small>Strap Lab calculates its own fitness estimates. Personal ranges are descriptive only. Do not rely on these readings for diagnosis, treatment, clinical monitoring or emergencies.</small>
 </section>

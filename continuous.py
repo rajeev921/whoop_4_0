@@ -13,7 +13,7 @@ import history4
 from ownership import cutoff
 from live import Feed
 import protocol as p
-from whoop_local import bleak_api, DEVICE_INFO
+from ble_recorder import bleak_api, DEVICE_INFO
 
 CHANNELS={p.HR:'Heart rate',p.BATTERY:'Battery',p.EVENT:'Events',p.RESPONSE:'Responses',p.DATA:'Live data'}
 GB=1024**3
@@ -60,11 +60,11 @@ def import_previous(folder,store,pin):
 
 
 class Recorder:
-    def __init__(self,store,pin,state,raw=True,*,handoff=None):
+    def __init__(self,store,pin,state,raw=False,*,handoff=None):
         self.store,self.pin,self.state=store,pin,state
         self.handoff = handoff
         self.link = None
-        self.raw=raw
+        self.raw = raw is True
         self.feed = Feed()
         self.alarm = Alarm()
         self.event_at = None
@@ -257,7 +257,7 @@ class Recorder:
                 await asyncio.wait_for(client.write_gatt_char(lookup(p.WRITE),payload,response=True),6)
                 if not on:
                     self.mark(code,False)
-            can_write=p.WRITE in ids and p.DATA in ids and 'write' in lookup(p.WRITE).properties
+            can_write=self.raw and p.WRITE in ids and p.DATA in ids and 'write' in lookup(p.WRITE).properties
             # On this profile the standard HR subscription throttles all
             # notifications. The vendor pulse request carries RR as well.
             direct = bool(self.recovery and self.recovery.plan and can_write
@@ -280,7 +280,7 @@ class Recorder:
                     if direct and can_write and c == p.HR:
                         continue
                     ch=lookup(c)
-                    if c in p.NOTIFY and c not in ids:
+                    if c in p.NOTIFY and (not self.raw or c not in ids):
                         continue
                     if ch and {'notify','indicate'}.intersection(ch.properties):
                         try:
@@ -483,7 +483,7 @@ class Recorder:
                 if 63 in self.stop_pending and (detached.is_set() or not client.is_connected):
                     self.defer_raw()
                 for code in sorted(self.stop_pending,reverse=True):
-                    if p.WRITE in ids and client.is_connected:
+                    if self.raw and p.WRITE in ids and client.is_connected:
                         try:
                             await toggle(code,False)
                         except Exception:

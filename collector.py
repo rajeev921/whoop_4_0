@@ -2,64 +2,76 @@
 import asyncio
 import time
 from contextlib import suppress
+from archive import standalone_measurement
+import ownership
 import protocol as p
-from whoop_local import bleak_api, select_device
+from ble_recorder import bleak_api, select_device
 
 
 class Transfer:
-    """Preview exits at first boundary. Advancing requires explicit CLI opt-in."""
-    def __init__(self, archive, advance=False):
+    """Standalone preview only. The enrolled recorder owns all strap receipts."""
+    def __init__(self, archive, advance=False, *, history=False, trace=None):
+        if advance:
+            raise ValueError('Standalone history receipts are disabled')
         self.archive = archive
-        self.advance = advance
-        self.started = False
+        self.history = history
+        self.trace = trace
         self.records = 0
-        self.last = None
         self.finished = None
-        self.receipts = set()
-        self.errors = 0
         self.streams = {c: p.Stream() for c in p.NOTIFY}
+        if not archive.demo:
+            if ownership.authorized_start(archive.since) != ownership.cutoff(archive.db):
+                raise ValueError('Missing or inconsistent collection boundary')
 
     def ingest(self, channel, data, received):
-        if channel not in p.NOTIFY:
-            self.archive.add(channel, data, received)
-            return []
-        stream = self.streams[channel]
-        frames = stream.feed(data)
-        if stream.errors:
-            raise ValueError('CRC or framing error. Transfer stopped without acknowledging this batch.')
-        receipts = []
+        # Only the deterministic simulator may retain the original fragments.
+        if self.trace and self.archive.demo:
+            self.trace.record(channel, data, received)
+        if channel in self.streams:
+            stream = self.streams[channel]
+            frames = stream.feed(data)
+            if stream.errors:
+                raise ValueError('CRC or framing error. Preview stopped.')
+        else:
+            frames = [data]
         for raw in frames:
-            kind = self.archive.add(channel, raw, received)
-            if raw[4] == 47:
-                self.records += 1
-                if kind != 'history':
-                    self.errors += 1
-            if kind != 'marker':
-                continue
-            if raw[6] == 1:
-                self.started = True
-            elif raw[6] == 3:
-                self.finished = 'Strap reported end of history'
-            elif raw[6] == 2:
-                self.archive.db.commit()
-                if not self.advance:
-                    self.finished = 'Preview saved. No history receipt sent.'
+            if channel == p.DATA and raw[4] == 49:
+                if raw[6] in (2, 3):
+                    self.finished = 'Preview complete. No history receipt sent.'
+                # Markers are transport state, never a personal measurement.
+                if not self.archive.demo:
+                    if self.finished and self.history:
+                        break
                     continue
-                if not self.started or not self.records or self.errors or len(raw) < 29:
-                    raise ValueError('Incomplete or unsupported batch. Saved locally, cursor unchanged.')
-                if any(s.buf for s in self.streams.values()):
-                    raise ValueError('Fragment still pending at batch end. Cursor unchanged.')
-                end = raw[17:25]
-                if end in self.receipts:
-                    raise ValueError('Repeated cursor. Stopping transfer.')
-                self.archive.receipt(end)
-                self.receipts.add(end)
-                receipts.append(end)
-                self.records = 0
-        return receipts
+            if not self.archive.demo and not standalone_measurement(
+                    channel, raw, received, self.archive.since, history=self.history):
+                continue
+            kind = self.archive.add(channel, raw, received)
+            if kind == 'history':
+                self.records += 1
+            if self.trace and not self.archive.demo:
+                self.trace.record(channel, raw, received)
+        return []
 
 
 async def collect(args, archive, status, *, emulator=None, trace=None):
+    if getattr(args, 'advance', False):
+        raise ValueError('Standalone history receipts are disabled')
+    history = args.action == 'sync'
+    listen = getattr(args, 'listen', False)
+    vendor = getattr(args, 'vendor', False) or args.raw
+    if history and (not vendor or args.raw):
+        raise ValueError('History preview requires explicit vendor permission')
+    if args.standard and vendor:
+        raise ValueError('Choose standard or vendor mode')
+    if args.raw and not 0 < args.seconds <= 300:
+        raise ValueError('Raw mode requires a duration up to 300 seconds')
+    if archive.demo and emulator is None:
+        raise ValueError('A simulation archive cannot capture real devices')
+    if history and not archive.demo:
+        if ownership.authorized_start(getattr(args, 'owned_since', None)) != archive.since:
+            raise ValueError('History preview requires the saved collection start')
+    transfer = Transfer(archive, history=history, trace=trace)
     if emulator is None:
         client_cls, _ = bleak_api()
     else:
@@ -73,9 +85,6 @@ async def collect(args, archive, status, *, emulator=None, trace=None):
     overflow = False
     detached = False
     seq = 0
-    listen = getattr(args,'listen',False)
-    history = args.action == 'sync'
-    transfer = Transfer(archive, history and args.advance)
 
     def push(channel, data):
         nonlocal overflow
@@ -97,13 +106,13 @@ async def collect(args, archive, status, *, emulator=None, trace=None):
 
         async def send(code, arg=None):
             nonlocal seq
-            if listen:
-                raise ValueError('Vendor writes disabled in listen mode')
+            if not vendor or listen or code not in (3, 22, 26, 35, 63):
+                raise ValueError('Unsupported standalone control')
             await asyncio.wait_for(client.write_gatt_char(
                 char(p.WRITE), p.command(code, seq, arg), response=True), 12)
             seq = (seq+1) % 256
 
-        custom = bool((char(p.WRITE) or listen) and char(p.DATA)) and not args.standard
+        custom = bool(vendor and char(p.WRITE) and char(p.DATA))
         if listen and (args.raw or history):
             raise ValueError('Listen mode does not request streams')
         if history and not custom:
@@ -177,17 +186,10 @@ async def collect(args, archive, status, *, emulator=None, trace=None):
                     continue
                 if c in (p.DATA,p.HR):
                     last_packet = time.monotonic()
-                if trace:
-                    trace.record(c,chunk,when)
                 before = transfer.records
-                ends = transfer.ingest(c,chunk,when)
-                if before != transfer.records or ends:
+                transfer.ingest(c,chunk,when)
+                if before != transfer.records:
                     last_history = time.monotonic()
-                for end in ends:
-                    if not history or not args.advance or overflow or detached:
-                        raise ConnectionError('Cannot acknowledge batch')
-                    await send(23, b'\1' + end)
-                    print('Saved and acknowledged history batch', len(transfer.receipts), flush=True)
                 if history and transfer.finished:
                     print(transfer.finished, flush=True)
                     status['state'] = transfer.finished

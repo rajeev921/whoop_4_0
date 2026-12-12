@@ -56,6 +56,15 @@ def page():
 TOP = """
 <div class="pill" id="phoneLink" role="status">Offline</div></header>
 <p id="phoneMessage" role="status">Waiting for the Mac</p>
+<details id="privacy">
+ <summary>Recording, privacy and wellness</summary>
+ <p>Strap Lab is independent and unaffiliated with WHOOP. Use only a strap you own or are authorized to use. Treat estimates as personal wellness trends. They cannot diagnose illness or guide medical treatment.</p>
+ <p><b>Standard</b> uses Bluetooth heart rate, beat intervals and battery when the strap offers them.
+ <b>Allow controls</b> permits proprietary queries and stream changes during this phone session.
+ Extra sensors can increase battery use and interrupt another connection. Stop recording before changing modes.</p>
+ <p>Readings and saved reports use private app storage. Pairing enables automatic two-way sync with your Mac over trusted Wi-Fi, including raw phone readings. The Mac has separate recording controls.</p>
+ <p>Optional encrypted Google Drive backups require a configured Mac. Uploads can use mobile data. Without verified backups, recordings can fill local storage. Mac HTML reports and CSV exports are unencrypted. Keep them private.</p>
+</details>
 <section id="direct" hidden aria-label="Direct strap measurements">
  <div class="row"><h2>On this phone</h2><span id="directState">Waiting</span></div>
  <div class="direct-reading"><strong id="directHR">—</strong> bpm</div>
@@ -68,9 +77,9 @@ TOP = """
 </section>
 <p id="pixelSummary" style="white-space:pre-line;font-size:14px;line-height:1.55;margin:10px 0"></p>
 <section id="phoneEmpty">
- <div class="cap">Mac archive</div><h1>Your first sync</h1>
- <p>Connect this phone and your Mac to the same Wi-Fi. Keep Strap Lab running on the Mac.</p>
- <p>Tap Record to collect on this Pixel away from the Mac. The last Mac report stays available offline.</p>
+ <div class="cap">Getting started</div><h1>Record on this phone</h1>
+ <p>Tap Record and choose Standard or Allow controls. Confirm only your own strap. You can record away from a Mac.</p>
+ <p>Pairing is optional. To sync with an enrolled Mac, connect both devices to the same trusted Wi-Fi and tap Pair Mac. The last report stays available offline.</p>
 </section>
 <div id="phoneReport" hidden>
  <div class="row phoneTitle"><h1>Mac archive</h1><span class="pill" id="phoneAge"></span></div>

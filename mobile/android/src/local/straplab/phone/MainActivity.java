@@ -62,11 +62,12 @@ public final class MainActivity extends Activity implements RecorderService.View
     private Button macButton, strapButton, periodButton;
     private MacClient client;
     private TextView recorderStatus;
-    private AlertDialog strapDialog;
+    private AlertDialog strapDialog, modeDialog;
     private final Runnable summaryTick = this::refreshSummary;
     private AlertDialog pairingDialog;
     private int period;
-    private boolean ready, visible, syncing, direct, pendingPermission;
+    private boolean ready, visible, syncing, direct;
+    private RecordingMode pendingPermission;
     private volatile int generation;
 
     @Override protected void onCreate(Bundle state) {
@@ -88,7 +89,7 @@ public final class MainActivity extends Activity implements RecorderService.View
         });
         strapButton = button(bar, 1.35f, false, v -> {
             if (direct) RecorderService.stopRecording();
-            else requestStrap();
+            else chooseRecording();
         });
         periodButton = button(bar, .81f, false, v -> choosePeriod());
         periodButton.setContentDescription("Report time window and pairing options");
@@ -229,7 +230,9 @@ public final class MainActivity extends Activity implements RecorderService.View
     }
 
     private String pairMessage() {
-        return "Keep both devices on the same Wi-Fi. Enter the 10 digits shown on your Mac here on your phone.\n\n"
+        return "Enter the 10 digits from your own Mac on trusted Wi-Fi. "
+                + "Pairing syncs health data both ways automatically, including raw phone readings. "
+                + "Your Mac can enable encrypted Google Drive backup over Wi-Fi or mobile data.\n\n"
                 + client.addressHint();
     }
 
@@ -369,33 +372,57 @@ public final class MainActivity extends Activity implements RecorderService.View
         });
     }
 
-    private void requestStrap() {
+    private void chooseRecording() {
+        if (!visible || direct || modeDialog != null || pendingPermission != null) return;
+        AlertDialog prompt = new AlertDialog.Builder(this).setTitle("How should this phone record?")
+                .setMessage("Use only a strap you own or have permission to use. "
+                        + "Your choice lasts until you stop, including screen-off recording and reconnects.\n\n"
+                        + "Standard uses Bluetooth heart rate, beat intervals and battery when available. "
+                        + "It sends no proprietary commands.\n\n"
+                        + "Allow controls lets this phone query firmware and charge, start and stop pulse "
+                        + "and high-rate motion and optical streams, and retry unfinished stops. "
+                        + "This can drain the battery faster or interrupt other apps.\n\n"
+                        + "The app saves readings locally. A paired Mac syncs them automatically and can "
+                        + "enable encrypted Drive backup. Mac report exports are unencrypted. "
+                        + "Wellness estimates cannot diagnose illness. Strap Lab is independent of WHOOP.")
+                .setNegativeButton("Cancel", null)
+                .setNeutralButton("Standard", (d, which) -> requestStrap(RecordingMode.STANDARD))
+                .setPositiveButton("Allow controls", (d, which) -> requestStrap(RecordingMode.CONTROLS))
+                .create();
+        modeDialog = prompt;
+        prompt.setOnDismissListener(d -> { if (modeDialog == prompt) modeDialog = null; });
+        prompt.show();
+    }
+
+    private void requestStrap(RecordingMode choice) {
+        if (!visible || direct) return;
         String[] permissions = RecorderService.permissions();
         for (String p : permissions) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
-                pendingPermission = true;
+                pendingPermission = choice;
                 requestPermissions(permissions, ACCESS_BT);
                 return;
             }
         }
-        beginStrap();
+        beginStrap(choice);
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
         super.onRequestPermissionsResult(code, permissions, grants);
-        if (code != ACCESS_BT || !pendingPermission) return;
-        pendingPermission = false;
+        if (code != ACCESS_BT || pendingPermission == null) return;
+        RecordingMode choice = pendingPermission;
+        pendingPermission = null;
         if (!visible) return;
         boolean allowed = grants.length == RecorderService.permissions().length;
         for (int value : grants) allowed &= value == PackageManager.PERMISSION_GRANTED;
-        if (allowed) beginStrap();
+        if (allowed) beginStrap(choice);
         else recorderStatus.setText("Recording off · allow nearby devices and notifications in Settings.");
     }
 
-    private void beginStrap() {
+    private void beginStrap(RecordingMode choice) {
         if (!visible || direct) return;
         try {
-            RecorderService.start(this);
+            RecorderService.start(this, choice);
             web.evaluateJavascript("window.scrollTo(0,0)",null);
         } catch (IllegalStateException | SecurityException unavailable) {
             recorderStatus.setText("Phone recording unavailable. Check app permissions.");
@@ -455,6 +482,7 @@ public final class MainActivity extends Activity implements RecorderService.View
         ui.removeCallbacks(summaryTick);
         syncing = false;
         client.stop();
+        if (modeDialog != null) modeDialog.dismiss();
         if (strapDialog != null) strapDialog.dismiss();
         if (pairingDialog != null) pairingDialog.dismiss();
         if (ready) web.evaluateJavascript("window.strapStatus('',false)", null);

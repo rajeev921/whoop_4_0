@@ -10,11 +10,11 @@
 <svg id="plot" viewBox="0 0 340 142" role="img" aria-label="Recent pulse"></svg>
 <div class="row"><button id="connect" class="accent">Connect strap</button><button id="stop" disabled>Stop</button></div>
 <p class="muted" id="status" role="status">Use the heart rate broadcast of a strap you own.</p></article>
-<section><h2>Session notes</h2><p id="warn"></p><div id="events">No sessions saved in this browser.</div><small>Export before clearing your browser data. Your records stay on this device until you transfer the file.</small></section>
+<section><h2>Session notes</h2><p id="warn"></p><div id="events">No sessions saved in this browser.</div><small>This browser saves readings locally. Export before clearing browser data. Anyone with the unencrypted JSON can read your measurements.</small></section>
 <section><h2>Short recordings</h2>
 <p>Keep this page in the foreground. Stop the PC collector first. Connect only your device and check the pulse is changing. Sessions stop after two hours or a disconnect.</p>
-<small>This uses the standard Bluetooth Heart Rate service. Stored WHOOP history and motion require the PC collector.</small>
-<details><summary>How to transfer a session</summary><p>Press Stop, download the session and transfer the JSON privately to your computer. In the activated Strap Lab folder, run <code>python lab.py import-phone --input FILE.json</code> with your filename. Use the same PC archive as the paired strap.</p></details>
+<small>This browser page uses standard Bluetooth heart rate for personal fitness only. The separate Pixel app supports motion recording on compatible straps.</small>
+<details><summary>How to transfer a session</summary><p>Press Stop and transfer your JSON file privately to your computer. In the Strap Lab folder, run <code>python3 -B lab.py import-phone --input FILE.json</code> with your filename. Use your own standalone archive for the same strap. It must have a collection start at or before the session.</p></details>
 <details><summary>If Bluetooth is unavailable</summary><p>Use a compatible mobile browser in a secure context. With an authorized USB debugging connection, run the PC server and <code>adb reverse tcp:8765 tcp:8765</code>, then open <code>http://127.0.0.1:8765/pocket</code> on Android. This page works independently after loading while it stays open. It cannot enable heart rate broadcast.</p></details>
 </section></main>
 <script>

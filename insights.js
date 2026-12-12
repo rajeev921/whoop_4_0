@@ -4,12 +4,12 @@ const zcolors=['#becbc4','#5ba8a2','#207769','#e3ac47','#da7747','#943d52'];
 let book={},prefs={},stats=[],trend='pulse',control='',future=30,scenario=2;
 const formRanges={
  lean:['Lean mass · %',1,100],
- steps:['Steps',0,200000],weight:['Weight · kg',1,600],oxy:['Oxygen · %',1,100],systolic:['Systolic · mmHg',1,400],diastolic:['Diastolic · mmHg',1,300],breaths:['Breaths / min',1,100],vo2:['VO₂ max · ml/kg/min',1,150],nap:['Nap · min',0,720],mood:['Mood · 1–5',1,5],stress:['Stress · 1–5',1,5],energy:['Energy · 1–5',1,5],awake:['Awake in bed · min',0,1440],water:['Water · ml',0,30000],calories:['Food · kcal',0,30000],protein:['Protein · g',0,1000],cycle:['Cycle day',1,365]
+ steps:['Steps',0,200000],weight:['Weight · kg',1,600],oxy:['SpO₂ (manual) · %',1,100],systolic:['Systolic · mmHg',1,400],diastolic:['Diastolic · mmHg',1,300],breaths:['Breaths / min',1,100],vo2:['VO₂ max · ml/kg/min',1,150],nap:['Nap · min',0,720],mood:['Mood · 1–5',1,5],stress:['Self-rated stress · 1–5',1,5],energy:['Energy · 1–5',1,5],awake:['Awake in bed · min',0,1440],water:['Water · ml',0,30000],calories:['Food · kcal',0,30000],protein:['Protein · g',0,1000],cycle:['Cycle day',1,365]
 };
 const sessionFields={minutes:['Duration · min',1,1440],effort:['Effort · 1–10',1,10],km:['Distance · km',0,2000],sets:['Sets',1,1000],reps:['Reps per set',1,1000],kg:['Weight · kg',0,1500]};
 const prefFields={restGoal:['Rest goal · min',240,840],weekly:['Z1+ weekly min',5,4000],movement:['Active hours goal',1,24],quiet:['Quiet limit · mg',1,1000]};
 for(let i=1;i<=5;i++)prefFields['zone'+i]=['Zone '+i+' starts · bpm',29+i,244+i];
-const metrics={tcxMinutes:['TCX time','min'],tcxKm:['TCX distance','km'],pulse:['Overnight pulse','bpm'],variability:['Overnight RMSSD','ms'],thermal:['Thermal signal','counts'],rest:['Rest window','min'],active:['Z1+ time','min'],load:['Pulse load','points'],busy:['Movement hours','h'],rpe:['Session load','points'],volume:['Strength volume','kg'],distance:['Workout distance','km'],...Object.fromEntries(Object.entries(formRanges).map(([k,[v]])=>[k,v.split(' · ')]))};
+const metrics={tcxMinutes:['TCX time','min'],tcxKm:['TCX distance','km'],pulse:['Overnight pulse','bpm'],variability:['Overnight RMSSD','ms'],thermal:['Thermal signal · uncalibrated','counts'],rest:['Rest window','min'],active:['Z1+ time','min'],load:['Pulse load','points'],busy:['Movement hours','h'],rpe:['Session load','points'],volume:['Strength volume','kg'],distance:['Workout distance','km'],...Object.fromEntries(Object.entries(formRanges).map(([k,[v]])=>[k,v.split(' · ')]))};
 const total=a=>a.reduce((x,y)=>x+y,0);
 const hm=m=>N(m)?Math.floor(Math.round(m)/60)+'h '+Math.round(m)%60+'m':'—';
 const minute=s=>Number(s.slice(0,2))*60+Number(s.slice(-2));
@@ -205,7 +205,7 @@ function logView(){
  panel('Workouts',sessionsTable(s,true)+form('sessionForm',field('name','text','Activity or exercise','','required maxlength="60"')+field('start','time','Start time')+inputs(sessionFields,{}),'Add workout')+hint('Name, duration and effort are required. Log separate exercises as separate blocks of time. Enter all three lifting fields together.'))+
  panel('Your targets and thresholds',hint('Example values only. These settings apply to the entire comparison period. First day hides older sensor dates from Patterns after saving on the server. It leaves the packet archive intact.')+
  form('prefForm',inputs(prefFields,prefs,true)+field('alarm','time','Preferred wake time',prefs.alarm,'required')+(embedded||db.demo?'':field('first','date','First day worn by me',prefs.first)),'Save settings'))+
- externalView()+panel('Backup',hint(embedded?'Changes are kept in browser storage when available. Export before closing.':'Saved in this archive. Simulation edits disappear on server shutdown.')+btn('Export logbook','exportBook()')+' '+btn('Download daily CSV','dailyCSV()'))
+ externalView()+panel('Logbook exports',hint(embedded?'Changes are kept in browser storage when available. Export before closing.':db.demo?'Simulation edits disappear on server shutdown.':'The Mac saves your logbook locally. Configured Drive backups can include journal entries and logbook data.')+hint('These exports are unencrypted. Keep them private.')+btn('Export logbook','exportBook()')+' '+btn('Download daily CSV','dailyCSV()'))
 }
 function exportBook(){download((db.demo?'demo-':'')+'logbook.json',JSON.stringify({format:'strap-book-1',demo:db.demo,identity:db.identity,book},null,2))}
 function formData(form,numeric){

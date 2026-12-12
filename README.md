@@ -1,6 +1,12 @@
 # Strap Lab 1.0
 
-Strap Lab records a WHOOP 4.0 over Bluetooth and displays readings locally. This repository includes the Mac recorder and dashboards, Android app source, a strap simulator, tests, and tools for encrypted Google Drive backups and recovery.
+Strap Lab is an independent Bluetooth recorder for personal fitness data on macOS and Android. The tested device is a WHOOP 4.0. This repository includes the Mac recorder and dashboards, Android app source, a strap simulator, tests, and tools for encrypted Google Drive backups and recovery.
+
+> **Independent project.** WHOOP is a trademark of WHOOP, Inc. This project has no affiliation with WHOOP, Inc. and receives no sponsorship or endorsement from it. The name identifies compatible hardware.
+>
+> Use only devices and data you are authorized to access. The software calculates its own experimental fitness and wellness estimates. Do not rely on them for diagnosis, treatment, clinical monitoring or emergencies.
+>
+> Optional controls can change stream settings, replace an alarm or permit the strap to release stored records. Review the [operating limits](RUN-OFFLINE.md) and [sources and licensing](NOTICE.md) before use.
 
 **New here?** Try the demo, record on a Mac with your own strap, or build a standalone Pixel app. The full Pixel 10 and Mac system works on an enrolled installation. This release has no first-time installer for the complete system.
 
@@ -16,12 +22,13 @@ Strap Lab records a WHOOP 4.0 over Bluetooth and displays readings locally. This
 
 ## Get the source
 
-Use a private working directory outside cloud-synced folders. Run the examples below from the repository root.
+Use a private working directory outside cloud-synced folders. Copy the HTTPS or SSH clone URL from this repository's **Code** menu. Authenticate if required. Keep the separate private recovery repository and all personal data outside this directory. Run the examples below from the repository root.
 
 ```sh
 umask 077
-git clone https://github.com/rajeev921/whoop_4_0.git
-cd whoop_4_0
+printf '%s' 'Paste the software repository clone URL > '
+read -r software_url
+git clone -- "$software_url" local-ble-recorder && cd local-ble-recorder
 ```
 
 ## Run the demo
@@ -54,7 +61,8 @@ uv run --no-project --with-requirements requirements.txt python3 -B lab.py live 
 
 Open the full dashboard URL printed in Terminal. Wait for a current heart rate reading to confirm that data is arriving. The link can appear before Bluetooth connects. Keep it private because it contains a session credential.
 
-- `--standard` requires standard heart rate notifications and includes beat intervals and battery data when available. It sends no vendor commands or history receipts.
+- `--standard` is the default. It requires standard heart rate notifications and includes beat intervals and battery data when available. It sends no vendor commands or history receipts. `--vendor` explicitly allows proprietary live controls. `--raw` opts into high-rate capture and requires a duration of at most 300 seconds. These controls can increase battery use or interrupt other clients.
+- A new standalone database fixes the collection start at first use unless you supply an authorized `--owned-since` timestamp in Unix seconds. Never use a time before you were entitled to the readings. Existing collection boundaries cannot be moved back. Use a fresh database for a new owner or if your old database lacks a boundary.
 - Press Ctrl+C to stop recording and close the dashboard. Use `python3 -B lab.py serve` to view saved readings later without connecting to Bluetooth.
 - This session stores plaintext data in `~/.local/share/strap-lab/strap.sqlite`. It runs while the command is open. It has no automatic Drive backup, storage cleanup or Pixel handoff.
 
@@ -73,7 +81,7 @@ mkdir -m 700 "$base" &&
   python3 -B mobile/rebuild.py --fresh --base "$base" --output "$output"
 ```
 
-Transfer only `Strap-Lab-Pixel-1.2.zip` to the phone, extract it and open `Strap-Lab.apk`. Tap **Record**, allow Nearby devices and notifications, and confirm your strap. Restart recording after a phone reboot or force stop.
+Transfer only `Strap-Lab-Pixel-1.2.zip` to the phone, extract it and open `Strap-Lab.apk`. Tap **Record** and choose **Standard** for Bluetooth heart rate or **Allow controls** for firmware and charge queries and high-rate stream controls. This choice covers the current session and its reconnects. Allow Nearby devices and notifications, then confirm your strap. Restart recording after a phone reboot or force stop.
 
 **Save both directories privately.** Future updates need the original signer, certificates, collection start and APK or ZIP. The [update builder](ANDROID-REBUILD.md#if-the-app-must-be-reinstalled-or-updated) expects `collection-start` under `--base` and the contents of `Private/` plus the original APK or ZIP together in a `Phone/` subdirectory of that base. Never send `Private/` to the phone or commit it to Git.
 
@@ -83,6 +91,8 @@ The phone can record and calculate local summaries independently. Building the A
 
 On an enrolled system, the Pixel records first. The Mac can take over when awake and in range, calculate the detailed daily report and exchange readings with the phone over trusted Wi-Fi. Both devices can upload encrypted readings to the same private Drive archive. The phone needs periodic contact with the Mac to replenish its limited upload permissions.
 
+**Before pairing**, review what leaves each device. Enrolled devices exchange readings automatically. Mac backups can include journal entries. Pixel uploads may use mobile data. Downloaded HTML and CSV files are unencrypted. Anyone who obtains an export can read it. Never post recordings, diagnostic captures, credentials or dashboard links in an issue. Use the synthetic demo for bug reports.
+
 | Component | What a new owner needs |
 | --- | --- |
 | Mac services | Apple Silicon Mac, Xcode Command Line Tools with Swift, Python 3.14, uv and OpenSSL 3. Allow Bluetooth and login jobs. |
@@ -90,19 +100,19 @@ On an enrolled system, the Pixel records first. The Mac can take over when awake
 | Pixel sync | Build with your own signing and TLS keys, install the matching Mac bridge, then enroll the phone on the same trusted Wi-Fi. Ordinary Mac–phone Bluetooth pairing is insufficient. |
 | Drive and cleanup | Configure one personal Google Drive remote with `/opt/homebrew/bin/rclone` on the Mac. Create the private folder binding and encryption key, then verify the first upload by downloading and restoring it. |
 
-**Where setup stops today.** `./setup.sh` prepares two Python environments, the recorder, the phone bridge and the encryption helper. It starts no services. There is no guided command to create the first strap selection, database, Drive binding and archive key together. `provision_mac.py register` expects an already paired phone and verified archive. `./start.sh` only opens a running dashboard. Never use another person's recovery files, credentials or installer to fill these gaps.
+**Where setup stops today.** `./setup.sh` prepares two Python environments, the recorder, the phone bridge and the encryption helper. It starts no services. There is no guided command to create the first strap selection, database, Drive binding and archive key together. Replacement Mac registration requires an already paired phone, a verified archive and [explicit permission for background controls](RUN-OFFLINE.md#permission-to-control-the-strap). `./start.sh` only opens a running dashboard. Never use another person's recovery files, credentials or installer to fill these gaps.
 
 Once configured, background jobs attempt uploads about every 15 minutes. The Pixel keeps original frames for at least 24 hours and the Mac keeps full waveforms for at least 72 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
 
 ### Measurements and limits
 
-The Pixel shows recent pulse, interval-based HRV and activity summaries. The Mac adds waveform views, resting heart rate, breathing and recovery estimates, experimental sleep stages, training and stress trends, and a journal. Some views need several nights of data. Daily calculations currently use Berlin time.
+The Pixel shows recent pulse, interval-based HRV and activity summaries. The Mac adds waveform views, resting heart rate, breathing and recovery estimates, experimental sleep stages, training and stress trends, and a journal. Some views need several nights of data. The Mac coaching report uses Berlin time. Pixel daily summaries use the phone's time zone.
 
 High-rate motion and optical streams depend on firmware, battery and available storage. History cannot reconstruct every missed live waveform. The software does not provide calibrated SpO₂, skin temperature, battery capacity or biological age. See [Daily monitoring](COACH.md) for how the estimates are calculated.
 
 ## Recover an existing installation
 
-Follow [Recovery](RECOVERY.md) on a replacement Mac. You need your own private `github.share` and the original Google Drive account. The public clone excludes both recovery shares, personal measurements and signing keys. Keep an existing Pixel installation intact during recovery.
+Follow [Recovery](RECOVERY.md) on a replacement Mac. You need your own private `github.share` and the original Google Drive account. The source clone excludes both recovery shares, personal measurements and signing keys. Keep an existing Pixel installation intact during recovery.
 
 ## Daily use
 
@@ -115,13 +125,15 @@ Follow [Recovery](RECOVERY.md) on a replacement Mac. You need your own private `
 | Review the operating constraints | [Project goal](PROJECT-GOAL.md) |
 | Compare the original prototype with commercial features | [Historical feature comparison](FEATURES.md) |
 
-Keep both recovery shares, databases, reports, Android installers, signing material, login credentials and the archive key outside this public checkout. A dashboard URL contains a session credential. Keep it private.
+Keep both recovery shares, databases, reports, Android installers, signing material, login credentials and the archive key outside this source checkout. A dashboard URL contains a session credential. Keep it private.
 
 The experimental sleep classifier in `stages.json` uses Olivia Walch’s [PhysioNet sleep-accel v1.0.0](https://physionet.org/content/sleep-accel/1.0.0/) under the [ODC Attribution License](https://opendatacommons.org/licenses/by/1-0/). See [model limitations](COACH.md).
 
 ## Work with a standalone Mac archive
 
 The original `lab.py` tools default to `~/.local/share/strap-lab/strap.sqlite` and operate separately from the continuous recorder. Use an existing personal CLI archive for these examples. Choose unused output names and keep the exported HTML and CSV files private. No Bluetooth connection is needed.
+
+Standalone reports, exports and dashboard views require a saved collection start or a verified simulator database. If you have an older database without a start, preserve it separately. Use [Sensor Lab](SENSOR-LAB.md) with an explicit authorized start for inspection. Use a fresh path for new recordings.
 
 ```sh
 python3 -B lab.py check
@@ -132,11 +144,11 @@ python3 -B lab.py export --output ~/strap-records.csv
 
 `python3 -B lab.py serve` prints local browser links for the CLI archive. Patterns displays pulse, movement, rest, training, journal comparisons and coverage. CSV includes individual packet rows and beat intervals. The standalone `atlas` command accepts 1–90 days, `--until YYYY-MM-DD` and `--source history`. Use `python3 -B lab.py --help` for the full command list.
 
-Keep legacy Bluetooth sessions and imports away from the continuous recorder's database. A competing client can interrupt live capture. The older `--advance` option can free history on the strap. Only the enrolled Mac recorder should send receipts for an active installation.
+Keep standalone Bluetooth sessions and imports away from the continuous recorder's database. A competing client can interrupt live capture. Standalone `sync` and `watch` require both `--vendor` and `--owned-since` and can only preview history. A preview can save authorized readings in SQLite. `--advance` is disabled. Only an enrolled Mac with a separately verified history plan can send receipts. A receipt can let the strap discard records. The Mac verifies durable storage for new records before acknowledging them. Drive verification separately controls local cleanup.
 
 ## Optional imports for a standalone archive
 
-Preview selected Apple Health XML measurements or TCX workouts using trusted personal files. The following commands only preview. Adding `--apply` writes to the CLI archive.
+Preview selected Apple Health XML measurements or TCX workouts using trusted personal files. The following commands only preview. Adding `--apply` writes to a CLI archive with a saved collection boundary. Only use files from your authorized period.
 
 ```sh
 python3 -B lab.py import-health --input ~/export.xml --fields weight,breaths,vo2
@@ -165,7 +177,7 @@ The CLI and Mac dashboards use a loopback-only HTTP server. The URL fragment aft
 ## Interpreting raw data
 
 - Standard heart rate and optional beat intervals use Bluetooth characteristic 0x2A37. Proprietary type 40 is experimental. Two streams can report the same heartbeat. Live time and historical device time can differ.
-- History type 47 uses a version byte. Versions 12/24 provide candidate pulse, intervals, contact, gravity vectors, optical channels and temperature counts. Versions 5/7/9 have tentative pulse and interval support. Version 25 maps time and gravity on the documented 84-byte layout.
+- History type 47 uses a version byte. Standalone previews accept the 104-byte versions 12 and 24 for candidate pulse, intervals, contact, gravity vectors, optical channels and temperature counts. Version 25 maps time and gravity on the documented 84-byte layout. The decoder has tentative support for versions 5, 7 and 9, which are excluded from standalone previews.
 - Type 43 includes motion and optical bursts. The R11 layout exposes four candidate optical arrays. The implementation has no validated conversion from these counts to SpO₂ or degrees. Unrecognized payloads and recording gaps must remain distinguishable from measured values.
 
 ## Protocol references

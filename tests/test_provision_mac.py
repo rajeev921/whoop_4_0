@@ -1,5 +1,7 @@
 """Fresh Mac provisioning must never modify an existing installation or touch BLE."""
 import hashlib
+import io
+from contextlib import redirect_stderr
 import json
 import os
 from pathlib import Path
@@ -150,6 +152,36 @@ class ProvisionMac(unittest.TestCase):
             self.assertTrue(config['ProgramArguments'][3].startswith(str(self.base)))
             self.assertTrue(config['WorkingDirectory'].startswith(str(self.base)))
 
+    def test_registration_requires_explicit_vendor_controls(self):
+        with patch.object(pm, 'tool') as lookup:
+            for resume in (False, True):
+                with self.assertRaisesRegex(ValueError, 'allow-vendor-controls'):
+                    pm.register(resume=resume)
+            lookup.assert_not_called()
+        for flags in ([], ['--resume'], ['--allow-vendor']):
+            with patch.object(pm.sys, 'argv', ['provision_mac.py', 'register', *flags]), \
+                    patch.object(pm, 'register') as start, patch.object(pm.os, 'umask'), \
+                    redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                pm.main()
+            start.assert_not_called()
+            self.assertIn('--allow-vendor-controls', errors.getvalue())
+
+    def test_control_consent_is_bound_to_archive_and_start(self):
+        self.state()
+        pin = 'a' * 64
+        since = 1700000000
+        allowed = station.controls_allowed
+        self.assertFalse(allowed(self.base, pin, since))
+        station.authorize_controls(self.base)
+        self.assertTrue(allowed(self.base, pin, since))
+        self.assertFalse(allowed(self.base, 'b' * 64, since))
+        self.assertFalse(allowed(self.base, pin, since + 1))
+        (self.base/'standard-only').touch()
+        self.assertFalse(allowed(self.base, pin, since))
+        (self.base/'standard-only').unlink()
+        (self.base/'vendor-controls.json').write_text('invalid')
+        self.assertFalse(allowed(self.base, pin, since))
+
     def test_existing_plist_prevents_registration_before_drive_access(self):
         home = self.base.parent
         target = home/'Library/LaunchAgents/local.straplab.phone.plist'
@@ -160,7 +192,7 @@ class ProvisionMac(unittest.TestCase):
                 patch.object(pm,'tool',return_value='tool'), \
                 patch.object(pm,'check') as check, patch.object(pm.subprocess,'run') as run:
             with self.assertRaises(ValueError):
-                pm.register()
+                pm.register(allow_vendor_controls=True)
             run.assert_not_called()
             check.assert_not_called()
         self.assertEqual(target.read_bytes(), b'old')
@@ -214,7 +246,7 @@ class ProvisionMac(unittest.TestCase):
 
     def interrupted(self):
         with self.assertRaises(subprocess.CalledProcessError):
-            pm.register()
+            pm.register(allow_vendor_controls=True)
         self.assertTrue(self.pending.is_file())
         self.launched.clear()
 
@@ -225,8 +257,8 @@ class ProvisionMac(unittest.TestCase):
         existing = [(f, f.stat().st_ino, f.read_bytes()) for f in self.folder.iterdir()]
         self.assertEqual(len(existing), 2)
         with self.assertRaises(ValueError):
-            pm.register()
-        pm.register(resume=True)
+            pm.register(allow_vendor_controls=True)
+        pm.register(resume=True, allow_vendor_controls=True)
         self.assertFalse(self.pending.exists())
         self.assertEqual(self.launched, ['local.straplab.phone', 'local.straplab.recorder'])
         for path, inode, data in existing:
@@ -234,7 +266,7 @@ class ProvisionMac(unittest.TestCase):
         for verify in (self.phone, self.software, self.inventory):
             self.assertEqual(verify.call_count, 2)
         with self.assertRaises(ValueError):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
 
     def test_resume_requires_matching_plists_loaded_arguments_and_registration(self):
         self.registration()
@@ -243,15 +275,15 @@ class ProvisionMac(unittest.TestCase):
         original = self.active[job]
         self.active[job] = original.replace(b'vault_service.py', b'other.py')
         with self.assertRaisesRegex(ValueError, 'Loaded service differs'):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
         self.active[job] = original
         self.pending.write_bytes(b'wrong installation')
         with self.assertRaisesRegex(ValueError, 'Pending registration'):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
         path = self.folder/'local.straplab.phone.plist'
         path.write_bytes(b'foreign job')
         with self.assertRaisesRegex(ValueError, 'Login file differs'):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
         self.assertEqual(path.read_bytes(), b'foreign job')
         self.assertFalse(self.launched)
 
@@ -260,12 +292,12 @@ class ProvisionMac(unittest.TestCase):
         self.interrupted()
         self.inventory.return_value = {1: 'first', 2: 'unexpected'}
         with self.assertRaisesRegex(ValueError, 'Drive changed'):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
         self.inventory.return_value = {1: 'first'}
         with self.db:
             self.db.execute("INSERT INTO meta VALUES('pending_63', '1')")
         with self.assertRaisesRegex(ValueError, 'quarantined'):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
         self.assertFalse(self.launched)
         self.assertTrue(self.pending.exists())
 
@@ -279,19 +311,19 @@ class ProvisionMac(unittest.TestCase):
             self.db.execute("""INSERT INTO pixel_lease(slot,source,updated)
                                VALUES(1,'phone',1)""")
         with self.assertRaisesRegex(ValueError, 'old Pixel lease'):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
         with self.db:
             self.db.execute('UPDATE pixel_lease SET updated=?', (time.time(),))
         with self.assertRaisesRegex(ValueError, 'old Pixel lease'):
             pm.check(self.base)
-        pm.register(resume=True)
+        pm.register(resume=True, allow_vendor_controls=True)
         self.assertEqual(self.launched, ['local.straplab.recorder'])
 
     def test_unavailable_launchctl_is_not_a_missing_service(self):
         self.registration()
         self.lookup_error = 1
         with self.assertRaises(subprocess.CalledProcessError):
-            pm.register()
+            pm.register(allow_vendor_controls=True)
         self.inventory.assert_not_called()
         self.assertFalse(self.folder.exists())
         self.assertFalse(self.pending.exists())
@@ -303,7 +335,7 @@ class ProvisionMac(unittest.TestCase):
         self.interrupted()
         self.assertEqual(len(self.active), 3)
         self.file('collector.lock', b'')
-        pm.register(resume=True)
+        pm.register(resume=True, allow_vendor_controls=True)
         self.assertFalse(self.pending.exists())
         self.assertFalse(self.launched)
         self.assertTrue((self.base/'collector.lock').exists())
@@ -311,10 +343,10 @@ class ProvisionMac(unittest.TestCase):
     def test_resume_cannot_create_a_marker_or_start_an_unchecked_installation(self):
         self.registration()
         with self.assertRaisesRegex(ValueError, 'registration.pending'):
-            pm.register(resume=True)
+            pm.register(resume=True, allow_vendor_controls=True)
         self.inventory.return_value = {}
         with self.assertRaisesRegex(ValueError, 'missing or changed'):
-            pm.register()
+            pm.register(allow_vendor_controls=True)
         self.assertFalse(self.launched)
         self.assertFalse(self.pending.exists())
         self.assertFalse(self.folder.exists())

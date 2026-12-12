@@ -67,6 +67,7 @@ public final class StrapReader {
     private final Context context;
     private final PixelStore store;
     private final long cutoff;
+    private final RecordingMode mode;
     private final Listener listener;
     private final SharedPreferences preferences;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -89,10 +90,11 @@ public final class StrapReader {
     private boolean vendor, enabled, received, discovering, pulsePresent;
     private Runnable deadline;
 
-    public StrapReader(Context context, Listener listener, long cutoff) {
+    StrapReader(Context context, Listener listener, long cutoff, RecordingMode mode) {
         this.context = context.getApplicationContext();
         this.store = PixelStore.get(context);
         this.cutoff = cutoff;
+        this.mode = mode;
         this.listener = listener;
         preferences = context.getSharedPreferences("strap-reader", Context.MODE_PRIVATE);
     }
@@ -108,7 +110,7 @@ public final class StrapReader {
         if (active || closing) return;
         active = true;
         generation++;
-        forceStandard = false;
+        forceStandard = mode == RecordingMode.STANDARD;
         selected = null;
         pin = preferences.getString("confirmed", null);
         safely(() -> {
@@ -264,7 +266,8 @@ public final class StrapReader {
             finish("WHOOP 4.0 service missing. No strap data accepted.");
             return;
         }
-        BluetoothGattCharacteristic write = service.getCharacteristic(WRITE);
+        BluetoothGattCharacteristic write = mode == RecordingMode.CONTROLS
+                ? service.getCharacteristic(WRITE) : null;
         if (write != null && (write.getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
                 && service.getCharacteristic(DATA) != null && service.getCharacteristic(RESPONSE) != null) {
             control = write;
@@ -272,7 +275,9 @@ public final class StrapReader {
         BluetoothGattService hr = link.getService(HR_SERVICE);
         standard = hr == null ? null : hr.getCharacteristic(HR);
         if (standard == null && control == null) {
-            finish("No compatible live measurement service.");
+            finish(mode == RecordingMode.STANDARD
+                    ? "This strap is not offering standard heart rate."
+                    : "No compatible live measurement service.");
             return;
         }
         if (pin == null) {
@@ -305,6 +310,7 @@ public final class StrapReader {
     }
 
     private boolean subscribe(BluetoothGattCharacteristic ch) {
+        if (mode == RecordingMode.STANDARD && !HR.equals(ch.getUuid())) return false;
         BluetoothGattDescriptor descriptor = ch.getDescriptor(CCCD);
         if (descriptor == null || !link.setCharacteristicNotification(ch, true)) return false;
         int flags = ch.getProperties();
@@ -318,21 +324,24 @@ public final class StrapReader {
         return descriptor.setValue(value) && link.writeDescriptor(descriptor);
     }
 
-    private boolean pending(int code) { return preferences.getBoolean("pending-" + code, false); }
+    private boolean pending(int code) {
+        return mode.allowsCommand(-code) && preferences.getBoolean("pending-" + code, false);
+    }
 
     // Negative codes stop an existing stream. Persist intent before enabling.
     private boolean write(int operation) {
-        if (writing != 0 || reading || link == null || control == null) return false;
+        if (!mode.allowsCommand(operation) || writing != 0 || reading
+                || link == null || control == null) return false;
         boolean enable = operation == 3 || operation == 63;
         if (enable && !preferences.edit().putBoolean("pending-" + operation,true).commit()) return false;
         int seq = sequence++ & 255;
         byte[] payload = PulseDecoder.command(Math.abs(operation),seq,enable);
-        int mode = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+        int writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
         boolean sent;
         if (Build.VERSION.SDK_INT >= 33) {
-            sent = link.writeCharacteristic(control,payload,mode) == 0;
+            sent = link.writeCharacteristic(control,payload,writeType) == 0;
         } else {
-            control.setWriteType(mode);
+            control.setWriteType(writeType);
             sent = control.setValue(payload) && link.writeCharacteristic(control);
         }
         if (sent) {
