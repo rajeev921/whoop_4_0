@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import archive
+import drive_api
 import ownership
 import pixel_drive
 import pixel_sync
@@ -28,11 +29,16 @@ ENDPOINT = ('https://www.googleapis.com/upload/drive/v3/files?'
 class FixtureDrive:
     def __init__(self):
         self.bodies = {}
+        self.mac = {}
         self.downloads = []
         self.issued = 0
         self.fail_at = None
+        self.preflights = []
 
     def files(self, folder):
+        if folder == 'Mac':
+            return [dict(name=name, sha256Checksum=vault.digest(wire))
+                    for name, wire in self.mac.items()]
         assert folder == 'Pixel'
         return [dict(name=name, createdTime=str(i), size=str(len(wire)),
                      mimeType='application/octet-stream',
@@ -40,9 +46,15 @@ class FixtureDrive:
                 for i, (name, wire) in enumerate(self.bodies.items())]
 
     def get(self, folder, name):
+        if folder == 'Mac':
+            return self.mac[name]
         assert folder == 'Pixel'
         self.downloads.append(name)
         return self.bodies[name]
+
+    def put(self, folder, name, wire):
+        assert folder == 'Mac' and name not in self.mac
+        self.mac[name] = wire
 
     def slot(self, folder, name):
         assert folder == 'Pixel'
@@ -50,6 +62,10 @@ class FixtureDrive:
             raise OSError('offline')
         self.issued += 1
         return ENDPOINT+name
+
+    def pixel_slots(self, names):
+        self.preflights.append(names)
+        return (self.slot('Pixel', name) for name in names)
 
 
 class PixelDriveTests(unittest.TestCase):
@@ -95,6 +111,21 @@ class PixelDriveTests(unittest.TestCase):
         body = json.dumps(dict(v=1, source=SOURCE, rows=rows)).encode()
         return SOURCE.encode() + vault.crypt(self.root, 'seal', DERIVED, gzip.compress(body)+extra)
 
+    def test_quota_only_defers_future_links_after_successful_inventory(self):
+        self.register()
+        limit = drive_api.DriveRateLimit('quota')
+        with patch.object(self.drive, 'files', side_effect=limit):
+            result = self.refresh()
+            self.assertTrue(result['unavailable'])
+            self.assertNotIn('refillThrottled', result)
+        for operation in ('pixel_slots', 'slot'):
+            with patch.object(self.drive, operation, side_effect=limit):
+                result = self.refresh()
+                self.assertTrue(result['refillThrottled'])
+                self.assertFalse(result['unavailable'])
+                self.assertEqual(self.slots(), [])
+        self.assertEqual(self.refresh()['issued'], 12)
+
     def test_owner_only_derived_grants_and_outage(self):
         self.assertIsNone(pixel_drive.offer(self.base, SOURCE, []))
         self.assertEqual(self.refresh()['issued'], 0)
@@ -126,12 +157,52 @@ class PixelDriveTests(unittest.TestCase):
             self.refresh()
         self.assertEqual(len(self.slots()), 104)
         self.assertEqual(self.drive.issued, 104)
+        self.assertEqual([len(batch) for batch in self.drive.preflights], [12]*8 + [8])
         for bad in (ENDPOINT+'x&session_crd=y', ENDPOINT+'t#frag',
                     ENDPOINT.replace('https://', 'http://')+'x',
                     ENDPOINT.replace('googleapis.com', 'example.com')+'x',
                     ENDPOINT+'x&token=z'):
             with self.assertRaises(ValueError):
                 pixel_drive._check_url(bad)
+
+    def test_grant_rotation_and_newest_first(self):
+        self.register()
+        with patch.object(pixel_drive.time, 'time', return_value=self.now):
+            self.refresh()
+            old = {s[0] for s in self.slots()}
+        with patch.object(pixel_drive.time, 'time', return_value=self.now+3600):
+            self.refresh()
+            self.assertNotIn(self.slots()[0][0], old)
+        with patch.object(pixel_drive.time, 'time', return_value=self.now+6*3600+1):
+            self.assertFalse(old.intersection(s[0] for s in self.slots()))
+            self.assertEqual(len(self.slots()), 12)
+
+    def test_slow_grant_issuance_preserves_partial_pool_for_next_pass(self):
+        self.register()
+        with patch.object(pixel_drive.time, 'monotonic', side_effect=[10, 10.1, 23]):
+            first = self.refresh()
+        self.assertEqual(first['issued'], 1)
+        self.assertFalse(first['unavailable'])
+        self.assertEqual(len(self.slots()), 1)
+        self.assertEqual(self.refresh()['issued'], 12)
+        self.assertEqual(len(self.slots()), 13)
+
+    def test_slow_failed_or_colliding_preflight_leaves_existing_grants_intact(self):
+        self.register()
+        self.assertEqual(self.refresh()['issued'], 12)
+        initial = self.slots()
+        with patch.object(pixel_drive.time, 'monotonic', side_effect=[10, 23]):
+            self.assertEqual(self.refresh()['issued'], 0)
+        with patch.object(self.drive, 'pixel_slots', side_effect=OSError('offline')):
+            result = self.refresh()
+            self.assertTrue(result['unavailable'])
+            self.assertEqual(result['issued'], 0)
+        with patch.object(pixel_drive.secrets, 'token_hex', return_value=initial[0][0]):
+            self.assertTrue(self.refresh()['unavailable'])
+        self.assertEqual(self.drive.issued, 12)
+        self.assertEqual(self.slots(), initial)
+        self.assertEqual(self.refresh()['issued'], 12)
+        self.assertEqual(len(self.slots()), 24)
 
     def test_direct_drive_import_preserves_lease_and_waits_for_mac_verification(self):
         self.register()
@@ -164,6 +235,37 @@ class PixelDriveTests(unittest.TestCase):
         self.assertEqual(self.refresh()['imported'], 1)
         self.assertEqual(self.refresh()['imported'], 1)
         self.assertEqual(self.db.execute("SELECT ack,verified FROM pixel_sources").fetchone(), (2, 0))
+
+    def test_late_encrypted_replay_after_mac_compaction_checks_exact_digest(self):
+        frames = [self.row(seq) for seq in range(1, 61)]
+        for batch in (frames[:30], frames[30:57], frames[57:58]):
+            self.register(rows=batch)
+        vault.cycle(self.base, self.drive, MASTER, count=15, reclaim=False)
+        with patch('vault.time.time', return_value=self.now+31*86400):
+            result = vault.cleanup(self.base, self.drive, MASTER)
+        self.assertEqual(result['summarized'], 56)
+        self.assertEqual(self.db.execute("SELECT seq FROM pixel_packets ORDER BY seq").fetchall(),
+                         [(1,), (58,)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM retained_pixel_proofs").fetchone(), (3,))
+
+        # A retry crossing several retired blocks must import only the tail.
+        self.drive.bodies['d'*32+'.slp'] = self.seal_rows(*frames[:59])
+        result = self.refresh()
+        self.assertEqual((result['imported'], result['invalid'], result['deferred']), (1, 0, 0))
+        self.assertEqual(self.refresh()['imported'], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM packets").fetchone(), (3,))
+        self.assertEqual(self.db.execute("SELECT ack,verified FROM pixel_sources").fetchone(), (59, 58))
+        recovery = vault.restore(self.base, self.drive, MASTER)
+        self.assertEqual((recovery['packets'], recovery['fromPixel']), (59, 1))
+
+        # A valid encryption tag is insufficient if one archived frame changed.
+        changed = frames.copy()
+        changed[27] = [*frames[27][:3], base64.b64encode(bytes([22, 75, 0, 4])).decode()]
+        self.drive.bodies['e'*32+'.slp'] = self.seal_rows(*changed)
+        result = self.refresh()
+        self.assertEqual((result['invalid'], result['imported']), (1, 0))
+        self.assertEqual(self.db.execute("SELECT ack FROM pixel_sources").fetchone(), (59,))
+        self.assertEqual(self.register(rows=[frames[59]])['ack'], 60)
 
     def test_corruption_unknown_source_and_inflation_fail_closed(self):
         self.register()

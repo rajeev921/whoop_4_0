@@ -6,15 +6,18 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.SystemClock;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -28,26 +31,39 @@ public final class RecorderService extends Service implements StrapReader.Listen
     interface Viewer {
         void recorder(boolean enabled, String status, boolean confirming);
         void found(String label, Runnable confirm);
-        void pulse(int bpm, double[] intervals, Double battery, long millis);
+        void pulse(int bpm, double[] intervals, long millis);
+        void battery(double percentage, long millis);
+        boolean wantsBursts();
+        default void burst(String json) { }
     }
 
     private static final String STOP = "local.straplab.phone.STOP";
     private static final String CHANNEL = "recording";
     private static final int NOTICE = 17;
-    private static WeakReference<Viewer> viewer = new WeakReference<>(null);
+    private static volatile WeakReference<Viewer> viewer = new WeakReference<>(null);
     private static RecorderService running;
+    // Main-looper state. Android may start a replacement service before the
+    // previous reader has completed its asynchronous GATT teardown.
+    private static int closingReaders;
     private static String lastStatus = "Phone recorder off";
     private final Handler main = new Handler(Looper.getMainLooper());
     private final RecorderRole role = new RecorderRole();
     private final Runnable retry = this::acquire;
     private final Runnable checkStorage = this::storageHealth;
+    private final BroadcastReceiver adapterChanged = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            // A broadcast is only a wake-up. Never trust its extras to grant
+            // permission, select a device or override the adapter's real state.
+            if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) checkAvailability();
+        }
+    };
     private MacClient client;
     private PixelStore store;
     private StrapReader reader;
     private NotificationManager notices;
     private String mode, label;
     private Runnable confirm;
-    private boolean stopping, retryPending, blocked;
+    private boolean stopping, retryPending, blocked, bluetoothOff, watchingAdapter, reclaimAfterClose;
     private int backoff = 5;
     private Double battery;
     private long batteryAt;
@@ -70,7 +86,14 @@ public final class RecorderService extends Service implements StrapReader.Listen
     static void attach(Viewer ui) {
         viewer = new WeakReference<>(ui);
         ui.recorder(running != null,lastStatus,running != null && running.confirm != null);
+        replayCharge(ui);
         if (running != null && running.confirm != null) ui.found(running.label,running.confirm);
+    }
+
+    static void replayCharge(Viewer ui) {
+        if (running != null && running.battery != null && viewer.get() == ui) {
+            ui.battery(running.battery, running.batteryAt);
+        }
     }
 
     static void detach(Viewer ui) {
@@ -134,12 +157,12 @@ public final class RecorderService extends Service implements StrapReader.Listen
         }
         running = this;
         store = PixelStore.get(this);
-        reader = new StrapReader(this,this,cutoff,choice);
+        reader = new StrapReader(this,this,cutoff,choice,role);
         client = MacClient.shared(this);
+        watchAdapter();
+        bluetoothOff = !adapterEnabled();
         main.postDelayed(checkStorage,5000);
-        status(text);
-        // Even a pinned strap waits for the authenticated Mac lease first.
-        report("claim");
+        requestLease();
         // Android may redeliver the same active recording after process loss.
         // No preference, pairing or saved device can authorize a new session.
         return START_REDELIVER_INTENT;
@@ -154,9 +177,59 @@ public final class RecorderService extends Service implements StrapReader.Listen
     }
 
     private void report(String next) {
-        if (next.equals(mode) || stopping) return;
+        if (running != this || closingReaders != 0 || next.equals(mode) || stopping
+                || role.draining()) return;
         mode = next;
         client.recording(next,this::handoff);
+    }
+
+    private void watchAdapter() {
+        IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                // The system Bluetooth stack runs outside the application UID.
+                registerReceiver(adapterChanged,filter,Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(adapterChanged,filter);
+            }
+            watchingAdapter = true;
+        } catch (IllegalStateException | SecurityException unavailable) {
+            // The periodic storage check also reconciles missed radio changes.
+        }
+    }
+
+    private boolean adapterEnabled() {
+        try {
+            BluetoothManager manager = getSystemService(BluetoothManager.class);
+            BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
+            return adapter != null && adapter.isEnabled();
+        } catch (SecurityException | IllegalStateException unavailable) {
+            return false;
+        }
+    }
+
+    private boolean paused() { return blocked || bluetoothOff; }
+
+    private void requestLease() {
+        if (stopping || running != this || closingReaders != 0) return;
+        if (role.draining()) {
+            reclaimAfterClose = true;
+            return;
+        }
+        if (paused()) {
+            standby();
+        } else if ("standby".equals(mode) && role.canAcquire()) {
+            // Already offline for the lease timeout while Bluetooth was off.
+            // No reason to wait through a second timeout on radio restoration.
+            acquire();
+        } else {
+            role.update("wait");
+            // A fast off/on cycle can finish teardown with mode still "claim".
+            // Give this new claim its own timeout and ignore earlier replies.
+            mode = null;
+            report("claim");
+            status("Checking whether the Mac is recording…");
+        }
     }
 
     private void handoff(String next) {
@@ -166,59 +239,75 @@ public final class RecorderService extends Service implements StrapReader.Listen
             return;
         }
         role.update(next);
-        if (!blocked && role.canAcquire()) {
-            if (!retryPending && !reader.isActive() && !reader.isClosing()) acquire();
-        } else if (blocked || !role.keepLive("live".equals(mode))) {
+        if (role.draining()) return;
+        if (!paused() && role.canAcquire()) {
+            if (!retryPending && !role.held()) acquire();
+        } else if (paused() || !role.keepLive("live".equals(mode))) {
             main.removeCallbacks(retry);
             retryPending = false;
             confirm = null;
-            if (reader.isActive()) reader.stop();
-            else if (!reader.isClosing()) standby();
+            if (role.drain()) reader.stop();
+            else standby();
         }
     }
 
     private void storageHealth() {
         if (stopping || running != this) return;
-        boolean failed = !store.canRecordPulse();
-        if (failed != blocked) {
-            blocked = failed;
-            if (blocked) {
-                handoff("wait");
-            } else {
-                // Request a new lease. The Mac could have taken over while
-                // the phone's journal was full or could not commit.
-                role.update("wait");
-                report("claim");
-                status("Storage available · checking with the Mac…");
-            }
-        }
+        checkAvailability();
         main.postDelayed(checkStorage,5000);
     }
 
+    private void checkAvailability() {
+        if (stopping || running != this) return;
+        if (!allowed()) {
+            disable();
+            return;
+        }
+        boolean failed = !store.canRecordPulse(), off = !adapterEnabled();
+        if (failed == blocked && off == bluetoothOff) return;
+        boolean alreadyPaused = paused();
+        blocked = failed;
+        bluetoothOff = off;
+        if (paused()) {
+            // Only advertise standby after the old reader actually closed.
+            // A second pause reason must not erase a later offline grant.
+            if (!alreadyPaused) handoff("wait");
+            else if (!role.draining()) standby();
+        } else {
+            backoff = 5;
+            requestLease();
+        }
+    }
+
     private void standby() {
-        report(blocked || role.standby() ? "standby" : "claim");
+        report(paused() || role.standby() ? "standby" : "claim");
         if (blocked) status("Recording paused · check phone storage");
+        else if (bluetoothOff) status("Bluetooth off · recording will resume when enabled");
         else status(role.standby() ? "Mac recording window · phone on standby"
                 : "Waiting for the Mac to release the strap…");
     }
 
     private void acquire() {
         retryPending = false;
-        if (blocked || stopping || running != this || !role.canAcquire()) return;
+        if (paused() || stopping || running != this || !role.claim()) return;
         report("claim");
         reader.start();
     }
 
     @Override public void released() {
         if (running != this) return;
+        if (!role.released() && !stopping) return;
         confirm = null;
         battery = null;
         if (stopping) {
             // The final lease message follows GATT close, never just user intent.
-            client.recording("off",null);
+            if (closingReaders == 0) client.recording("off",null);
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
-        } else if (blocked || !role.canAcquire()) {
+        } else if (reclaimAfterClose) {
+            reclaimAfterClose = false;
+            requestLease();
+        } else if (paused() || !role.canAcquire()) {
             standby();
         } else {
             report("claim");
@@ -234,13 +323,14 @@ public final class RecorderService extends Service implements StrapReader.Listen
         stopping = true;
         main.removeCallbacks(retry);
         confirm = null;
-        if (reader != null) reader.stop();
-        else stopSelf();
+        if (reader == null) stopSelf();
+        else if (role.drain()) reader.stop();
+        else if (!role.draining()) released();
     }
 
     @Override public void status(String message) {
         if (running != this || stopping) return;
-        String text = !reader.isActive() && role.canAcquire() ? message + " Retrying…" : message;
+        String text = !paused() && !reader.isActive() && role.canAcquire() ? message + " Retrying…" : message;
         if (text.equals(lastStatus)) return;
         lastStatus = text;
         Viewer ui = viewer.get();
@@ -250,6 +340,7 @@ public final class RecorderService extends Service implements StrapReader.Listen
     }
 
     @Override public void found(String candidate, Runnable proceed) {
+        if (running != this || stopping || !role.held() || !reader.isActive()) return;
         label = candidate;
         confirm = () -> {
             confirm = null;
@@ -261,28 +352,53 @@ public final class RecorderService extends Service implements StrapReader.Listen
     }
 
     @Override public void data() {
+        if (running != this || stopping || !role.held() || !reader.isActive()) return;
         backoff = 5;
         report("live");
     }
 
     @Override public void pulse(int bpm, double[] intervals, long millis) {
+        if (running != this || stopping || paused() || !role.held() || !reader.isActive()) return;
+        if (!"live".equals(mode)) data();
         Viewer ui = viewer.get();
-        if (ui != null) ui.pulse(bpm,intervals,
-                SystemClock.elapsedRealtime() - batteryAt <= 180000 ? battery : null,millis);
+        if (ui != null) ui.pulse(bpm,intervals,millis);
     }
 
-    @Override public void battery(double percentage) {
+    @Override public boolean wantsBursts() {
+        Viewer ui = viewer.get();
+        return ui != null && ui.wantsBursts();
+    }
+
+    @Override public void burst(String json) {
+        if (running != this || stopping || paused() || !role.held() || !reader.isActive()) return;
+        Viewer ui = viewer.get();
+        if (ui != null) ui.burst(json);
+    }
+
+    @Override public void battery(double percentage, long millis) {
+        if (running != this || stopping || paused() || !role.held() || !reader.isActive()) return;
         battery = percentage;
-        batteryAt = SystemClock.elapsedRealtime();
+        batteryAt = millis;
+        Viewer ui = viewer.get();
+        if (ui != null) ui.battery(percentage, millis);
     }
 
     @Override public void onDestroy() {
         main.removeCallbacksAndMessages(null);
+        if (watchingAdapter) {
+            watchingAdapter = false;
+            unregisterReceiver(adapterChanged);
+        }
         if (running == this) {
             running = null;
-            if (!stopping) {
-                reader.stop();
-                client.recording("off",null);
+            stopping = true;
+            if (reader != null) {
+                closingReaders++;
+                reader.shutdown(() -> {
+                    if (--closingReaders != 0) return;
+                    if (running == null) client.recording("off",null);
+                    else running.requestLease();
+                });
             }
             lastStatus = "Phone recorder off";
             Viewer ui = viewer.get();

@@ -18,7 +18,7 @@ python3 -B mobile/rebuild.py --output "$HOME/Strap-Lab-rebuild"
 
 The output directory must be new and outside the installation and source checkout. Use `--base PATH` for a separate offline restore directory containing `collection-start` and `Phone/`. The builder verifies the original APK, the signing certificate, package name, version floor, TLS key and certificate, trust anchor and collection cutoff. It does not update the Mac services or overwrite the old installer. Preserve `signing.p12` and `signing.pass` privately.
 
-Transfer only `Strap-Lab-Pixel-1.2.zip` to the Pixel. Extract the archive in Files. Open `Strap-Lab.apk` and choose **Update** for the existing app. Keep Android security checks enabled. If Android refuses an update, keep the installed app intact and check the package signer and version. A different signing key cannot update the existing installation. See [Android app signing](https://developer.android.com/studio/publish/app-signing) and [apksigner verification](https://developer.android.com/tools/apksigner).
+Transfer only the signed `Strap-Lab.apk` or its `Strap-Lab-Pixel-1.16.zip` bundle to the Pixel. If using the ZIP, extract it in Files. Open the APK and choose **Update** for the existing app. Keep Android security checks enabled. If Android refuses an update, keep the installed app intact and check the package signer and version. A different signing key cannot update the existing installation. See [Android app signing](https://developer.android.com/studio/publish/app-signing) and [apksigner verification](https://developer.android.com/tools/apksigner).
 
 ## Trusted Android tooling
 

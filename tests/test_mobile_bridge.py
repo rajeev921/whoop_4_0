@@ -1,5 +1,6 @@
 """Loopback tests. No access to live pairing material or the personal database."""
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPSConnection
 import gzip
 import ipaddress
@@ -18,6 +19,58 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mobile import bridge
 from mobile import setup_phone
 import archive
+import ownership
+import protocol
+
+
+class ReportCache(unittest.TestCase):
+    def test_persistent_and_legacy_reader_on_alternating_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pin = 'a' * 64
+            start = int(time.time()) - 60
+            (root / 'selected-whoop.sha256').write_text(pin)
+            (root / 'collection-start').write_text(str(start))
+            store = archive.Archive(root / 'strap.sqlite', pin, pinned=True, compact=True)
+            ownership.initialize(store.db, start)
+            with store.db:
+                store.add(protocol.HR, bytes([0, 72]), start + 1)
+            store.close()
+            current = archive.readonly
+
+            def legacy(path):
+                return current(path)
+
+            for factory in (legacy, current):
+                with self.subTest(factory=factory), patch.object(archive, 'readonly', factory):
+                    reader = bridge.SnapshotReader(root)
+                    try:
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            for span in (300, 3600, 21600, 86400, 604800):
+                                direct = json.loads(reader(span))
+                                other = json.loads(pool.submit(reader, span).result(timeout=10))
+                                self.assertEqual(direct['hr']['n'], 1)
+                                self.assertEqual(other['hr'], direct['hr'])
+                            if factory is legacy:
+                                self.assertIsNone(reader.db)
+                            else:
+                                self.assertEqual(reader.db.execute('PRAGMA query_only').fetchone(), (1,))
+                                self.assertFalse(reader.db.in_transaction)
+                        (root / 'selected-whoop.sha256').write_text('b' * 64)
+                        with self.assertRaises(ValueError):
+                            reader(300)
+                        self.assertIsNone(reader.db)
+                    finally:
+                        reader.close()
+                        (root / 'selected-whoop.sha256').write_text(pin)
+
+    def test_returning_to_previous_window_does_not_replay_stale_snapshot(self):
+        readings = iter([b'first', b'second', b'third'])
+        reports = bridge.Reports(lambda span: next(readings))
+        self.assertEqual(reports.fetch(300)[0], b'first')
+        self.assertEqual(gzip.decompress(reports.fetch(300)[1]), b'first')
+        self.assertEqual(reports.fetch(3600)[0], b'second')
+        self.assertEqual(reports.fetch(300)[0], b'third')
 
 
 class TestPhone(unittest.TestCase):

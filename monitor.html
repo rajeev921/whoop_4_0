@@ -1,59 +1,106 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strap Lab • Sensor monitor</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#f3f5f2;color:#182f33;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1120px;width:92%;margin:auto}header,.row,nav,.logo,.tags{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding:24px 0;border-bottom:1px solid #d5deda}.logo{font-size:20px;letter-spacing:-.7px;font-weight:700;gap:10px}b{font-weight:620}a,button,select{font:inherit;color:inherit;text-decoration:none;cursor:pointer}nav a{font-size:14px;font-weight:550;padding:7px 12px;border-radius:8px}nav a:hover,button:hover{background:#d4ede1}h1,h2,p{margin:0}h1{font-size:clamp(30px,4vw,48px);font-weight:560;letter-spacing:-1.6px;line-height:1.2;margin:5px 0 7px}h2{font-size:19px;letter-spacing:-.5px;font-weight:620}small,.sub,footer{font-size:13px;color:#52666b}.intro{margin:30px 0 24px}.cap{font:600 11px/1.6 ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.5px;color:#397568}.pill{display:inline-flex;align-items:center;gap:8px;border-radius:30px;background:#dfe7e5;padding:7px 13px;font-size:13px;font-weight:600}.pill:before{content:'';border-radius:100%;width:8px;height:8px;background:currentColor}.ok{color:#10694b;background:#d7f0e2}.grid{display:grid;grid-template-columns:1.5fr 1fr;gap:16px;margin:16px 0}.box,.hero{border-radius:19px;background:white;border:1px solid #dde4de;padding:24px;min-width:0}.hero{background:#103638;color:#effbf5;border:0;padding:27px 29px}.hero .sub,.hero small{color:#bdd2ca}.hero h2{color:#d5eee3}.hero strong{display:inline-block;font-size:55px;letter-spacing:-2.6px;line-height:1.15;font-weight:510;margin-right:8px}.hero svg{width:100%;display:block;overflow:visible}.chart{margin:17px 0 6px;min-height:120px}.tags{justify-content:flex-start;gap:6px}button,select{padding:7px 12px;background:white;color:#1c383b;border-radius:9px;font-size:13px;font-weight:600;border:1px solid #dce5e2}button.active{background:#19504b;color:white;border-color:#19504b}.big{font-size:31px;letter-spacing:-1px;margin:5px 0;font-weight:560}.detail{border-top:1px solid #ecf0ec;padding:11px 0;gap:14px}.detail:last-child{padding-bottom:0}.detail span{font-size:14px}.detail b{font-size:14px;text-align:right}.muted{color:#607776}.bar{height:10px;background:#e6eeea;border-radius:20px;overflow:hidden;display:flex;margin:14px 0}.bar span{display:block;background:#19826b}.bar span+span{background:#e8bc78}.bar span+span+span{background:#738eab}.note{font-size:14px;color:#455f62;margin:12px 0 0}.notice{padding:14px 17px;border-radius:10px;background:#fff0d6;color:#604513;font-size:14px;margin:12px 0}footer{margin:25px 0 35px}.hide,[hidden]{display:none!important}.group{margin:15px 0 0}.label{margin-top:8px}.scale{height:4px;background:#3e6260;border-radius:10px;margin:24px 0 12px;position:relative}.scale span{display:block;position:absolute;top:-2px;height:8px;background:#93e5c4;border-radius:4px}.scale i{position:absolute;height:22px;width:4px;top:-9px;background:#fff;border-radius:4px}.range{padding:8px 0 20px}.range+.range{border-top:1px solid #456463;padding-top:22px}.range b{font-size:20px;font-weight:500;letter-spacing:-.4px}.legend{display:flex;gap:20px;flex-wrap:wrap;font-size:13px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}.sep{margin:20px 0 12px}.hero .tags button{color:#d7ece3;border:1px solid #50716b;background:transparent}.hero .tags button.active{background:#aff2ce;color:#103638;border-color:transparent}.hero .tags button:hover{border-color:#aff2ce}.hero .row{align-items:flex-end}.empty{padding:44px 0;color:#d4e4df}
-@media(max-width:720px){.grid{grid-template-columns:1fr}.box,.hero{padding:19px}.intro{margin:20px 0}h1{letter-spacing:-1px}nav{gap:4px}nav a{padding:4px 5px}header{padding:18px 0}.hero strong{font-size:42px}.range b{font-size:16px}.tags{gap:5px}.tags button{padding:7px 9px}}
-.console{background:#0b302f;color:#eafff6;border-radius:20px;margin:0 0 24px;padding:24px 28px;display:grid;grid-template-columns:1fr 1.15fr 1.15fr;gap:26px}
-.console article{min-width:0}.console article+article{border-left:1px solid #335451;padding-left:24px}
-.console .cap{color:#98e9c2}.console small{display:block;color:#b8cfc8;line-height:1.55}.console strong{font:500 66px/1.2 'Avenir Next','Helvetica Neue',sans-serif;letter-spacing:-3px;margin-right:8px}.console b{font:500 15px/1.5 ui-monospace,monospace}.trace{height:92px;display:flex;align-items:center;color:#abc6be;font-size:13px}.trace svg{width:100%;height:84px}.console button{background:transparent;color:#def5ed;padding:3px 8px;border-color:#587771}.console .cap{font-size:11px}.row .cap{flex:1}
-#pulseState{color:#ffe0a2}.charge{height:8px;border-radius:8px;background:#e6eeea;margin:8px 0 16px;overflow:hidden}.charge i{display:block;height:100%;background:#16745f}.warning{color:#995315}.intro h1,.big{font-family:'Avenir Next','Helvetica Neue',sans-serif}#downloadMsg{max-width:540px}
+<!--phone:head--><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<!--/phone--><title>Strap Lab • Sensor monitor</title>
+<!--phone:layout--><style>
+:root{
+ --m3-bg:#f3f6f4;--m3-surface:#ffffff;--m3-surf2:#edf3ef;--m3-surf3:#e2ece6;
+ --m3-text:#112f2a;--m3-dim:#4b6862;--m3-outline:#d2dfd8;--m3-outline-soft:rgba(17,47,42,.08);
+ --m3-primary:#0e6b54;--m3-on-primary:#ffffff;--m3-ring-bg:rgba(17,47,42,.11);
+ --m3-bar:#6fc2ae;--m3-bar-active:#0b7359;--m3-band:rgba(14,128,96,.25);--m3-breath:#5ae3b7;
+ --m3-good-tint:#e3f6ec;--m3-good-bg:#cef0df;--m3-good-ink:#0b5e43;
+ --m3-sleep-tint:#f0ecfc;--m3-sleep-bg:#e5defa;--m3-sleep-ink:#4c3491;
+ --m3-energy-tint:#fdf3e2;--m3-warn-bg:#fce7ce;--m3-warn-ink:#874611;
+ --m3-vital-tint:#fceeed;--m3-chip-bg:rgba(17,47,42,.08);
+ --m3-brief-bg:linear-gradient(135deg,#e7f7ef 0%,#f0ecfc 100%);--m3-brief-border:rgba(14,107,84,.18);
+ --m3-hero-bg:linear-gradient(148deg,#0c2f2d 0%,#12443e 100%);--m3-shadow:0 4px 24px rgba(10,36,32,.06);
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){
+ color-scheme:dark;
+ --m3-bg:#0c1211;--m3-surface:#151e1d;--m3-surf2:#1c2826;--m3-surf3:#243330;
+ --m3-text:#e6f3ef;--m3-dim:#95b0a8;--m3-outline:#2a3c38;--m3-outline-soft:rgba(230,243,239,.08);
+ --m3-primary:#5ee3b8;--m3-on-primary:#07271f;--m3-ring-bg:rgba(230,243,239,.12);
+ --m3-bar:#3a8f79;--m3-bar-active:#5ee3b8;--m3-band:rgba(94,227,184,.28);--m3-breath:#5ee3b8;
+ --m3-good-tint:#112923;--m3-good-bg:#143c31;--m3-good-ink:#7bf0c9;
+ --m3-sleep-tint:#1d1832;--m3-sleep-bg:#2a214a;--m3-sleep-ink:#c9b4ff;
+ --m3-energy-tint:#292011;--m3-warn-bg:#3c2b12;--m3-warn-ink:#ffd082;
+ --m3-vital-tint:#2c181b;--m3-chip-bg:rgba(230,243,239,.1);
+ --m3-brief-bg:linear-gradient(135deg,#112b26 0%,#1e1936 100%);--m3-brief-border:rgba(94,227,184,.22);
+ --m3-hero-bg:linear-gradient(148deg,#0d2524 0%,#143834 100%);--m3-shadow:0 8px 32px rgba(0,0,0,.35);
+}}
+:root[data-theme=dark]{
+ color-scheme:dark;
+ --m3-bg:#0c1211;--m3-surface:#151e1d;--m3-surf2:#1c2826;--m3-surf3:#243330;
+ --m3-text:#e6f3ef;--m3-dim:#95b0a8;--m3-outline:#2a3c38;--m3-outline-soft:rgba(230,243,239,.08);
+ --m3-primary:#5ee3b8;--m3-on-primary:#07271f;--m3-ring-bg:rgba(230,243,239,.12);
+ --m3-bar:#3a8f79;--m3-bar-active:#5ee3b8;--m3-band:rgba(94,227,184,.28);--m3-breath:#5ee3b8;
+ --m3-good-tint:#112923;--m3-good-bg:#143c31;--m3-good-ink:#7bf0c9;
+ --m3-sleep-tint:#1d1832;--m3-sleep-bg:#2a214a;--m3-sleep-ink:#c9b4ff;
+ --m3-energy-tint:#292011;--m3-warn-bg:#3c2b12;--m3-warn-ink:#ffd082;
+ --m3-vital-tint:#2c181b;--m3-chip-bg:rgba(230,243,239,.1);
+ --m3-brief-bg:linear-gradient(135deg,#112b26 0%,#1e1936 100%);--m3-brief-border:rgba(94,227,184,.22);
+ --m3-hero-bg:linear-gradient(148deg,#0d2524 0%,#143834 100%);--m3-shadow:0 8px 32px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}body{margin:0;background:var(--m3-bg);color:var(--m3-text);font:15px/1.5 'Google Sans','SF Pro Text','Avenir Next',system-ui,sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}main{max-width:1120px;width:92%;margin:auto}header,.row,nav,.logo,.tags{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding:22px 0;border-bottom:1px solid var(--m3-outline-soft)}.logo{font-size:20px;letter-spacing:-.7px;font-weight:700;gap:10px}b{font-weight:620}a,button,select{font:inherit;color:inherit;text-decoration:none;cursor:pointer}nav a{font-size:14px;font-weight:560;padding:7px 12px;border-radius:999px}nav a:hover,button:hover{background:var(--m3-surf3)}h1,h2,p{margin:0}h1{font-size:clamp(30px,4vw,46px);font-weight:600;letter-spacing:-1.5px;line-height:1.18;margin:5px 0 7px}h2{font-size:19px;letter-spacing:-.5px;font-weight:630}small,.sub,footer{font-size:13px;color:var(--m3-dim)}.intro{margin:28px 0 22px}.cap{font:650 11px/1.6 ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.4px;color:var(--m3-primary)}.pill{display:inline-flex;align-items:center;gap:8px;border-radius:999px;background:var(--m3-surf2);color:var(--m3-text);padding:7px 14px;font-size:13px;font-weight:620}.pill:before{content:'';border-radius:100%;width:8px;height:8px;background:currentColor}.ok{color:var(--m3-good-ink);background:var(--m3-good-bg)}.grid{display:grid;grid-template-columns:1.5fr 1fr;gap:16px;margin:16px 0}.box,.hero{border-radius:24px;background:var(--m3-surface);border:1px solid var(--m3-outline);padding:22px 24px;min-width:0;box-shadow:var(--m3-shadow)}.hero{background:var(--m3-hero-bg);color:#effbf5;border:1px solid rgba(152,233,194,.12);padding:26px 28px}.hero .sub,.hero small{color:#bdd2ca}.hero h2{color:#d5eee3}.hero strong{display:inline-block;font-size:54px;letter-spacing:-2.4px;line-height:1.15;font-weight:540;margin-right:8px}.hero svg{width:100%;display:block;overflow:visible}.chart{margin:17px 0 6px;min-height:120px}.tags{justify-content:flex-start;gap:6px}button,select{padding:7px 13px;background:var(--m3-surf2);color:var(--m3-text);border-radius:999px;font-size:13px;font-weight:600;border:1px solid var(--m3-outline-soft)}button.active{background:var(--m3-primary);color:var(--m3-on-primary);border-color:transparent}.big{font-size:31px;letter-spacing:-1px;margin:5px 0;font-weight:600}.detail{border-top:1px solid var(--m3-outline-soft);padding:11px 0;gap:14px}.detail:last-child{padding-bottom:0}.detail span{font-size:14px}.detail b{font-size:14px;text-align:right}.muted{color:var(--m3-dim)}.bar{height:10px;background:var(--m3-ring-bg);border-radius:999px;overflow:hidden;display:flex;margin:14px 0}.bar span{display:block;background:#19826b}.bar span+span{background:#e8bc78}.bar span+span+span{background:#738eab}.note{font-size:14px;color:var(--m3-dim);margin:12px 0 0}.notice{padding:14px 17px;border-radius:16px;background:var(--m3-warn-bg);color:var(--m3-warn-ink);font-size:14px;margin:12px 0}footer{margin:25px 0 35px}.hide,[hidden]{display:none!important}.group{margin:15px 0 0}.label{margin-top:8px}.scale{height:4px;background:#3e6260;border-radius:10px;margin:24px 0 12px;position:relative}.scale span{display:block;position:absolute;top:-2px;height:8px;background:#93e5c4;border-radius:4px}.scale i{position:absolute;height:22px;width:4px;top:-9px;background:#fff;border-radius:4px}.range{padding:8px 0 20px}.range+.range{border-top:1px solid #456463;padding-top:22px}.range b{font-size:20px;font-weight:500;letter-spacing:-.4px}.legend{display:flex;gap:20px;flex-wrap:wrap;font-size:13px}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}.sep{margin:20px 0 12px}.hero .tags button{color:#d7ece3;border:1px solid rgba(175,242,206,.28);background:transparent}.hero .tags button.active{background:#aff2ce;color:#0a2a26;border-color:transparent}.hero .tags button:hover{border-color:#aff2ce}.hero .row{align-items:flex-end}.empty{padding:44px 0;color:#d4e4df}
+.theme-btn{width:34px;height:34px;padding:0;border-radius:999px;display:inline-grid;place-items:center;background:var(--m3-surf2);color:var(--m3-text);border:1px solid var(--m3-outline-soft);flex:none}
+.theme-btn svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+@media(max-width:720px){.grid{grid-template-columns:1fr}.box,.hero{padding:19px}.intro{margin:20px 0}h1{letter-spacing:-1px}nav{gap:4px}nav a{padding:4px 8px}header{padding:18px 0}.hero strong{font-size:42px}.range b{font-size:16px}.tags{gap:5px}.tags button{padding:7px 10px}}
+.console{background:var(--m3-hero-bg);color:#eafff6;border-radius:26px;margin:0 0 22px;padding:24px 28px;display:grid;grid-template-columns:1fr 1.15fr 1.15fr;gap:26px;border:1px solid rgba(152,233,194,.12);box-shadow:0 12px 32px rgba(8,32,30,.18)}
+.console article{min-width:0}.console article+article{border-left:1px solid rgba(152,233,194,.16);padding-left:24px}
+.console .cap{color:#98e9c2}.console small{display:block;color:#b8cfc8;line-height:1.55}.console strong{font:540 64px/1.15 'Google Sans','Avenir Next','Helvetica Neue',sans-serif;letter-spacing:-3px;margin-right:8px}.console b{font:500 15px/1.5 ui-monospace,monospace}.trace{height:92px;display:flex;align-items:center;color:#abc6be;font-size:13px}.trace svg{width:100%;height:86px}.console button{background:rgba(255,255,255,.08);color:#def5ed;padding:5px 11px;border-color:rgba(152,233,194,.28);border-radius:999px}.console .cap{font-size:11px}.row .cap{flex:1}
+.zone-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.4px;vertical-align:middle;margin-left:6px;background:rgba(175,242,206,.18);color:#aff2ce}
+.scrub-bar{min-height:22px;font-size:12px;color:#b9ded0;margin:6px 0 2px;font-family:ui-monospace,monospace;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.stat-strip{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#bcd5cd}
+.stat-strip span b{color:#effbf5;font-weight:620;margin-left:3px}
+.hero svg{touch-action:pan-y;user-select:none;cursor:crosshair}
+.legend-mini{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#b5d1c8;margin-top:3px}.legend-mini i{display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:4px}
+#pulseState{color:#ffe0a2}.charge{height:8px;border-radius:999px;background:var(--m3-ring-bg);margin:8px 0 16px;overflow:hidden}.charge i{display:block;height:100%;background:var(--m3-primary)}.warning{color:var(--m3-warn-ink)}.intro h1,.big{font-family:'Google Sans','Avenir Next','Helvetica Neue',sans-serif}#downloadMsg{max-width:540px}
 @media(max-width:850px){.console{grid-template-columns:1fr 1fr}.console article:first-child{grid-column:1/-1}.console article:nth-child(2){border:0;padding:0}}
-@media(max-width:580px){.console{grid-template-columns:1fr;gap:16px;padding:20px}.console article+article{border-left:0;border-top:1px solid #335451;padding:16px 0 0}.trace{height:78px}#nav{gap:7px}.intro h1{font-size:32px}.row.detail{gap:6px}.detail b{max-width:65%;overflow-wrap:anywhere}}
+@media(max-width:580px){.console{grid-template-columns:1fr;gap:16px;padding:20px}.console article+article{border-left:0;border-top:1px solid rgba(152,233,194,.16);padding:16px 0 0}.trace{height:78px}#nav{gap:7px}.intro h1{font-size:32px}.row.detail{gap:6px}.detail b{max-width:65%;overflow-wrap:anywhere}}
 .matrix{margin:16px 0}.lane{display:grid;grid-template-columns:92px repeat(30,minmax(0,1fr));align-items:center;gap:3px;margin-top:8px;font-size:13px;font-weight:550}
-.lane i{display:block;height:16px;background:#edf1ef;border-radius:3px}
-.lane i.present{background:#22836e}.lane i.focus{outline:2px solid #163b36;outline-offset:1px}
-#position{width:calc(100% - 95px);margin:12px 0 0 95px;accent-color:#196655;cursor:pointer}
+.lane i{display:block;height:16px;background:var(--m3-surf2);border-radius:4px}
+.lane i.present{background:var(--m3-primary)}.lane i.focus{outline:2px solid var(--m3-text);outline-offset:1px}
+#position{width:calc(100% - 95px);margin:12px 0 0 95px;accent-color:var(--m3-primary);cursor:pointer}
 #slice{font:500 13px/1.6 ui-monospace,monospace;margin:12px 0 0}
-@media(max-width:600px){.lane{grid-template-columns:68px repeat(30,minmax(0,1fr));gap:1px;font-size:12px}.lane i{border-radius:1px}#position{width:calc(100% - 69px);margin-left:69px}}
-.epochs{height:28px;display:flex;align-items:stretch;background:#edf1ef;border-radius:6px;overflow:hidden;margin:17px 0 10px}.epochs span{display:block}
+@media(max-width:600px){.lane{grid-template-columns:68px repeat(30,minmax(0,1fr));gap:1px;font-size:12px}.lane i{border-radius:2px}#position{width:calc(100% - 69px);margin-left:69px}}
+.epochs{height:28px;display:flex;align-items:stretch;background:var(--m3-surf2);border-radius:999px;overflow:hidden;margin:17px 0 10px}.epochs span{display:block}
 #night .legend{gap:12px}#night small{display:block;margin-top:12px}
 #retained{margin:16px 0}#retained select{min-height:44px}#retainedRows{margin-top:16px}
 #retainedRows .detail b{font-weight:550}#retainedRows .detail span{font-weight:620}
 @media(max-width:580px){#retainedRows .detail{display:grid;gap:3px}#retainedRows .detail b{max-width:100%;text-align:left}}
 </style></head>
-<body><main><header><div class="logo"><svg width="35" height="35" viewBox="0 0 36 36"><rect width="36" height="36" rx="11" fill="#103638"/><path d="M5 19H11L15 9L20 27L24 15L27 19H31" stroke="#a9f5d5" stroke-width="2.6" fill="none" stroke-linejoin="round"/></svg>Strap Lab</div>
-<nav id="nav" hidden><a href="/">Signal explorer ↗</a><a href="/patterns">Personal patterns ↗</a><button id="save">Readings CSV</button><button id="waves" title="Raw counts from the last hour of this window">Waveforms CSV</button><button id="portable">Phone snapshot ↓</button></nav><small id="type">Personal recording</small></header>
+<body><main><!--/phone--><!--phone:logo--><header><div class="logo"><svg width="35" height="35" viewBox="0 0 36 36"><rect width="36" height="36" rx="12" fill="#0f3731"/><path d="M5 19H11L15 9L20 27L24 15L27 19H31" stroke="#5ee3b8" stroke-width="2.6" fill="none" stroke-linejoin="round"/></svg>Strap Lab</div>
+<!--/phone--><nav id="nav" hidden><a href="/">Signal explorer ↗</a><a href="/patterns">Personal patterns ↗</a><button id="save">Readings CSV</button><button id="waves" title="Raw counts from the last hour of this window">Waveforms CSV</button><button id="portable">Phone snapshot ↓</button></nav><div class="row" style="gap:8px"><small id="type">Personal recording</small><button id="deskTheme" type="button" class="theme-btn" aria-label="Switch color theme" onclick="var r=document.documentElement,d=r.dataset.theme==='dark'||(!r.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);r.dataset.theme=d?'light':'dark'"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7.5 7.5 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></button></div></header>
 <div class="intro row"><div><div class="cap" id="model">Local sensor archive</div><h1 id="heading">Sensor monitor</h1><p class="sub" id="time">Opening local archive…</p></div><div id="status" class="pill">Opening</div></div>
 <p class="sub" id="reportNotice">Personal fitness estimates only. HTML and CSV exports are unencrypted. Anyone with a copy can read your health data.</p>
 <div class="notice" id="error" hidden></div>
 <p id="downloadMsg" class="sub" hidden></p>
-<section class="console" id="console" hidden>
-<article><div class="cap" id="scopeTitle">Live pulse</div><div><strong id="pulseNow">—</strong>bpm</div><small id="pulseState">Waiting for pulse</small><small id="beats"></small><small id="coverage"></small></article>
-<article><div class="row"><div class="cap">Wrist motion</div><button id="axis" aria-label="Switch motion axis">AX ↻</button></div><div class="trace" id="imu">No motion burst yet</div><small id="imuLabel">Accelerometer · gyroscope</small></article>
-<article><div class="row"><div class="cap">Optical channels</div><button id="lane" aria-label="Switch optical channel" hidden>A ↻</button></div><div class="trace" id="light">No optical burst yet</div><small id="lightLabel">Raw counts · uncalibrated</small></article>
-</section>
 <!--DAILY-->
+<section class="console" id="console" hidden>
+<article><!--phone:pulse--><div class="row"><div class="cap" id="scopeTitle">Live pulse</div><span class="zone-badge" id="pulseZone" hidden></span></div><div><strong id="pulseNow">—</strong>bpm</div><small id="pulseState">Waiting for pulse</small><small id="beats"></small><!--/phone--><small id="coverage"></small></article>
+<!--phone:waves--><article><div class="row"><div class="cap">Wrist motion</div><button id="axis" aria-label="Switch motion axis">AX ↻</button></div><div class="trace" id="imu">No motion burst yet</div><small id="imuLabel">Accelerometer · gyroscope</small></article>
+<article><div class="row"><div class="cap">Optical channels</div><button id="lane" aria-label="Switch optical channel" hidden>A ↻</button></div><div class="trace" id="light">No optical burst yet</div><small id="lightLabel">Raw counts · uncalibrated</small></article>
+<!--/phone--></section>
+<!--END_CONSOLE-->
 <div id="controls" class="row" hidden><div class="tags" id="windows"></div><small id="stamp"></small></div>
 <div class="grid">
 <section class="hero"><div id="tabs" class="tags"></div><div id="primary"></div></section>
-<section class="box"><div class="cap">Power</div><h2 class="label">Battery observations</h2><div id="battery"></div></section>
-</div>
+<!--phone:power--><section class="box"><div class="cap">Power</div><h2 class="label">Battery observations</h2><div id="battery"></div></section>
+<!--/phone--></div>
 <section class="box matrix" id="matrix" hidden>
 <div class="row"><div><div class="cap">Last hour · two minutes per column</div><h2>Which signals arrived together?</h2></div><small id="overlap"></small></div>
 <div id="tracks"></div><input id="position" aria-label="Inspect a two-minute interval" type="range" min="0" max="29" value="29">
 <p id="slice"></p><small>Green means at least one observation. Move the slider to inspect a window. Shared windows do not establish synchronized sampling.</small>
 </section>
-<div class="grid" id="research" hidden><section class="box"><div class="cap">Overnight · experimental</div><h2 class="label">Sleep stages</h2><div id="night"></div></section>
-<section class="box"><div class="cap">Device clock · last 2 minutes</div><h2 class="label">Sensor coverage</h2><div id="pairs"></div></section></div>
-<section class="box" id="retained" hidden>
+<div class="grid" id="research" hidden><!--phone:night--><section class="box"><div class="cap">Overnight · experimental</div><h2 class="label">Sleep stages</h2><div id="night"></div></section>
+<!--/phone--><!--phone:pairs--><section class="box"><div class="cap">Device clock · last 2 minutes</div><h2 class="label">Sensor coverage</h2><div id="pairs"></div></section><!--/phone--></div>
+<!--phone:retained--><section class="box" id="retained" hidden>
 <div class="row"><div><div class="cap">30+ days ago · Berlin time</div><h2>Daily archive</h2></div>
 <select id="retainedDate" aria-label="Choose an archived date"></select></div>
 <div id="retainedRows"></div>
 <p class="note">Up to seven recent archived dates. A day can be partial. Each stream has its own count and average because their readings can overlap.</p>
 </section>
-<div class="grid"><section class="box"><div class="cap">Coverage</div><h2 class="label">Packet inventory</h2><div id="inventory"></div></section>
-<section class="box"><div class="cap">Connection</div><h2 class="label">Device &amp; streams</h2><div id="device"></div></section></div>
+<!--/phone--><div class="grid"><!--phone:inventory--><section class="box"><div class="cap">Coverage</div><h2 class="label">Packet inventory</h2><div id="inventory"></div></section>
+<!--/phone--><section class="box"><div class="cap">Connection</div><h2 class="label">Device &amp; streams</h2><div id="device"></div></section></div>
 <footer>Strap Lab is independent and has no affiliation with or endorsement from WHOOP, Inc.
 Standalone recording saves data locally. Paired devices can sync over Wi-Fi. Configured devices can upload encrypted backups to Google Drive, including Mac journal entries. The Pixel can use mobile data.
 *Motion scales are experimental. The live preview can precede disk commit.</footer></main>
@@ -61,15 +108,39 @@ Standalone recording saves data locally. Paired devices can sync over Wi-Fi. Con
 'use strict';
 const portableData=/*PORTABLE*/null;
 const review=/*REVIEW*/null;
-const el=id=>document.getElementById(id);
+/*phone:format*/const el=id=>document.getElementById(id);
 const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const detail=(a,b)=>'<div class="row detail"><span>'+esc(a)+'</span><b>'+esc(b)+'</b></div>';
 const note=t=>'<p class="note">'+esc(t)+'</p>';
 const number=x=>x==null?'—':Number(x).toLocaleString('en-GB',{maximumFractionDigits:1});
 const dt=t=>t?new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'No packets yet';
-let span=3600,key='hr',data,token,busy=false;
-const metrics={hr:['Heart rate','bpm'],rr:['Beat intervals','ms'],battery:['Battery','%']};
-function showRetained(days){
+/*/phone*/let span=3600,key='hr',data,token,busy=false;
+/*phone:metrics*/const metrics={hr:['Heart rate','bpm'],rr:['Beat intervals','ms'],battery:['Battery','%']};
+const extraMetrics={voltage:['Voltage','mV'],thermal:['Thermal · raw','counts']};
+const zonePalette=[['Rest','#89b3a8'],['Z1','#6bb8ad'],['Z2','#2bb67d'],['Z3','#e3b84c'],['Z4','#e5823d'],['Z5','#de5c60']];
+const defaultZones=[100,120,140,160,180];
+const monitorThresholds=()=>data?.thresholds||data?.coach?.thresholds||defaultZones;
+function hrZone(bpm,thresholds){
+ if(!Number.isFinite(bpm)||bpm<30)return null;
+ const t=thresholds||defaultZones;
+ let idx=0;while(idx<t.length&&bpm>=t[idx])idx++;
+ return {index:idx,label:zonePalette[idx][0],color:zonePalette[idx][1]};
+}
+/*/phone*/function syncMetricTabs(){
+ const tabs=el('tabs');
+ if(!tabs||!tabs.children||!data)return;
+ for(const [k,[name]] of Object.entries(extraMetrics)){
+  const has=data[k]&&data[k].n>0;
+  let btn=[...tabs.children].find(b=>b.dataset&&b.dataset.key===k);
+  if(has&&!btn){
+   btn=document.createElement('button');btn.textContent=name;btn.dataset.key=k;
+   btn.onclick=()=>{key=k;if(data)draw()};tabs.append(btn);
+  }
+  if(btn)btn.hidden=!has;
+ }
+ if(!(key in metrics)&&!(data[key]&&data[key].n>0))key='hr';
+}
+/*phone:inventoryJS*/function showRetained(days){
  const panel=el('retained'),select=el('retainedDate'),rows=el('retainedRows');
  panel.hidden=!Array.isArray(days)||!days.length;
  if(panel.hidden)return;
@@ -93,10 +164,13 @@ function showRetained(days){
  select.onchange();
 }
 function inventory(counts){
- const total=Object.values(counts).reduce((a,b)=>a+b,0), parts=[['Pulse',counts.standard||0,'#19826b'],['Battery',counts.battery||0,'#e8bc78'],['Other',total-(counts.standard||0)-(counts.battery||0),'#738eab']];
+ const total=Object.values(counts).reduce((a,b)=>a+b,0);
+ const pulseCount=(counts.standard||0)+(counts.realtime||0);
+ const batteryCount=(counts.battery||0)+(counts['vendor-battery']||0);
+ const parts=[['Pulse',pulseCount,'#19826b'],['Battery',batteryCount,'#e8bc78'],['Other',total-pulseCount-batteryCount,'#738eab']];
  el('inventory').innerHTML='<div class="big">'+number(total)+' packets</div><div class="bar">'+parts.map(([k,n])=>'<span style="width:'+n*100/(total||1)+'%"></span>').join('')+'</div><div class="legend">'+parts.map(([k,n,c])=>'<span><i style="background:'+c+'"></i>'+k+' '+number(n)+'</span>').join('')+'</div><div class="sep"></div>'+detail('Motion bursts',counts.motion||0)+detail('Optical bursts',counts.optical||0)+detail('Strap events',counts.event||0);
 }
-function range(name,f,unit){
+/*/phone*/function range(name,f,unit){
  const m=100*(f.median-f.lo)/(f.hi-f.lo||1);
  return '<div class="range"><div class="row"><b>'+name+'</b><span>'+number(f.count)+' values</span></div><div class="scale"><span style="width:100%"></span><i style="left:'+m+'%"></i></div><div class="row"><small>'+number(f.lo)+'</small><b>'+number(f.median)+' '+unit+'</b><small>'+number(f.hi)+'</small></div></div>';
 }
@@ -114,28 +188,92 @@ function snapshot(d){
 }
 function draw(){
  showRetained(data.retained);
- const s=data[key], [title,unit]=metrics[key],host=el('primary');
+ syncMetricTabs();
  [...el('tabs').children].forEach(b=>b.classList.toggle('active',b.dataset.key===key));
+ drawMetric(key,el('primary'));
+}
+/*phone:draw*/function drawMetric(key,host){
+ const s=data[key]||{n:0,points:[]}, [title,unit]=(metrics[key]||extraMetrics[key]||['Signal','']);
  if(!s.n){host.innerHTML='<div class="empty">No '+title.toLowerCase()+' received in this window.</div>';return}
  let t0=data.start,t1=data.end, points=s.points,lo=s.low,hi=s.high;
- const first=points[0][0],last=points.at(-1)[0],step=key==='battery'?420:5;
+ const first=points[0][0],last=points.at(-1)[0],step=(key==='battery'||key==='voltage'||key==='thermal')?420:5;
  if(first===last){t0=first-1;t1=last+1}else{t0=first;t1=last}
- let pad=Math.max(2,(hi-lo)*.15);lo=Math.max(0,lo-pad);hi=hi+pad;
- const w=Math.max(275,host.clientWidth),h=176,l=42,r=w-9,x=t=>l+(r-l)*(t-t0)/(t1-t0),y=v=>12+(h-26)*(hi-v)/(hi-lo);
- let paths='',dots='',axis='',prev=null;
- for(let i=0;i<4;i++){let v=lo+(hi-lo)*i/3;axis+='<path d="M'+l+' '+y(v)+'H'+r+'" stroke="#34595a"/><text x="0" y="'+(y(v)+4)+'" fill="#c6d9d4" font-size="11">'+number(v)+'</text>'}
- for(const [t,v,missing] of points){
-  const gap=prev==null||(missing??(t-prev>step));
-  if(key!=='rr')paths+=(gap?'M':key==='battery'?'H'+x(t)+'V':'L')+(!gap&&key==='battery'?y(v):x(t)+' '+y(v));
-  if(gap||key==='rr'||points.length<100)dots+='<circle cx="'+x(t)+'" cy="'+y(v)+'" r="2" fill="#adf6cf"/>';
-  prev=t;
+ let pad=Math.max(key==='thermal'?1:2,(hi-lo)*.15);lo=Math.max(0,lo-pad);hi=hi+pad;
+ const w=Math.max(275,host.clientWidth),h=196,l=44,r=w-10,top=14,bot=h-18;
+ const x=t=>l+(r-l)*(t-t0)/(t1-t0),y=v=>top+(bot-top)*(hi-v)/(hi-lo);
+ let bands='',gapShade='',paths='',area='',dots='',axis='',prev=null,segStart=null,prevX=null;
+ if(key==='hr'){
+  const th=monitorThresholds();
+  const edges=[...th,Math.max(hi,th[4]+30)];
+  for(let z=0;z<5;z++){
+   const yHi=Math.max(top,Math.min(bot,y(edges[z+1]))),yLo=Math.max(top,Math.min(bot,y(edges[z])));
+   if(yLo-yHi>2){
+    bands+='<rect x="'+l+'" y="'+yHi.toFixed(1)+'" width="'+(r-l)+'" height="'+(yLo-yHi).toFixed(1)+'" fill="'+zonePalette[z+1][1]+'" fill-opacity="0.11"/>';
+    if(yLo-yHi>13)bands+='<text x="'+(r-3)+'" y="'+(yHi+10).toFixed(1)+'" text-anchor="end" fill="'+zonePalette[z+1][1]+'" fill-opacity="0.7" font-size="9">Z'+(z+1)+'</text>';
+   }
+  }
  }
- host.innerHTML='<div class="row sep"><div><strong>'+number(s.median)+'</strong>'+unit+' median</div><small>'+number(s.low)+' – '+number(s.high)+' '+unit+'</small></div><div class="chart"><svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+title+' over time">'+axis+'<path d="'+paths+'" fill="none" stroke="#93e5c4" stroke-width="2" stroke-linejoin="round"/>'+dots+'</svg><div class="row"><small>'+dt(first)+'</small><small>'+dt(last)+'</small></div></div><small>'+number(s.n)+(key==='hr'?' seconds with pulse':' values')+' · '+(s.n>points.length?'Reduced for display':'Recorded values')+'</small>';
+ for(let i=0;i<4;i++){let v=lo+(hi-lo)*i/3;axis+='<path d="M'+l+' '+y(v).toFixed(1)+'H'+r+'" stroke="#2d5455"/><text x="0" y="'+(y(v)+4).toFixed(1)+'" fill="#c6d9d4" font-size="11">'+number(v)+'</text>'}
+ const strokeColor=key==='battery'?'#8de5bc':key==='voltage'?'#8ec8ff':key==='thermal'?'#ffbd7a':'#93e5c4';
+ const isStep=key==='battery'||key==='voltage';
+ for(const [t,v,missing] of points){
+  const px=x(t),py=y(v);
+  const gap=prev==null||(missing??(t-prev>step));
+  if(gap&&prev!=null&&px-prevX>2){
+   gapShade+='<rect x="'+prevX.toFixed(1)+'" y="'+top+'" width="'+(px-prevX).toFixed(1)+'" height="'+(bot-top)+'" fill="#f4b35d" fill-opacity="0.09"/>';
+  }
+  if(key!=='rr'){
+   if(gap){
+    if(segStart!=null&&prevX!=null&&prevX>segStart)area+='L'+prevX.toFixed(1)+' '+bot+'L'+segStart.toFixed(1)+' '+bot+'Z';
+    paths+='M'+px.toFixed(1)+' '+py.toFixed(1);
+    area+='M'+px.toFixed(1)+' '+py.toFixed(1);
+    segStart=px;
+   }else{
+    paths+=isStep?'H'+px.toFixed(1)+'V'+py.toFixed(1):'L'+px.toFixed(1)+' '+py.toFixed(1);
+    area+=isStep?'H'+px.toFixed(1)+'V'+py.toFixed(1):'L'+px.toFixed(1)+' '+py.toFixed(1);
+   }
+  }
+  if(gap||key==='rr'||points.length<90)dots+='<circle cx="'+px.toFixed(1)+'" cy="'+py.toFixed(1)+'" r="'+(key==='rr'?'1.8':'2.2')+'" fill="'+strokeColor+'" fill-opacity="'+(key==='rr'?'0.78':'1')+'"/>';
+  prev=t;prevX=px;
+ }
+ if(key!=='rr'&&segStart!=null&&prevX!=null&&prevX>segStart)area+='L'+prevX.toFixed(1)+' '+bot+'L'+segStart.toFixed(1)+' '+bot+'Z';
+ const gradId='g_'+key;
+ const areaSvg=area?'<defs><linearGradient id="'+gradId+'" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="'+strokeColor+'" stop-opacity="0.26"/><stop offset="100%" stop-color="'+strokeColor+'" stop-opacity="0.01"/></linearGradient></defs><path d="'+area+'" fill="url(#'+gradId+')"/>':'';
+ const scrubLine='<line class="scrub-line" x1="0" y1="'+top+'" x2="0" y2="'+bot+'" stroke="#eafff6" stroke-dasharray="3 3" stroke-width="1" hidden/><circle class="scrub-dot" cx="0" cy="0" r="4.5" fill="#fff" stroke="'+strokeColor+'" stroke-width="2" hidden/>';
+ host.innerHTML='<div class="row sep"><div><strong>'+number(s.median)+'</strong>'+unit+' median</div><div class="stat-strip"><span>Min<b>'+number(s.low)+'</b></span><span>Max<b>'+number(s.high)+'</b></span><span>Count<b>'+number(s.n)+'</b></span></div></div>'+
+  '<div class="scrub-bar" id="'+(host.id||'primary')+'Readout"><span>Touch or hover chart to inspect</span><span>'+(key==='hr'&&data.gaps?number(data.gaps)+' gaps':'')+'</span></div>'+
+  '<div class="chart"><svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="'+title+' over time">'+bands+gapShade+axis+areaSvg+'<path d="'+paths+'" fill="none" stroke="'+strokeColor+'" stroke-width="2" stroke-linejoin="round"/>'+dots+scrubLine+'</svg><div class="row"><small>'+dt(first)+'</small><small>'+dt(last)+'</small></div></div><small>'+number(s.n)+(key==='hr'?' seconds with pulse':' values')+' · '+(s.n>points.length?'Reduced for display':'Recorded values')+(key==='thermal'?' · Raw uncalibrated sensor counts':'')+'</small>';
+ if(host.querySelector){
+  const svg=host.querySelector('svg'),lineEl=host.querySelector('.scrub-line'),dotEl=host.querySelector('.scrub-dot'),read=host.querySelector('.scrub-bar');
+  if(svg&&lineEl&&dotEl&&read){
+   const inspect=ev=>{
+    const rect=svg.getBoundingClientRect();
+    if(!rect.width)return;
+    const fx=Math.max(l,Math.min(r,(ev.clientX-rect.left)*w/rect.width));
+    const targetT=t0+(fx-l)/(r-l)*(t1-t0);
+    let loI=0,hiI=points.length-1;
+    while(loI<hiI){const mid=(loI+hiI)>>1;if(points[mid][0]<targetT)loI=mid+1;else hiI=mid;}
+    if(loI>0&&Math.abs(points[loI-1][0]-targetT)<Math.abs(points[loI][0]-targetT))loI--;
+    const pt=points[loI],px=x(pt[0]),py=y(pt[1]);
+    lineEl.setAttribute('x1',px.toFixed(1));lineEl.setAttribute('x2',px.toFixed(1));lineEl.removeAttribute('hidden');
+    dotEl.setAttribute('cx',px.toFixed(1));dotEl.setAttribute('cy',py.toFixed(1));dotEl.removeAttribute('hidden');
+    const z=key==='hr'?hrZone(pt[1],monitorThresholds()):null;
+    read.innerHTML='<span><b>'+number(pt[1])+' '+esc(unit)+'</b>'+(z?' · <span style="color:'+z.color+'">'+z.label+'</span>':'')+'</span><span>'+esc(dt(pt[0]))+'</span>';
+   };
+   svg.onpointerdown=inspect;
+   svg.onpointermove=ev=>{if(ev.pointerType==='mouse'||ev.buttons)inspect(ev)};
+  }
+ }
 }
-function show(d){
+/*/phone*/function show(d){
  data=d;const st=d.state,bt=d.trend;
+ const pixel=String(st.state||'').startsWith('Pixel ');
+ const connected=String(st.state||'').startsWith('Connected');
+ const signals=pixel&&Array.isArray(st.pixelSignals)?st.pixelSignals:null;
+ const activePulse=signals?signals.includes('pulse'):connected&&Number.isFinite(st.lastPulse)&&
+  st.lastPulse>=(st.since||0)&&d.now-st.lastPulse>=-5&&d.now-st.lastPulse<20;
  el('status').textContent=d.demo?'Simulation':st.state;
- el('status').classList.toggle('ok',st.state==='Connected');
+ el('status').classList.toggle('ok',!d.demo&&activePulse);
  el('model').textContent=st.model||'Selected strap';
  el('time').textContent='Last packet · '+dt(d.latest);
  el('stamp').textContent=d.now-d.end>60?'Showing last recorded window':'Updated '+dt(d.now);
@@ -149,12 +287,31 @@ function show(d){
   el('device').parentElement.hidden=true;
   el('inventory').parentElement.parentElement.style.gridTemplateColumns='1fr';
  }
- el('device').innerHTML='<div class="group">'+detail('High-rate capture',st.raw||'Waiting')+detail('Queue peak',number(st.peakQueue)+' / 4,096')+detail('Charge source',st.powerSource||'Waiting')+detail('Subscriptions',st.channels?.length||0)+detail('Connections this run',st.connections||0)+detail('Dropped chunks',st.drops||0)+detail('Parser errors',st.invalid||0)+detail('Pulse channel',st.pulseTransport||'Bluetooth')+detail('Firmware',st.firmware||st.device_firmware||'Not exposed')+detail('History',st.historyStatus||'Off')+(st.historyProgress?detail('Earlier records acknowledged',number(st.historyProgress.cleared))+detail('New history acknowledged',number(st.historyProgress.backedUp||0)):'')+(st.strapStorage?detail('Strap history capacity',number(st.strapStorage.pages)+' pages')+
+ // A Mac recovery result predates the handoff. The phone does not publish
+ // its own history state in the sync handshake. Report only what we know.
+ const historyLine=pixel
+  ? detail('Mac backfill','On standby · see Sensor on Pixel')+
+    detail('History records in view',number(d.counts.history||0))
+  : detail('Mac backfill',st.historyStatus||'Off');
+ const highRate=pixel&&signals&&!signals.some(k=>k==='motion'||k==='optical')
+  ? 'No recent Pixel bursts' : st.raw||'Waiting';
+ el('device').innerHTML='<div class="group">'+detail('High-rate capture',highRate)+detail('Queue peak',number(st.peakQueue)+' / 4,096')+detail('Charge source',st.powerSource||'Waiting')+detail('Subscriptions',st.channels?.length||0)+detail('Connections this run',st.connections||0)+detail('Dropped chunks',st.drops||0)+detail('Parser errors',st.invalid||0)+detail('Pulse channel',st.pulseTransport||'Bluetooth')+detail('Firmware',st.firmware||st.device_firmware||'Not exposed')+historyLine+(!pixel&&st.historyProgress?detail('Earlier records acknowledged',number(st.historyProgress.cleared))+detail('New history acknowledged',number(st.historyProgress.backedUp||0)):'')+(st.strapStorage?detail('Strap history capacity',number(st.strapStorage.pages)+' pages')+
   detail('Pending at last range check',number(st.strapStorage.outstanding)+' pages · '+dt(st.strapStorage.checked)):'')+detail('Free space on Mac',st.freeGiB==null?'—':st.freeGiB+' GiB')+'</div>';
+ if(st.station){
+  const recentSignal=key=>signals?signals.includes(key):connected&&
+   Number.isFinite(st['last_'+key])&&st['last_'+key]>=(st.since||0)&&
+   d.now-st['last_'+key]>=-5&&d.now-st['last_'+key]<20;
+  el('device').innerHTML+='<div class="group">'+detail('Live pulse',activePulse?'Receiving':'Waiting')+
+   detail('Motion',recentSignal('motion')?'Receiving':'Waiting')+
+   detail('Optical',recentSignal('optical')?'Receiving':'Waiting')+'</div>';
+ }
  if(d.backup){
   const b=d.backup;
   const delay=d.now-b.snapshot>3600?' · delayed':'';
   el('device').innerHTML+='<div class="group">'+detail('Verified Drive snapshot',dt(b.snapshot)+delay)+
+   (b.verification?detail('Drive check',b.verification):'')+
+   (Number.isInteger(b.lastRemoved)?detail('Raw frames removed last pass',number(b.lastRemoved)):'')+
+   detail('Verified raw cleanup','Pixel 24 h · Mac 48 h')+
    (b.lastSync?detail('Last Pixel sync',dt(b.lastSync))+detail('Pixel frames verified on Drive',number(b.verified)+' / '+number(b.received)):'')+'</div>';
  }
  draw();
@@ -198,8 +355,9 @@ async function signalMap(){
   select();el('matrix').hidden=false;mapTime=Date.now();
  }catch{el('matrix').hidden=true}finally{mapBusy=false}
 }
-let cursor=-1, streamStarted=false, pulse=null, beat=null, imu=null, light=null, axisIndex=0, missed=0;
-const axes=['ax','ay','az','wx','wy','wz'];
+/*phone:console*/let cursor=-1, streamStarted=false, pulse=null, beat=null, imu=null, light=null, axisIndex=0, missed=0;
+const axes=['ax','ay','az','wx','wy','wz','a_all','w_all'];
+const axisLabels={ax:'AX',ay:'AY',az:'AZ',wx:'WX',wy:'WY',wz:'WZ',a_all:'A·XYZ',w_all:'W·XYZ'};
 function showPower(d){
  const p=d.power,t=d.trend,e=p.event;
  if(!t.samples)return;
@@ -221,7 +379,7 @@ function showEvidence(d){
  el('pairs').innerHTML=detail('Clock-matched pairs',number(p.paired))+
   detail('Motion · per axis',p.motionHz?number(p.motionHz)+' Hz':'Gathering frames')+
   detail('Optical · each of four lanes',p.opticalHz?number(p.opticalHz)+' Hz':'Gathering frames')+
-  detail('Pair discontinuities',number(p.gaps))+
+  detail('Pair discontinuities',p.paired>=2?number(p.gaps):'Need two pairs')+
   detail('Thermal signal · uncalibrated',thermal.samples?thermal.lo+'–'+thermal.hi+' counts':'No raw readings')+
   detail('Red / IR candidate pairs',number(e.redIr))+
   note('Channel assignments are experimental. Calibrated oxygen saturation and skin temperature are unavailable.');
@@ -249,41 +407,98 @@ function showEvidence(d){
   note('SleepECG uses wrist beat intervals here. Accuracy on this strap is unknown. Only the longest continuous overnight segment is scored.');
 }
 let lightIndex=0;
-function cycleLight(){lightIndex=(lightIndex+1)%4;lanes()}
+const lightModes=['A','B','C','D','ALL'];
+function activeLightModes(wave){
+ const available=lightModes.filter(k=>k!=='ALL'&&wave[k]?.length>1);
+ if(available.length>1)available.push('ALL');
+ return available;
+}
+function cycleLight(){
+ if(!light)return;
+ const options=activeLightModes(light.wave);
+ if(!options.length)return;
+ const next=(options.indexOf(lightModes[lightIndex])+1)%options.length;
+ lightIndex=lightModes.indexOf(options[next]);
+ lanes();
+}
 el('lane').onclick=cycleLight;
 function paintTrace(id,arr,col){
  if(!arr?.length)return;
  const lo=Math.min(...arr),hi=Math.max(...arr),y=v=>hi===lo?42:78-(v-lo)*72/(hi-lo);
  const line=arr.map((v,i)=>(i?'L':'M')+(320*i/(arr.length-1)).toFixed(2)+' '+y(v).toFixed(2)).join('');
- el(id).innerHTML='<svg viewBox="0 0 320 84" preserveAspectRatio="none" role="img" aria-label="Latest recorded burst"><path stroke="#335451" d="M0 10H320M0 42H320M0 74H320"/><path fill="none" stroke="'+col+'" stroke-width="1.5" vector-effect="non-scaling-stroke" d="'+line+'"/></svg>';
+ el(id).innerHTML='<svg viewBox="0 0 320 84" preserveAspectRatio="none" role="img" aria-label="Latest recorded burst"><path stroke="#2b524f" d="M0 10H320M0 42H320M0 74H320"/><path fill="none" stroke="'+col+'" stroke-width="1.6" vector-effect="non-scaling-stroke" d="'+line+'"/></svg>';
+}
+function paintMultiTrace(id,seriesList,colors,normalize){
+ const valid=seriesList.filter(a=>a&&a.length>1);
+ if(!valid.length)return;
+ let gLo=Infinity,gHi=-Infinity;
+ if(!normalize){for(const a of valid)for(const v of a){if(v<gLo)gLo=v;if(v>gHi)gHi=v;}}
+ let paths='';
+ seriesList.forEach((arr,idx)=>{
+  if(!arr||arr.length<2)return;
+  const lo=normalize?Math.min(...arr):gLo,hi=normalize?Math.max(...arr):gHi;
+  const y=v=>hi===lo?42:78-(v-lo)*72/(hi-lo);
+  const d=arr.map((v,i)=>(i?'L':'M')+(320*i/(arr.length-1)).toFixed(1)+' '+y(v).toFixed(1)).join('');
+  paths+='<path fill="none" stroke="'+colors[idx%colors.length]+'" stroke-width="1.4" stroke-opacity="0.9" vector-effect="non-scaling-stroke" d="'+d+'"/>';
+ });
+ el(id).innerHTML='<svg viewBox="0 0 320 84" preserveAspectRatio="none" role="img" aria-label="Multi-channel burst overlay"><path stroke="#2b524f" d="M0 10H320M0 42H320M0 74H320"/>'+paths+'</svg>';
 }
 function lanes(){
  const k=axes[axisIndex];
  if(imu){
-  const a=imu.wave[k];paintTrace('imu',a,'#9cebc3');
-  if(a?.length)el('imuLabel').textContent=a.length+' positions · '+(Math.max(...a)-Math.min(...a)).toFixed(3)+(k[0]==='a'?' g':' °/s')+' span* · '+dt(imu.t);
+  if(k==='a_all'||k==='w_all'){
+   const p=k[0],arrs=[imu.wave[p+'x'],imu.wave[p+'y'],imu.wave[p+'z']];
+   paintMultiTrace('imu',arrs,['#7ef2c2','#6ec4ff','#ffcb83'],false);
+   const spans=arrs.map(a=>a?.length?(Math.max(...a)-Math.min(...a)):0);
+   el('imuLabel').textContent='XYZ · '+(Math.max(...spans)).toFixed(3)+(p==='a'?' g':' °/s')+' peak span* · '+dt(imu.t);
+  }else{
+   const a=imu.wave[k];paintTrace('imu',a,'#9cebc3');
+   if(a?.length)el('imuLabel').textContent=a.length+' positions · '+(Math.max(...a)-Math.min(...a)).toFixed(3)+(k[0]==='a'?' g':' °/s')+' span* · '+dt(imu.t);
+  }
  }
  if(light){
-  const key='ABCD'[lightIndex],multi=!!light.wave.A;
-  el('lane').hidden=!multi;el('lane').textContent=key+' ↻';
-  const a=multi?light.wave[key]:light.wave.ppg;
-  if(a?.length){
-   paintTrace('light',a,'#ffcb83');
-   el('lightLabel').textContent=a.length+' positions · '+new Set(a).size+' distinct counts · '+dt(light.t);
+  const options=activeLightModes(light.wave), multi=options.length>0;
+  if(multi&&!options.includes(lightModes[lightIndex]))lightIndex=lightModes.indexOf(options[0]);
+  const mode=lightModes[lightIndex];
+  el('lane').hidden=options.length<2;el('lane').textContent=mode+' ↻';
+  if(multi&&mode==='ALL'){
+   const arrs=['A','B','C','D'].map(ch=>light.wave[ch]);
+   const active=arrs.filter(a=>a?.length).length;
+   if(active){
+    paintMultiTrace('light',arrs,['#ffcb83','#7ef2c2','#7db8ff','#e396ff'],true);
+    el('lightLabel').textContent=active+' lanes overlaid (normalized) · '+dt(light.t);
+   }else{
+    el('light').textContent='No samples in this burst';
+    el('lightLabel').textContent='All channels · '+dt(light.t);
+   }
   }else{
-   el('light').textContent='No samples in this burst';
-   el('lightLabel').textContent=(multi?'Channel '+key+' · ':'')+dt(light.t);
+   const a=multi?light.wave[mode]:light.wave.ppg;
+   if(a?.length){
+    paintTrace('light',a,'#ffcb83');
+    el('lightLabel').textContent=(multi?'Channel '+mode+' · ':'')+a.length+' positions · '+new Set(a).size+' distinct counts · '+dt(light.t);
+   }else{
+    el('light').textContent='No samples in this burst';
+    el('lightLabel').textContent=(multi?'Channel '+mode+' · ':'')+dt(light.t);
+   }
   }
  }
 }
-function cycleAxis(){axisIndex=(axisIndex+1)%axes.length;el('axis').textContent=axes[axisIndex].toUpperCase()+' ↻';lanes()}
-function currentPulse(){
- const fresh=pulse&&(portableData||Date.now()/1000-pulse.t<6);
- el('pulseNow').textContent=fresh?pulse.v:'—';
- el('pulseState').textContent=pulse?(fresh?'':'Last '+pulse.v+' bpm · ')+dt(pulse.t):'Waiting for pulse';
+function cycleAxis(){axisIndex=(axisIndex+1)%axes.length;el('axis').textContent=(axisLabels[axes[axisIndex]]||axes[axisIndex].toUpperCase())+' ↻';lanes()}
+function currentPulse(live=!portableData){
+ const seconds=pulse&&Date.now()/1000-pulse.t;
+ const fresh=live&&pulse&&seconds>=-5&&seconds<6;
+ const snapshot=pulse&&portableData&&typeof portableData==='object';
+ el('pulseNow').textContent=fresh||snapshot?pulse.v:'—';
+ const zEl=el('pulseZone');
+ if(zEl){
+  const z=fresh?hrZone(pulse.v,monitorThresholds()):null;
+  zEl.hidden=!z;
+  if(z){zEl.textContent=z.label;if(zEl.style){zEl.style.color='#fff';zEl.style.background='#153732';zEl.style.border='2px solid '+z.color}}
+ }
+ el('pulseState').textContent=pulse?(fresh||snapshot?'':'Last '+pulse.v+' bpm · ')+dt(pulse.t):'Waiting for pulse';
  el('beats').textContent=beat?'Last RR · '+number(beat.v)+' ms · '+dt(beat.t):'No beat intervals yet';
 }
-function initLanes(d){
+function initLanes(d,drawWaves=true){
  el('console').hidden=false;
  for(const [s,k] of [[d.hr,'hr'],[d.rr,'rr']]){
   const point=s.points.at(-1);
@@ -295,9 +510,9 @@ function initLanes(d){
  if(d.motion&&(!imu||imu.t<d.motion.t))imu=d.motion;
  if(d.optical&&(!light||light.t<d.optical.t))light=d.optical;
  if(d.check)el('coverage').textContent=d.check.seconds+' / 120 usable seconds · '+d.check.off+' flagged off wrist';
- currentPulse();lanes()
+ currentPulse();if(drawWaves)lanes()
 }
-async function stream(){
+/*/phone*/async function stream(){
  for(;;){
   if(document.hidden){await new Promise(r=>setTimeout(r,1500));continue}
   try{
@@ -309,11 +524,11 @@ async function stream(){
     const v=row.values,t=row.t, rank=({standard:3,realtime:2,motion:1})[row.kind]||0;
     if(v.hr&&v.contact!==0&&(!pulse||Math.floor(t)>Math.floor(pulse.t)||(Math.floor(t)===Math.floor(pulse.t)&&rank>=pulse.rank)))pulse={t,v:v.hr,rank};
     if(v.rr?.length&&v.contact!==0&&(!beat||t>=beat.t))beat={t,v:v.rr.at(-1)};
-    if(row.kind==='motion'&&(!imu||t>imu.t)){
+    if(row.kind==='motion'&&row.wave&&(!imu||t>imu.t)){
      imu=row;
      if(window.setMotion)window.setMotion(row);
     }
-    if(row.kind==='optical'&&(!light||t>light.t))light=row;
+    if(row.kind==='optical'&&row.wave&&(!light||t>light.t))light=row;
    }
    currentPulse();if(d.rows.some(r=>r.wave))lanes();
   }catch{await new Promise(r=>setTimeout(r,2000))}
@@ -334,15 +549,15 @@ if(portableData){
  el('reportNotice').textContent='This unencrypted file contains personal health data. Keep it private. Readings are a snapshot for fitness trends and do not update.';
  el('heading').textContent='Sensor report';
  el('scopeTitle').textContent='Last recorded pulse';
+ for(const [k,[name]] of Object.entries(metrics)){
+  const b=document.createElement('button');b.textContent=name;b.dataset.key=k;b.onclick=()=>{key=k;draw()};el('tabs').append(b)
+ }
  show(portableData);
  el('status').textContent='Snapshot';
  el('stamp').textContent='Saved '+dt(portableData.now);
  el('console').hidden=false;
  initLanes(portableData);
  el('axis').onclick=cycleAxis;
- for(const [k,[name]] of Object.entries(metrics)){
-  const b=document.createElement('button');b.textContent=name;b.dataset.key=k;b.onclick=()=>{key=k;draw()};el('tabs').append(b)
- }
  draw()
 }else if(review){snapshot(review)}else{
  el('nav').hidden=el('controls').hidden=false;el('type').hidden=true;

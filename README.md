@@ -81,11 +81,13 @@ mkdir -m 700 "$base" &&
   python3 -B mobile/rebuild.py --fresh --base "$base" --output "$output"
 ```
 
-Transfer only `Strap-Lab-Pixel-1.2.zip` to the phone, extract it and open `Strap-Lab.apk`. Tap **Record** and choose **Standard** for Bluetooth heart rate or **Allow controls** for firmware and charge queries and high-rate stream controls. This choice covers the current session and its reconnects. Allow Nearby devices and notifications, then confirm your strap. Restart recording after a phone reboot or force stop.
+Transfer the signed `Strap-Lab.apk` to the phone, or extract it from `Strap-Lab-Pixel-1.16.zip`. Open the APK and choose **Update** if already installed. Tap **Record** and choose **Standard** for Bluetooth heart rate or **Allow controls** for firmware and charge queries and high-rate stream controls. This choice covers the current session and its reconnects. Allow Nearby devices and notifications, then confirm your strap. Restart recording after a phone reboot or force stop.
 
 **Save both directories privately.** Future updates need the original signer, certificates, collection start and APK or ZIP. The [update builder](ANDROID-REBUILD.md#if-the-app-must-be-reinstalled-or-updated) expects `collection-start` under `--base` and the contents of `Private/` plus the original APK or ZIP together in a `Phone/` subdirectory of that base. Never send `Private/` to the phone or commit it to Git.
 
-The phone can record and calculate local summaries independently. Building the APK does not pair the Mac or activate uploads. Without verified backups, the phone retains original readings and can pause capture as storage runs low.
+The [Pixel dashboard](ANDROID.md) works offline. It shows live signal status, seven days of trends, quiet rest, resting pulse, HRV, breathing, cardio and estimates of recovery and stress when enough data is available. The [Mac dashboard](COACH.md) adds a 14-day explorer, experimental sleep stages and a timeline of paired motion and optical coverage. Each device uses its own overnight method. Building the APK does not pair the Mac or activate uploads. Without verified backups, the phone retains original readings and can pause capture as storage runs low.
+
+The Pixel dashboard opens on **Health**. Select **Sensor** for battery, coverage, waveforms, packet counts, sync and storage. Switching tabs preserves the reporting window and recording session. See [Reading the phone dashboard](ANDROID.md#reading-the-phone-dashboard).
 
 ## Full system requirements
 
@@ -102,7 +104,7 @@ On an enrolled system, the Pixel records first. The Mac can take over when awake
 
 **Where setup stops today.** `./setup.sh` prepares two Python environments, the recorder, the phone bridge and the encryption helper. It starts no services. There is no guided command to create the first strap selection, database, Drive binding and archive key together. Replacement Mac registration requires an already paired phone, a verified archive and [explicit permission for background controls](RUN-OFFLINE.md#permission-to-control-the-strap). `./start.sh` only opens a running dashboard. Never use another person's recovery files, credentials or installer to fill these gaps.
 
-Once configured, background jobs attempt uploads about every 15 minutes. The Pixel keeps original frames for at least 24 hours and the Mac keeps full waveforms for at least 72 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
+Once configured, background jobs attempt uploads about every 15 minutes. The Pixel keeps original frames for at least 24 hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
 
 ### Measurements and limits
 
@@ -144,7 +146,7 @@ python3 -B lab.py export --output ~/strap-records.csv
 
 `python3 -B lab.py serve` prints local browser links for the CLI archive. Patterns displays pulse, movement, rest, training, journal comparisons and coverage. CSV includes individual packet rows and beat intervals. The standalone `atlas` command accepts 1–90 days, `--until YYYY-MM-DD` and `--source history`. Use `python3 -B lab.py --help` for the full command list.
 
-Keep standalone Bluetooth sessions and imports away from the continuous recorder's database. A competing client can interrupt live capture. Standalone `sync` and `watch` require both `--vendor` and `--owned-since` and can only preview history. A preview can save authorized readings in SQLite. `--advance` is disabled. Only an enrolled Mac with a separately verified history plan can send receipts. A receipt can let the strap discard records. The Mac verifies durable storage for new records before acknowledging them. Drive verification separately controls local cleanup.
+Keep standalone Bluetooth sessions and imports away from the continuous recorder's database. A competing client can interrupt live capture. Standalone `sync` and `watch` require both `--vendor` and `--owned-since` and can only preview history. A preview can save authorized readings in SQLite. `--advance` is disabled. The enrolled Mac and a separately authorized Pixel running **Allow controls** can send receipts for the selected archive. See [Bluetooth gap recovery](ANDROID.md#recover-a-bluetooth-gap). A receipt can let the strap discard records. Each recorder independently verifies its durable local copy before acknowledging a batch. Drive verification separately controls local cleanup.
 
 ## Optional imports for a standalone archive
 

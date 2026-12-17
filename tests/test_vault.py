@@ -1,4 +1,5 @@
 import base64
+from contextlib import closing
 import io
 import gzip
 import hmac
@@ -6,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import time
@@ -16,6 +18,7 @@ import archive
 import monitor
 import ownership
 import pixel_sync
+import protocol
 from mobile import bridge, outbound
 import vault
 import vault_service
@@ -80,10 +83,10 @@ class VaultTests(unittest.TestCase):
         return vault.cycle(self.base, self.drive, self.key, count=2, **kw)
 
     def test_lossless(self):
-        self.assertEqual(self.run_cycle(max_new=1)['through'], 2)
+        self.assertEqual(self.run_cycle(max_new=1, reclaim=False)['through'], 2)
         self.assertEqual(self.db.execute('SELECT verified FROM pixel_sources').fetchone(), (2,))
-        self.assertEqual(self.run_cycle()['through'], 5)
-        self.assertEqual(self.run_cycle()['uploaded'], 0)
+        self.assertEqual(self.run_cycle(reclaim=False)['through'], 5)
+        self.assertEqual(self.run_cycle(reclaim=False)['uploaded'], 0)
         self.assertEqual(self.db.execute('SELECT verified FROM pixel_sources').fetchone(), (5,))
         summary = monitor.backup_summary(self.db)
         self.assertEqual((summary['received'], summary['verified'], summary['through']), (5,5,5))
@@ -136,15 +139,15 @@ class VaultTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vault.restore(self.base, self.drive, self.key, path)
         self.assertFalse(path.exists())
+        self.assertEqual(vault.restore(self.base, self.drive, self.key, include_pixel=False),
+                         dict(packets=5, auxiliary=3, segments=3))
         append(6)
         recover = vault.restore(self.base, self.drive, self.key, path)
         self.assertEqual((recover['fromPixel'],recover['packets']), (2,7))
         self.assertEqual(self.db.execute('SELECT ack FROM pixel_sources').fetchone()[0],5)
 
     def test_no_prune_if_missing_or_corrupt(self):
-        self.run_cycle()
-        with self.db:
-            self.db.execute('UPDATE vault_receipts SET stamp=?', (self.when,))
+        self.run_cycle(reclaim=False)
         self.drive.corrupt = True
         with self.assertRaises(ValueError):
             self.run_cycle()
@@ -155,12 +158,120 @@ class VaultTests(unittest.TestCase):
             self.run_cycle()
         self.assertEqual(self.db.execute('SELECT count(*) FROM packets').fetchone()[0], 5)
 
-    def test_durable_before_release(self):
-        self.run_cycle()
+    def test_phone_history_source_and_batch_must_match_exported_packets(self):
+        source = self.request['source']
         with self.db:
-            self.db.execute('UPDATE vault_receipts SET stamp=?', (self.when,))
+            self.db.execute("INSERT INTO pixel_history_sources VALUES(?,?,?,?)",
+                            (source, self.when - 1, 50, 3))
+        sample = protocol.frame(bytes([47,24,0]) + struct.pack('<II', 1, self.when) + bytes(85))
+        marker = struct.pack('<II', 100, 1) + protocol.frame(
+            bytes([49,1,2]) + bytes(10) + struct.pack('<II', 101, 3) + bytes(3))
+        rows = [[6, (self.when+1)*1000, 'history', base64.b64encode(sample).decode()],
+                [7, (self.when+2)*1000, 'history-end', base64.b64encode(marker).decode()]]
+        pixel_sync.sync(self.base, dict(self.request, rows=rows))
+        prev = vault.position([])
+        with closing(sqlite3.connect(':memory:')) as image:
+            image.deserialize(vault.snapshot(self.base, prev, count=6))
+            self.assertEqual(image.execute("SELECT count(*) FROM pixel_history_batches").fetchone(), (0,))
+            complete = vault.snapshot(self.base, prev)
+            for change in (
+                    "UPDATE pixel_history_sources SET since=since-1",
+                    "UPDATE pixel_history_sources SET wrap=1",
+                    "UPDATE pixel_history_batches SET seq=1",
+                    "UPDATE pixel_history_batches SET stop=102",
+                    "UPDATE pixel_history_batches SET samples=0",
+                    "DELETE FROM pixel_history_batches",
+                    "DELETE FROM pixel_history_sources"):
+                with self.subTest(change=change):
+                    image.deserialize(complete)
+                    with image:
+                        image.execute(change)
+                    with self.assertRaises(ValueError):
+                        vault.valid(image, vault.expected(self.base), prev)
+            image.deserialize(complete)
+            with self.db:
+                self.db.execute("UPDATE pixel_history_batches SET samples=0")
+            with self.assertRaises(ValueError):
+                vault.verify_live(self.db, image, prev, 7, 3)
+            with self.assertRaises(ValueError):
+                vault.cycle(self.base, self.drive, self.key)
+            self.assertEqual(vault.receipts(self.db), [])
+            self.assertFalse(self.drive.items)
+            self.assertEqual(self.db.execute("SELECT verified FROM pixel_sources").fetchone(), (0,))
+
+    def test_unenrolled_phone_history_tail_cannot_create_a_grant(self):
+        self.run_cycle()
+        source = self.request['source']
+        frame = protocol.frame(bytes([47,24,0]) + struct.pack('<II', 1, self.when) + bytes(85))
+        rows = [[6, (self.when+1)*1000, 'history', base64.b64encode(frame).decode()]]
+        body = json.dumps(dict(v=1, source=source, rows=rows)).encode()
+        derived = hmac.digest(self.key, b'pixel-v1:' + source.encode(), 'sha256')
+        self.drive.items['a'*32+'.slp'] = source.encode() + vault.crypt(
+            self.base/'Vault', 'seal', derived, gzip.compress(body))
+        target = self.base/'no-grant.sqlite'
+        with self.assertRaises(ValueError):
+            vault.restore(self.base, self.drive, self.key, target)
+        self.assertFalse(target.exists())
+        self.assertFalse(self.db.execute("SELECT 1 FROM pixel_history_sources").fetchone())
+
+    def test_durable_before_release(self):
+        self.run_cycle(reclaim=False)
+        self.assertTrue(all(time.time()-row[4] < 60 for row in vault.receipts(self.db)))
         self.assertEqual(self.run_cycle()['summarized'], 3)
         self.assertEqual(self.run_cycle()['summarized'], 0)
+        self.assertEqual(vault.restore(self.base, self.drive, self.key)['packets'], 5)
+
+    def test_cleanup_rechecks_key_receipt_and_fresh_remote_bytes(self):
+        self.run_cycle(reclaim=False)
+        with self.assertRaises(ValueError):
+            vault.cleanup(self.base, self.drive, bytes(32))
+        with self.db:
+            self.db.execute("UPDATE vault_receipts SET stamp=stamp-1 WHERE n=1")
+        with self.assertRaisesRegex(ValueError, 'Receipt'):
+            vault.cleanup(self.base, self.drive, self.key)
+        with self.db:
+            self.db.execute("UPDATE vault_receipts SET stamp=stamp+1 WHERE n=1")
+        self.drive.corrupt = True
+        with self.assertRaisesRegex(ValueError, 'ciphertext'):
+            vault.cleanup(self.base, self.drive, self.key)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM packets").fetchone()[0], 5)
+
+    def test_retry_legacy_hold_without_starving_later_generations(self):
+        self.run_cycle(reclaim=False)
+        with self.db:
+            self.db.execute("UPDATE vault_receipts SET stage=2")
+            self.db.execute("UPDATE pixel_sources SET verified=1")
+        def cleanup():
+            return vault.cleanup(self.base, self.drive, self.key, max_segments=1)
+        self.assertEqual(cleanup()['checked'], 1)
+        self.assertEqual(vault.receipts(self.db)[0][-1], 0)
+        with self.db:
+            self.db.execute("UPDATE pixel_sources SET verified=5")
+        self.assertEqual(cleanup()['summarized'], 2)
+        self.assertEqual(cleanup()['checked'], 1)
+        self.assertEqual(cleanup()['checked'], 0)
+        with patch('vault.time.time', return_value=time.time()+3700):
+            self.assertEqual(cleanup()['summarized'], 1)
+        self.assertEqual(self.db.execute("SELECT id FROM packets ORDER BY id").fetchall(),
+                         [(1,), (5,)])
+        self.assertEqual(vault.restore(self.base, self.drive, self.key)['packets'], 5)
+
+    def test_mixed_ages_and_late_uploads_do_not_wait_another_48_hours(self):
+        with self.db:
+            self.db.execute('DELETE FROM history_aux')
+        # Delay the upload, then reach each observation's 48-hour boundary
+        # separately in the same generation. Preserve both anchors.
+        with patch('vault.time.time', return_value=self.when+2*86400+2):
+            self.assertEqual(vault.cycle(self.base, self.drive, self.key)['raw'], 1)
+            self.assertEqual(vault.receipts(self.db)[0][-1], 0)
+            self.assertEqual(vault.cleanup(self.base, self.drive, self.key)['checked'], 0)
+        with patch('vault.time.time', return_value=self.when+2*86400+4):
+            self.assertEqual(vault.cleanup(self.base, self.drive, self.key)['raw'], 2)
+        self.assertEqual(self.db.execute("SELECT id FROM packets WHERE length(raw)>0").fetchall(),
+                         [(1,), (5,)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM retained_waves").fetchone(), (0,))
+        self.assertEqual(pixel_sync.sync(self.base, self.request)['ack'], 5)
+        self.assertEqual(vault.cleanup(self.base, self.drive, self.key)['summarized'], 3)
         self.assertEqual(vault.restore(self.base, self.drive, self.key)['packets'], 5)
 
     def test_sync_guard(self):
@@ -193,3 +304,31 @@ class VaultTests(unittest.TestCase):
         self.assertTrue(saved['ok'])
         self.assertEqual(saved['checked'], result['checked'])
         self.assertEqual(saved['phone'], {'issued':12})
+        self.assertEqual(monitor.backup_summary(self.db)['verification'], 'Verified')
+
+    def test_bad_phone_archive_holds_both_cleanup_permissions(self):
+        self.drive.check = lambda: None
+        for field in ('invalid', 'unavailable', 'deferred'):
+            with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                    patch('pixel_drive.refresh', return_value={field: 1}), \
+                    patch.object(vault, 'cleanup') as cleanup:
+                result = vault_service.run(self.base)
+            cleanup.assert_not_called()
+            self.assertTrue(result['cleanup']['paused'])
+            self.assertEqual(monitor.backup_summary(self.db)['verification'], 'Verification paused')
+            self.assertFalse(json.loads((self.base/'Vault/status.json').read_text())['ok'])
+
+    def test_cleanup_blocks_when_segment_disappears_after_cycle(self):
+        self.drive.check = lambda: None
+        self.assertEqual(self.db.execute("SELECT count(*) FROM packets WHERE length(raw)>0").fetchone()[0], 5)
+
+        def vanish_during_phone_refresh(base, drive, key):
+            self.drive.items.clear()
+            return {'issued': 12}
+
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.refresh', side_effect=vanish_during_phone_refresh):
+            with self.assertRaises(ValueError):
+                vault_service.run(self.base)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM packets WHERE length(raw)>0").fetchone()[0], 5)
+        self.assertFalse(json.loads((self.base/'Vault/status.json').read_text())['ok'])

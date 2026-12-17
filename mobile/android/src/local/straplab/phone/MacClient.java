@@ -39,6 +39,7 @@ final class MacClient {
 
     private volatile PixelListener receiver;
     private final ExecutorService syncWorker = Executors.newSingleThreadExecutor();
+    private final PixelSync.Reports<ReverseSession> reports = new PixelSync.Reports<>();
     private final Handler main = new Handler(Looper.getMainLooper());
     private Runnable viewer;
     private String mode = "off";
@@ -79,7 +80,9 @@ final class MacClient {
 
     void recording(String next, Consumer<String> role) {
         callback = "off".equals(next) ? null : role;
-        if (mode.equals(next)) return;
+        // A replacement service can inherit the same claim while needing
+        // its own offline timer and a fresh authenticated handoff reply.
+        if (mode.equals(next) && callback == null) return;
         mode = next;
         generation++;
         main.removeCallbacks(offline);
@@ -110,33 +113,52 @@ final class MacClient {
         syncWorker.execute(() -> {
             PixelStore store = PixelStore.get(context);
             try {
-                PixelSync.Request batch = store.request(requestMode);
+                PixelSync.Request batch = store.request(requestMode, reports, link);
+                boolean uploaded = batch.sentThrough > batch.previousAck;
                 String body = link.sync(credential(), batch.body);
                 PixelSync.Reply reply = store.accept(batch, body);
-                main.post(() -> complete(ticket, reply));
+                reports.accept(link, reply.drive, reply.usedAccepted);
+                main.post(() -> complete(ticket, reply, uploaded));
             } catch (IOException | JSONException | RuntimeException error) {
                 // The Mac closes rejected SYNC sessions, unlike REPORT/PIN retries.
                 if (error instanceof IOException) current.discard(link);
                 store.syncError(error);
-                main.post(() -> complete(ticket, null));
+                main.post(() -> complete(ticket, null, false));
             }
         });
     }
 
-    private void complete(int ticket, PixelSync.Reply reply) {
+    private void complete(int ticket, PixelSync.Reply reply, boolean uploaded) {
         running = false;
         if (ticket != generation) {
             schedule(0);
         } else if (viewer == null && "off".equals(mode)) {
             closeListener();
         } else {
-            schedule(reply != null && reply.more ? 50 : 5000);
+            long delay;
+            if (reply != null && reply.more) {
+                delay = 50;
+            } else if ("claim".equals(mode) || (reply != null && "wait".equals(reply.role))) {
+                delay = 400;
+            } else if (viewer != null && "live".equals(mode)) {
+                delay = 2000;
+            } else if ("off".equals(mode) && !uploaded && reply != null && reply.rows.isEmpty()) {
+                delay = 15000;
+            } else {
+                delay = 5000;
+            }
+            schedule(delay);
             if (reply != null && callback != null) {
                 main.removeCallbacks(offline);
                 main.postDelayed(offline, 15000);
                 callback.accept(reply.role);
             }
         }
+    }
+
+    boolean connected() {
+        PixelListener current = receiver;
+        return current != null && current.connected() != null;
     }
 
     String addressHint() {

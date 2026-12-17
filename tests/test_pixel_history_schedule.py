@@ -1,0 +1,131 @@
+"""Cooperative Mac history slots with an interrupted Pixel link."""
+import json
+import sqlite3
+import unittest
+from unittest.mock import patch
+
+import ownership
+import pixel_sync as sync
+
+
+class HistoryScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1700000000
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE packets(t REAL, kind TEXT, vals TEXT);
+            CREATE INDEX bykind ON packets(kind,t);
+        """)
+        self.since = self.now - 86400
+        ownership.initialize(self.db, self.since)
+        self.plan = dict(since=self.since, archive_after=True, cursor=20, pending=25)
+        self.save_plan()
+        self.handoff = sync.Handoff(self.db)
+        clock = patch.object(sync.time, 'time', side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def save_plan(self):
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES('history4',?)",
+                        (json.dumps(self.plan),))
+
+    def add(self, age, kind='history', **vals):
+        self.db.execute("INSERT INTO packets VALUES(?,?,?)",
+                        (self.now - age, kind, json.dumps(vals)))
+
+    def beat(self, mode='live', *, controls=True, recording=True, **kwargs):
+        return sync._heartbeat(self.db, 'phone', mode, self.now, controls, recording, **kwargs)
+
+    def activate(self):
+        self.assertEqual(self.beat(), 'wait')
+        self.assertTrue(self.handoff.released())
+        self.assertEqual(self.beat(), 'pixel')
+
+    def test_return_after_overnight_gap_honors_shutdown_and_catches_up(self):
+        self.add(10)
+        self.activate()
+        self.now += 8 * 3600
+        self.add(1, 'realtime', hr=70)
+        self.assertEqual(self.beat(), 'mac')
+        self.assertTrue(self.handoff.requested())  # GATT stop still pending.
+        self.assertEqual(self.beat('standby'), 'mac')
+        self.assertFalse(self.handoff.released())
+
+        # A Wi-Fi interruption must neither extend nor cancel an active slot.
+        self.now += sync.MAC_WINDOW - 1
+        self.assertEqual(self.beat('standby'), 'mac')
+        self.add(3600)
+        self.now += 1
+        self.assertEqual(self.beat('standby'), 'wait')
+        self.activate()
+        for _ in range(sync.HISTORY_RETRY // 10 - 1):
+            self.now += 10
+            self.assertEqual(self.beat(), 'pixel')
+        self.now += 10
+        self.assertEqual(self.beat(), 'mac')
+        self.assertEqual(self.beat('standby'), 'mac')
+
+        # History reached the head. Restore normal primary-recorder time.
+        self.now += sync.MAC_WINDOW
+        self.add(5)
+        self.assertEqual(self.beat('standby'), 'wait')
+        self.activate()
+        self.now += sync.HISTORY_RETRY
+        self.activate()
+        saved = self.db.execute("SELECT v FROM meta WHERE k='history4'").fetchone()[0]
+        self.assertEqual(json.loads(saved), self.plan)
+
+    def test_short_interruptions_cannot_postpone_due_or_keep_ble_grant(self):
+        self.add(10)
+        self.activate()
+        deadline = self.now + sync.HISTORY_INTERVAL
+        while self.now + sync.HEARTBEAT_TTL < deadline:
+            self.now += sync.HEARTBEAT_TTL
+            self.assertFalse(self.handoff.requested())
+            self.activate()
+        self.now = deadline
+        self.assertEqual(self.beat(), 'mac')
+
+    def test_first_contact_with_old_history_and_long_gap_without_history(self):
+        self.activate()
+        self.now += 2 * sync.HISTORY_LAG
+        self.assertEqual(self.beat('claim'), 'mac')
+        self.db.execute("DELETE FROM pixel_lease")
+        self.add(8 * 3600)
+        self.assertEqual(self.beat('claim'), 'mac')
+
+    def test_no_interruption_with_current_history_missing_consent_or_low_battery(self):
+        self.activate()
+        self.now += 8 * 3600
+        self.add(10)
+        self.activate()
+        self.now += 8 * 3600
+        self.assertEqual(self.beat(controls=False), 'wait')
+        self.assertTrue(self.handoff.released())
+        self.assertEqual(self.beat(controls=False), 'pixel')
+        self.now += 8 * 3600
+        self.add(10, 'battery', battery=25)
+        self.activate()
+        self.now += 8 * 3600
+        self.plan['since'] -= 1
+        self.save_plan()
+        self.activate()
+
+    def test_phone_history_skips_maintenance_but_does_not_suppress_live_fallback(self):
+        self.add(8 * 3600)
+        self.assertEqual(self.beat(phone_history=True), 'wait')
+        self.assertTrue(self.handoff.released())
+        self.assertEqual(self.beat(phone_history=True), 'pixel')
+        self.now += 8 * 3600
+        self.assertEqual(self.beat(phone_history=True), 'wait')
+        self.assertTrue(self.handoff.released())
+        for _ in range(sync.HISTORY_INTERVAL // 10):
+            self.now += 10
+            self.assertEqual(self.beat(phone_history=True), 'pixel')
+        for _ in range(sync.ACQUIRE_SECONDS // 10):
+            self.now += 10
+            self.assertEqual(self.beat(phone_history=True, recording=False), 'pixel')
+        self.now += 10
+        self.assertEqual(self.beat(phone_history=True, recording=False), 'mac')

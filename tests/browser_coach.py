@@ -17,6 +17,169 @@ import protocol
 import coach
 
 
+def night_preview(browser, url):
+    """Render a populated synthetic night with an explicit signal gap."""
+    page = browser.new_page(viewport=dict(width=1280, height=1040))
+    page.add_init_script("""{
+        const timer=window.setInterval;
+        window.setInterval=(fn,ms,...a)=>{
+            if(ms===30000)window.refreshCoach=fn;
+            return timer(fn,ms,...a);
+        };
+    }""")
+
+    def fixture(route):
+        report = route.fetch().json()
+        day = report['today']
+        night = day['sleep']
+        start = night['start']
+        periods = [('Awake', 15), ('Light', 25), ('Deep', 50), ('Light', 30), ('REM', 15),
+                   ('Light', 40), ('Deep', 45), ('REM', 20), ('Awake', 15), ('Light', 50),
+                   ('REM', 25), ('Light', 40), ('Deep', 25), ('Light', 30), ('REM', 30),
+                   ('Light', 10), ('Awake', 15)]
+        at, stages = start, []
+        minutes = dict.fromkeys(night['minutes'], 0)
+        for label, length in periods:
+            stages.append([at, at + length * 60, label])
+            minutes[label] += length
+            at += length * 60
+        assert at == start + 480 * 60
+        night.update(end=at, minutes=minutes, covered=480, asleep=435, performance=91,
+                     complete=True, stages=stages, source='detected', confidence='moderate',
+                     reason='Quiet interval bounded by higher pulse and movement',
+                     coveragePct=100, motionCoveragePct=87.5,
+                     rawCoverage=dict(start=start, total=28800, seconds=25200, longestGap=3600,
+                                      gapStart=start + 10800, bins=[100]*18 + [0]*6 + [100]*24))
+        day.update(hrv=44, rhr=56, resp=14.5, recovery=72)
+        report.update(stress=0.6)
+        previous = dict(night, source='planned', covered=0, complete=False, performance=None,
+                        stages=[], reason='Short rest detected.', confidence=None,
+                        episodes=[dict(kind='nap', start=at+3600, end=at+9000)])
+        report['sleepHistory'] = [dict(date=report['days'][-2]['date'], sleep=previous)]
+        report['current'].update(hr=74, hrv=41, resp=15)
+        day['training'].update(cardio=32, observed=19200)
+        for row, hrv in zip(report['days'], [38, 34, 41, 32, 35, 40, 43, 35, None, 41, 37, 48, 38, 44]):
+            row['hrv'] = hrv
+        route.fulfill(json=report)
+
+    page.route('**/api/coach', fixture)
+    page.goto(url)
+    page.locator('#coachScores .tile').first.wait_for()
+    page.evaluate("document.getElementById('dayStamp').textContent='Simulation · Mac'")
+    assert '87.5% paired' in page.locator('#nightBand').inner_text()
+    assert page.locator('#nightBand .signal-strip i').count() == 48
+    assert page.locator('#coachHistory .absent').count() == 1
+    if len(sys.argv) > 1:
+        page.locator('#daily').screenshot(path=sys.argv[1] + '/coach-preview.png')
+    page.locator('#nightBand .night-link').click()
+    assert page.locator('#coachNight svg rect').count() == 17
+    assert page.locator('#coachNight .sleep-key span').all_text_contents() == [
+        'Awake', 'REM', 'Light', 'Deep']
+    if len(sys.argv) > 1:
+        page.locator('#daily').screenshot(path=sys.argv[1] + '/sleep-preview.png')
+    earlier = page.locator('#sleepList button').nth(1)
+    assert 'Possible nap' in earlier.inner_text()
+    earlier.click()
+    assert '1h 30m' in page.locator('#restSummary').inner_text()
+    assert 'No main sleep confirmed' in page.locator('#restSummary').inner_text()
+    assert page.locator('#coachNight svg rect').count() == 0
+    with page.expect_response('**/api/alarm'):
+        page.evaluate("window.refreshCoach()")
+    assert earlier.get_attribute('aria-pressed') == 'true'
+    assert '1h 30m' in page.locator('#restSummary').inner_text()
+    page.locator('#coachNav button').first.click()
+    page.locator('#nightBand .night-link').click()
+    assert page.locator('#sleepList button').first.get_attribute('aria-pressed') == 'true'
+    assert page.locator('#coachNight svg rect').count() == 17
+    page.close()
+
+
+def baseline_preview(browser, url):
+    page = browser.new_page(viewport=dict(width=375, height=812))
+
+    def fixture(route):
+        report = route.fetch().json()
+        day = report['today']
+        day.update(hrv=44, rhr=56, resp=14.5)
+        day['sleep'].update(complete=True, performance=91)
+        prior = [dict(hrv=41, rhr=55, resp=14, sleep=dict(complete=True, performance=85),
+                      date=row['date']) for row in report['days'][-3:-1]]
+        coach._daily_recovery(day, prior, report['now'])
+        report['days'][-1].update(recovery=None, recoveryReason=day['recoveryReason'])
+        route.fulfill(json=report)
+
+    page.route('**/api/coach', fixture)
+    page.goto(url)
+    tile = page.locator('#coachScores .tile').first
+    assert tile.locator('strong').inner_text() == 'Baseline ready'
+    assert 'First score after the next qualifying night.' in tile.inner_text()
+    assert not tile.locator('.meter').count()
+    assert tile.evaluate('el => el.scrollWidth <= el.clientWidth')
+    page.locator('#coachHistory [data-metric="recovery"]').click()
+    assert '3 of 3 nights collected.' in page.locator('#coachHistory .lens-info').inner_text()
+    page.close()
+
+
+def active_selector_refresh(browser, url):
+    """Adding or removing the sole activeMin on day 1 of 90 refreshes the Active min tab on 14D."""
+    from datetime import date, timedelta
+    page = browser.new_page(viewport=dict(width=1280, height=960))
+    page.add_init_script("""
+        const orig = window.setInterval;
+        window._coachTimers = [];
+        window.setInterval = (fn, ms, ...args) => {
+            window._coachTimers.push({fn, ms});
+            return orig(fn, ms, ...args);
+        };
+    """)
+    oldest_active = [None]
+
+    def fixture(route):
+        report = route.fetch().json()
+        end_d = date.fromisoformat(report['today']['date'])
+        long_days = []
+        for i in range(90):
+            d_iso = (end_d - timedelta(days=89 - i)).isoformat()
+            long_days.append(dict(
+                date=d_iso, rhr=56, hrv=44, resp=14.5,
+                recovery=72, recoveryReason=None, cardio=32, asleep=435,
+                activeMin=oldest_active[0] if i == 0 else None,
+            ))
+        report['longDays'] = long_days
+        route.fulfill(json=report)
+
+    page.route('**/api/coach', fixture)
+    page.goto(url)
+    page.locator('#coachHistory [data-span="14"][aria-pressed="true"]').wait_for()
+    assert page.locator('#coachHistory [data-metric="activeMin"]').count() == 0
+
+    # Add activeMin only on the oldest of 90 days (outside 14D+7D history) and refresh in place.
+    oldest_active[0] = 42
+    with page.expect_response('**/api/coach'):
+        page.evaluate("() => window._coachTimers.find(t => t.ms === 30000).fn()")
+    page.locator('#coachHistory [data-metric="activeMin"]').wait_for()
+    assert page.locator('#coachHistory [data-span="14"][aria-pressed="true"]').count() == 1
+
+    # Select Active min, then remove that sole reading and refresh without changing span.
+    page.locator('#coachHistory [data-metric="activeMin"]').click()
+    assert page.locator('#coachHistory [data-metric="activeMin"][aria-pressed="true"]').count() == 1
+    oldest_active[0] = None
+    with page.expect_response('**/api/coach'):
+        page.evaluate("() => window._coachTimers.find(t => t.ms === 30000).fn()")
+    page.locator('#coachHistory [data-metric="activeMin"]').wait_for(state='detached')
+    assert page.locator('#coachHistory [data-metric][aria-pressed="true"]').count() == 1
+    page.locator('#coachScores [data-open-metric="stress"]').press('Enter')
+    page.locator('#stressPane').wait_for()
+    page.locator('#stressPane').evaluate("pane => pane.scrollIntoView({block:'start'})")
+    scroll = page.evaluate('scrollY')
+    with page.expect_response('**/api/alarm'):  # requested after rendering the new report
+        page.evaluate("() => window._coachTimers.find(t => t.ms === 30000).fn()")
+    assert page.locator('#stressPane').is_visible()
+    assert page.locator('#coachScores').is_hidden()
+    assert abs(page.evaluate('scrollY') - scroll) <= 1
+    page.close()
+
+
 def panes(page):
     page.locator('#daily').wait_for()
     assert 'unencrypted' in page.locator('#reportNotice').inner_text()
@@ -25,9 +188,31 @@ def panes(page):
     assert 'SpO₂ · manual entry only' in page.locator('#coachVitals').inner_text()
     assert 'Thermal signal · uncalibrated' in page.locator('#coachVitals').inner_text()
     assert 'clinical monitoring' in page.locator('#daily').inner_text()
-    for i, name in enumerate(['overview','sleep','train','stress','week']):
-        page.locator('#coachNav button').nth(i).click()
-        page.locator('#'+name+'Pane').wait_for()
+    assert page.locator('#coachHistory .lens-bars button').count() == 14
+    page.locator('#coachHistory [data-metric="recovery"]').click()
+    page.locator('#coachHistory .lens-bars button').first.click()
+    assert 'Insufficient' in page.locator('#coachHistory .lens-info').inner_text()
+    assert page.locator('#nightBand .signal-strip i').count() in (0, 48)
+    page.locator('#nightBand .night-link').click()
+    assert page.locator('#sleepPane').is_visible()
+    for i in (0, 1, 2, 3, 4, 0, 4):
+        name = ('overview', 'sleep', 'train', 'stress', 'week')[i]
+        tab = page.locator('#coachNav button').nth(i)
+        tab.click()
+        pane = page.locator('#'+name+'Pane')
+        pane.wait_for()
+        assert tab.get_attribute('aria-controls') == name+'Pane'
+        assert tab.get_attribute('aria-pressed') == 'true'
+        assert page.locator('#coachTitle').inner_text() == tab.inner_text()
+        assert page.locator('#coachScores').is_visible() == (i == 0)
+        assert page.locator('#daily > [id$="Pane"]:visible').count() == 1
+        # A visible element can still be below the fold. Each selected view
+        # must begin just under the tabs and leave enough room to read it.
+        assert pane.evaluate("""p => {
+            const nav = document.getElementById('coachNav').getBoundingClientRect();
+            const top = p.getBoundingClientRect().top;
+            return top >= nav.bottom && top <= nav.bottom + 64 && top <= innerHeight - 150;
+        }"""), name
         if name == 'sleep':
             assert 'Accuracy on this strap is unknown' in page.locator('#coachNight').inner_text()
             refs = page.locator('#sleepCredit a')
@@ -56,14 +241,15 @@ def verify(browser, folder):
     threading.Thread(target=server.serve_forever,daemon=True).start()
     errors = []
     try:
-        page = browser.new_page(viewport=dict(width=1280,height=960))
+        page = browser.new_page(viewport=dict(width=1366,height=768))
         page.on('pageerror',lambda e: errors.append(str(e)))
         page.set_default_timeout(10000)
         page.goto('http://127.0.0.1:'+str(server.server_port)+'/monitor#testing-secret')
         page.locator('#coachScores .tile').first.wait_for()
         assert 'filtered RMSSD' in page.locator('#coachVitals').inner_text()
-        if len(sys.argv)>1:
-            page.locator('#daily').screenshot(path=sys.argv[1]+'/coach-preview.png')
+        night_preview(browser, page.url.split('#')[0] + '#testing-secret')
+        baseline_preview(browser, page.url.split('#')[0] + '#testing-secret')
+        active_selector_refresh(browser, page.url.split('#')[0] + '#testing-secret')
         panes(page)
         page.locator('#coachNav button').nth(2).click()
         options=page.locator('#catalog option').all_text_contents()

@@ -1,7 +1,8 @@
 """Paired Pixel exchange and the recorder's cooperative Bluetooth handoff.
 
-Only the authenticated outbound session may invoke sync(). The phone provides
-live measurements, never history, commands, receipts or a strap cursor.
+Only the authenticated outbound session may invoke sync(). Phone history is
+archived separately from live traffic. Only a physical range read can confirm
+an advance across a validated series of independently saved phone batches.
 """
 import base64
 from contextlib import closing
@@ -11,18 +12,23 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import time
 
 import ownership
 import protocol as p
+import retention
 
 
 HEARTBEAT_TTL = 35
 ACQUIRE_SECONDS = 120
 HISTORY_INTERVAL = 1800
+HISTORY_LAG = 300
+HISTORY_RETRY = 180
 MAC_WINDOW = 120
 MAX_ID = 2**63 - 1
 CHANNELS = {'hr': p.HR, 'battery': p.BATTERY, 'data': p.DATA, 'response': p.RESPONSE}
+HISTORY = ('history', 'history-event', 'history-end')
 PULL_ROWS = 512
 SCAN_ROWS = 4096
 
@@ -38,6 +44,13 @@ def _schema(db):
         digest BLOB NOT NULL, PRIMARY KEY(source,seq)) WITHOUT ROWID""")
     db.execute("""CREATE TABLE IF NOT EXISTS pixel_local_receipts(
         source TEXT PRIMARY KEY, through INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS pixel_history_batches(
+        source TEXT, seq INTEGER, start INTEGER, stop INTEGER, wrap INTEGER, samples INTEGER,
+        PRIMARY KEY(source,seq)) WITHOUT ROWID""")
+    db.execute("""CREATE INDEX IF NOT EXISTS pixel_history_start
+                  ON pixel_history_batches(wrap,start)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS pixel_history_sources(
+        source TEXT PRIMARY KEY, since REAL, boundary INTEGER, wrap INTEGER)""")
     db.execute("""CREATE TABLE IF NOT EXISTS pixel_lease(
         slot INTEGER PRIMARY KEY CHECK(slot=1), source TEXT, mode TEXT,
         updated REAL, released REAL, acquiring REAL, due REAL, fallback REAL)""")
@@ -86,18 +99,106 @@ def _mac_cursor(db, source, after):
     return offset, safe
 
 
+def _history_values(name, raw, since, received):
+    # Never accept a command, response or an unframed blob as a measurement.
+    # The proof marker is a 4-byte starting page, 4-byte record count,
+    # and the original firmware END. It is not a request to move a cursor.
+    frame = raw[8:] if name == 'history-end' else raw
+    if not 16 <= len(frame) <= 1932 or p.frame(frame[4:-4]) != frame:
+        raise ValueError('Bad historical checksum')
+    if name == 'history-end':
+        if len(frame) != 32 or frame[4] != 49 or frame[6] != 2:
+            raise ValueError('Invalid batch end')
+        return 'pixel-history-end', {}
+    if name == 'history-event':
+        if frame[4] != 48 and not (frame[4] == 50 and len(frame) == 72):
+            raise ValueError('Unknown history event')
+        stamp = int.from_bytes(frame[8:12], 'little')
+        kind, values = 'pixel-history-event', {}
+    else:
+        if (frame[4], frame[5], len(frame)) not in ((47, 24, 104), (47, 25, 84)):
+            raise ValueError('Unknown history sample')
+        kind, stamp, values, _ = p.metrics(p.DATA, frame, wave=False)
+    if not since <= stamp <= received + 5:
+        raise ValueError('Historical time outside collection window')
+    return kind, values
+
+
+def _batch_proof(db, source, seq, raw):
+    start, count = struct.unpack_from('<II', raw)
+    stop, wrap = struct.unpack_from('<II', raw, 25)
+    pages = stop - start
+    binding = db.execute("SELECT since,boundary,wrap FROM pixel_history_sources WHERE source=?",
+                         (source,)).fetchone()
+    if (not binding or binding[0] != ownership.cutoff(db) or start <= binding[1]
+            or wrap != binding[2]):
+        raise ValueError('History source was not enrolled for this range')
+    if not (0 < start < stop < 131072 and 1 <= pages <= 14 and 1 <= count <= 256):
+        raise ValueError('Invalid batch range')
+    records = db.execute("""SELECT p.channel,p.raw FROM pixel_packets x JOIN packets p
+        ON x.packet_id=p.id WHERE x.source=? AND x.seq>=? AND x.seq<? ORDER BY x.seq""",
+                         (source, seq-count, seq)).fetchall()
+    if len(records) != count or any(c not in ('history','history-event') for c, _ in records):
+        raise ValueError('Incomplete phone history')
+    samples = [b for c, b in records if c == 'history']
+    if (len(samples) > min(128, pages*10) or count-len(samples) > 128
+            or (count == len(samples) and count <= 50 and pages > 5)
+            or (count != len(samples) and pages > count)
+            or len(set(samples)) != len(samples)):
+        raise ValueError('Bad historical batch size or duplicates')
+    last = {}
+    for b in samples:
+        index = int.from_bytes(b[7:11], 'little')
+        if b[5] in last and index != last[b[5]] + 1:
+            raise ValueError('Broken history batch')
+        last[b[5]] = index
+    db.execute("INSERT INTO pixel_history_batches VALUES(?,?,?,?,?,?)",
+               (source, seq, start, stop, wrap, len(samples)))
+
+
+def _history_grant(base, db, pin, since, source):
+    # Explicit, per-archive and per-installation consent. Never enable this
+    # for a fresh installation or derive consent from general BLE access.
+    path = base / 'pixel-history.json'
+    try:
+        if (path.is_symlink() or path.stat().st_mode & 0o077
+                or json.loads(path.read_bytes()) != [pin, since, source]):
+            return None
+        row = db.execute("SELECT v FROM meta WHERE k='history4'").fetchone()
+        plan = json.loads(row[0]) if row else {}
+        if (not isinstance(plan, dict) or 'pendingEventDigest' in plan
+                or not all(_integer(plan.get(k), 1) for k in ('limit','cursor','backedUp'))
+                or not _integer(plan.get('wrap')) or plan['wrap'] > 2**31 - 1):
+            return None
+        pending = plan.get('pending')
+        if pending is not None and not (_integer(pending, plan['cursor'] + 1)
+                                        and pending < 131072 and pending - plan['cursor'] <= 14):
+            return None
+        if (plan.get('since') == since and plan.get('archive_after') is True
+                and not plan.get('finished') and plan['limit'] < plan['cursor'] < 131072):
+            return dict(limit=plan['limit'], cursor=plan['cursor'],
+                        pending=plan.get('pending') or 0, wrap=plan['wrap'])
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
 def _decode(row, since, now):
     if not isinstance(row, list) or len(row) != 4:
         raise ValueError('Bad packet')
     seq, millis, name, data = row
     if (not _integer(seq, 1) or not _integer(millis)
             or not since <= millis / 1000 <= now + 300
-            or not isinstance(name, str) or name not in CHANNELS
+            or not isinstance(name, str) or (name not in CHANNELS and name not in HISTORY)
             or not isinstance(data, str) or not 1 <= len(data) <= 2576):
         raise ValueError('Bad packet fields')
     raw = base64.b64decode(data, validate=True)
-    channel = CHANNELS[name]
+    channel = CHANNELS.get(name, name)
     stamp = millis / 1000
+    if name in HISTORY:
+        kind, values = _history_values(name, raw, since, stamp)
+        digest = hashlib.sha256(millis.to_bytes(8, 'big') + name.encode() + raw).digest()
+        return seq, stamp, kind, name, raw, json.dumps(values, allow_nan=False), digest
     if channel == p.HR:
         if not raw or len(raw) > 69 or raw[0] & 0xe0:
             raise ValueError('Unexpected pulse layout')
@@ -115,7 +216,7 @@ def _decode(row, since, now):
         elif not ((raw[4] == 40 and len(raw) in (28, 32))
                   or (raw[4], raw[5], len(raw)) in ((43, 10, 1928), (43, 11, 1932))):
             raise ValueError('Unexpected frame')
-    kind, _, values, _ = p.metrics(channel, raw)
+    kind, _, values, _ = p.metrics(channel, raw, wave=False)
     if channel == p.DATA:
         if not since <= values['sensor_sec'] <= stamp + 300:
             raise ValueError('Sensor time outside collection window')
@@ -132,29 +233,48 @@ def decode_batch(rows, since, now):
     return packets
 
 
-def _import(db, source, packets):
+def _import(db, source, packets, *, drive_replay=False):
     db.execute("INSERT OR IGNORE INTO pixel_sources(source,ack) VALUES (?,0)", (source,))
     ack, verified = db.execute(
         "SELECT ack,verified FROM pixel_sources WHERE source=?", (source,)).fetchone()
     for seq, stamp, kind, channel, raw, vals, digest in packets:
         if seq <= ack:
-            if db.execute("SELECT digest FROM pixel_packets WHERE source=? AND seq=?",
-                          (source, seq)).fetchone() != (digest,):
+            proof = db.execute("SELECT digest FROM pixel_packets WHERE source=? AND seq=?",
+                               (source, seq)).fetchone()
+            # A late encrypted upload can overlap a prefix already summarized
+            # on the Mac. Never override an existing mapping or accept a gap.
+            if (proof is None and drive_replay and seq <= verified
+                    and retention.matches_retired(db, source, seq, digest)):
+                continue
+            if proof != (digest,):
                 raise ValueError('Conflicting sequence replay')
             continue
         if seq != ack + 1:
             # After a Mac restore ask the Pixel to resume at the true prefix.
             break
+        if channel in HISTORY and not db.execute(
+                "SELECT 1 FROM pixel_history_sources WHERE source=? AND since=?",
+                (source, ownership.cutoff(db))).fetchone():
+            raise ValueError('Phone history not enrolled')
         # Equal sensor frames from a brief overlap must not count twice in
         # charts/HRV. Keep both original timestamps and bytes for verification.
         # Standard HR has no sensor clock and can repeat on consecutive beats.
         margin = 5 if channel == p.DATA else .45
-        if db.execute("""SELECT 1 FROM packets WHERE kind=? AND t BETWEEN ? AND ?
-                         AND raw=? LIMIT 1""", (kind, stamp-margin, stamp+margin, raw)).fetchone():
+        received, fingerprint = stamp, None
+        if channel == 'history':
+            stamp = int.from_bytes(raw[11:15], 'little')
+            fingerprint = hashlib.sha256(raw).digest()
+            if db.execute("SELECT 1 FROM packets WHERE fingerprint=?", (fingerprint,)).fetchone():
+                kind, vals, fingerprint = 'pixel-overlap', '{}', None
+        elif channel == 'history-event':
+            stamp = int.from_bytes(raw[8:12], 'little')
+        elif channel == 'history-end':
+            _batch_proof(db, source, seq, raw)
+        elif retention.overlap(db, kind, stamp, margin, raw):
             kind, vals = 'pixel-overlap', '{}'
-        cursor = db.execute("""INSERT INTO packets(received,t,kind,channel,raw,vals,wave)
-                               VALUES(?,?,?,?,?,?,'{}')""",
-                            (stamp, stamp, kind, channel, raw, vals))
+        cursor = db.execute("""INSERT INTO packets(received,t,kind,channel,raw,vals,wave,fingerprint)
+                               VALUES(?,?,?,?,?,?,'{}',?)""",
+                            (received, stamp, kind, channel, raw, vals, fingerprint))
         db.execute("INSERT INTO pixel_packets VALUES (?,?,?,?)",
                    (source, seq, cursor.lastrowid, digest))
         ack = seq
@@ -170,10 +290,10 @@ def import_paired(db, source, packets):
     if not db.in_transaction or not db.execute(
             "SELECT 1 FROM pixel_sources WHERE source=?", (source,)).fetchone():
         raise ValueError('Expected source registered via authenticated local sync')
-    return _import(db, source, packets)[0]
+    return _import(db, source, packets, drive_replay=True)[0]
 
 
-def _pull(db, after, earliest):
+def _pull(db, after, earliest, *, rr_sources=False):
     """Scan a bounded range of IDs, including skipped and phone-origin rows."""
     cursor = db.execute("""SELECT a.id,a.t,a.kind,
                            CASE WHEN x.packet_id IS NULL AND a.t>=? AND a.kind IN
@@ -194,19 +314,35 @@ def _pull(db, after, earliest):
         if not _integer(bpm, 1) or bpm > 255:
             bpm = None
         if bpm or rr or level is not None:
-            rows.append([after, round(t * 1000), bpm, rr, level])
+            row = [after, round(t * 1000), bpm, rr, level]
+            if rr_sources:
+                # The Pixel must never difference successive beats across feeds.
+                row.append({'history': 4, 'motion': 5, 'realtime': 6, 'standard': 7}.get(kind, 2))
+            rows.append(row)
             if len(rows) == PULL_ROWS:
                 break
     more = db.execute("SELECT 1 FROM packets WHERE id>? LIMIT 1", (after,)).fetchone() is not None
     return rows, after, more
 
 
+def _history_lagging(db, now, *, missing=True):
+    # bykind(kind,t) finds the newest sensor timestamp in one index seek.
+    # Receiving an old batch now or importing fresh live pulse isn't catch-up.
+    row = db.execute("""SELECT t FROM packets WHERE kind='history' AND t<=?
+                        ORDER BY t DESC LIMIT 1""", (now + 5,)).fetchone()
+    return missing if row is None else now - row[0] >= HISTORY_LAG
+
+
 def _history_available(db, now):
     row = db.execute("SELECT v FROM meta WHERE k='history4'").fetchone()
     if not row:
         return False
-    plan = json.loads(row[0])
-    if not plan.get('archive_after') or plan.get('finished'):
+    try:
+        plan = json.loads(row[0])
+    except (TypeError, ValueError):
+        return False
+    if (not isinstance(plan, dict) or plan.get('archive_after') is not True or plan.get('finished')
+            or plan.get('since') is None or plan['since'] != ownership.cutoff(db)):
         return False
     for (value,) in db.execute("""SELECT vals FROM packets WHERE t BETWEEN ? AND ?
                AND kind IN ('battery','vendor-battery','event') ORDER BY t DESC LIMIT 50""",
@@ -218,23 +354,74 @@ def _history_available(db, now):
     return True
 
 
-def _heartbeat(db, source, mode, now, controls):
+def _active_burst(kind, raw):
+    """Match the Pixel decoder. Empty optical envelopes stay in the archive."""
+    if kind not in ('motion', 'optical') or len(raw) < 17 or raw[16] & 0x80:
+        return False
+    if kind == 'motion':
+        return len(raw) == 1928 and raw[4:6] == bytes((43, 10))
+    return (len(raw) == 1932 and raw[4:6] == bytes((43, 11)) and raw[19] == 4
+            and raw[1294:1296] == bytes((2, 200)) and (raw[18] == 50 or raw[1293] == 50))
+
+
+def _recording_progress(packets, ack, now, prior):
+    """Lease liveness is separate from the much stricter display freshness."""
+    if not packets:
+        return False
+    before, through = prior or (0, 0)
+    first = packets[0][0]
+    # Drive can be ahead. A higher start offset also proves the phone has
+    # advanced past the previous local receipt. Replays prove neither.
+    if ack < first or (ack <= before and first - 1 <= through):
+        return False
+    draining = len(packets) == 128 and packets[-1][0] == ack
+    for seq, stamp, kind, _, raw, vals, _ in reversed(packets):
+        # A returning phone sends its oldest queue first. Short uploads use
+        # the same clock tolerance as the authenticated packet decoder.
+        if seq > ack or (not draining and abs(now - stamp) > 300):
+            continue
+        if _active_burst(kind, raw):
+            return True
+        if kind in ('standard', 'realtime'):
+            sample = json.loads(vals)
+            if sample.get('hr') and sample.get('contact') != 0:
+                return True
+    return False
+
+
+def _heartbeat(db, source, mode, now, controls, recording, phone_history=False):
     """Only this authenticated writer may renew a lease. Only the Mac grants it."""
     row = db.execute("""SELECT source,mode,updated,released,acquiring,due,fallback
                         FROM pixel_lease WHERE slot=1""").fetchone()
     released = acquiring = fallback = 0
     due = now + HISTORY_INTERVAL
+    maintenance = controls and not phone_history
     if row and 0 <= now - row[2] < HEARTBEAT_TTL and row[1] != 'off':
         if row[0] != source:
             raise ValueError('Another active recorder')
         released, acquiring, due, fallback = row[3:]
+    elif row and row[0] == source and now - row[2] >= HEARTBEAT_TTL and row[1] != 'off':
+        # A dropped Wi-Fi session invalidates both BLE grants. Preserve only
+        # the absolute schedule, so repeated gaps can't defer work forever
+        # or extend a Mac window. Check history immediately after a long gap.
+        due, fallback = row[5:]
+        if now - row[2] >= HISTORY_LAG:
+            due, fallback = now, 0
+    elif mode != 'off' and maintenance and _history_lagging(db, now, missing=False):
+        due = now
     if mode == 'off':
         released = acquiring = fallback = 0
     else:
         if fallback and now >= fallback:
+            # Keep the Pixel primary even when multiple slots are needed.
+            # The schedule never changes a receipt or the archive cursor.
+            behind = maintenance and _history_lagging(db, now)
+            due = fallback + (HISTORY_RETRY if behind else HISTORY_INTERVAL)
             fallback = released = acquiring = 0
-            due = now + HISTORY_INTERVAL
-        if mode == 'live':
+        # A healthy TLS session, battery traffic or a stuck "live" flag does
+        # not prove BLE is acquiring measurements. Apply the same bounded
+        # acquisition window after a silent stream as on the initial claim.
+        if mode == 'live' and recording:
             acquiring = 0
         elif released and not acquiring:
             acquiring = now
@@ -242,7 +429,8 @@ def _heartbeat(db, source, mode, now, controls):
         if not fallback and (failed or now >= due):
             # A failed phone acquisition can always fall back to standard Mac
             # recording. Only authorized backfill may interrupt a live Pixel.
-            if failed or (controls and _history_available(db, now)):
+            if failed or (maintenance and _history_available(db, now)
+                          and _history_lagging(db, now)):
                 fallback = now + MAC_WINDOW
             due = now + HISTORY_INTERVAL
         if mode == 'standby':
@@ -256,7 +444,10 @@ def _heartbeat(db, source, mode, now, controls):
 
 
 def sync(base: Path, request: dict) -> dict:
-    if (not isinstance(request, dict) or set(request) != {'v', 'source', 'mode', 'after', 'rows'}
+    if (not isinstance(request, dict)
+            or set(request) - {'historyReady', 'rrSources'} != {'v', 'source', 'mode', 'after', 'rows'}
+            or type(request.get('rrSources', False)) is not bool
+            or type(request.get('historyReady', False)) is not bool
             or type(request['v']) is not int or request['v'] != 1
             or not isinstance(request['source'], str)
             or not re.fullmatch('[a-f0-9]{32}', request['source'])
@@ -280,7 +471,15 @@ def sync(base: Path, request: dict) -> dict:
                     or ownership.cutoff(db) != since):
                 raise ValueError('Archive selection mismatch')
             _schema(db)
+            controls = ownership.controls_allowed(base, pin, since)
+            grant = _history_grant(base, db, pin, since, source) if controls else None
+            if grant:
+                db.execute("INSERT OR IGNORE INTO pixel_history_sources VALUES(?,?,?,?)",
+                           (source, since, grant['limit'], grant['wrap']))
             offset, safe = _mac_cursor(db, source, request['after'])
+            prior = db.execute("""SELECT ack,coalesce(through,0) FROM pixel_sources
+                                  LEFT JOIN pixel_local_receipts USING(source)
+                                  WHERE source=?""", (source,)).fetchone() if packets else None
             ack, verified = _import(db, source, packets)
             if packets:
                 # Direct Drive uploads can place the Mac ahead of a local
@@ -295,12 +494,15 @@ def sync(base: Path, request: dict) -> dict:
                                   ON CONFLICT(source) DO UPDATE SET
                                   through=max(through,excluded.through)""",
                                (source, packets[0][0]-1))
-            role = _heartbeat(db, source, request['mode'], time.time(),
-                              ownership.controls_allowed(base, pin, since))
+            lease_time = time.time()
+            role = _heartbeat(db, source, request['mode'], lease_time,
+                              controls, _recording_progress(packets, ack, lease_time, prior),
+                              bool(grant and request.get('historyReady')))
         # The transaction and its FULL sync have completed. Read pagination
         # outside the write lock so the receiver can continue processing BLE.
         db.execute("BEGIN")
-        rows, after, more = _pull(db, request['after'] - offset, max(since, now - 30*86400))
+        rows, after, more = _pull(db, request['after'] - offset, max(since, now - 30*86400),
+                                  rr_sources=request.get('rrSources', False))
         if offset:
             after += offset
             if not _integer(after):
@@ -311,8 +513,11 @@ def sync(base: Path, request: dict) -> dict:
         mac_verified = int(mark[0]) if mark else 0
         if not _integer(mac_verified):
             raise ValueError('Invalid Mac verification marker')
-        return dict(v=1, ack=ack, verified=verified, macVerified=min(mac_verified, safe),
-                    since=math.ceil(since*1000), role=role, rows=rows, after=after, more=more)
+        reply = dict(v=1, ack=ack, verified=verified, macVerified=min(mac_verified, safe),
+                     since=math.ceil(since*1000), role=role, rows=rows, after=after, more=more)
+        if grant:
+            reply['history'] = grant
+        return reply
 
 
 class Handoff:
@@ -320,6 +525,7 @@ class Handoff:
     def __init__(self, db):
         self.db = db
         _schema(db)
+        self.signals = {}
         self.preview = db.execute("SELECT coalesce(max(packet_id),0) FROM pixel_packets").fetchone()[0]
 
     def requested(self):
@@ -331,6 +537,7 @@ class Handoff:
     def released(self):
         """Only call after the BLE context manager and all cleanup have exited."""
         if not self.requested():
+            self.signals.clear()
             return False
         if not self.db.execute("SELECT released FROM pixel_lease WHERE slot=1").fetchone()[0]:
             with self.db:
@@ -348,18 +555,34 @@ class Handoff:
         rows = self.db.execute("""SELECT a.id,a.t,a.channel,a.raw,a.kind FROM pixel_packets x
               JOIN packets a ON a.id=x.packet_id WHERE x.packet_id>?
               ORDER BY x.packet_id DESC LIMIT 128""", (self.preview,)).fetchall()
+        latest_wave = {}
+        for packet, stamp, channel, raw, kind in rows:
+            if kind not in latest_wave and raw and _active_burst(kind, raw):
+                latest_wave[kind] = packet
         for packet, stamp, channel, raw, kind in reversed(rows):
             self.preview = packet
-            if not now-20 <= stamp <= now+5 or kind == 'pixel-overlap' or not raw:
+            if (not now-20 <= stamp <= now+5 or channel in HISTORY
+                    or kind == 'pixel-overlap' or not raw):
                 continue
-            _, _, values, wave = p.metrics(channel, raw)
+            if kind in ('motion', 'optical') and not _active_burst(kind, raw):
+                continue
+            need_wave = latest_wave.get(kind) == packet
+            _, _, values, wave = p.metrics(channel, raw, wave=need_wave)
             feed.publish(stamp, kind, values, wave)
-            state['lastPacket'] = stamp
+            state['lastPacket'] = max(stamp, state.get('lastPacket', 0))
             if values.get('hr') and values.get('contact') != 0:
-                state['lastPulse'] = stamp
+                state['lastPulse'] = max(stamp, state.get('lastPulse', 0))
+                self.signals['pulse'] = max(stamp, self.signals.get('pulse', 0))
             if kind in ('standard', 'realtime', 'motion', 'optical'):
-                state['lastSignal'] = stamp
+                state['lastSignal'] = max(stamp, state.get('lastSignal', 0))
             if kind in ('motion', 'optical'):
-                state['last_' + kind] = stamp
-        raw_at = max(state.get('last_motion', 0), state.get('last_optical', 0))
-        state['raw'] = 'Pixel stream' if now - raw_at < 20 else 'Pixel standby'
+                self.signals[kind] = max(stamp, self.signals.get(kind, 0))
+                state['last_' + kind] = self.signals[kind]
+        fresh = {name for name, stamp in self.signals.items() if -5 <= now - stamp < 20}
+        state['raw'] = 'Pixel stream' if fresh & {'motion', 'optical'} else 'Pixel standby'
+        state['pixelSignals'] = sorted(fresh)
+        if 'pulse' in fresh:
+            state['state'] = 'Pixel primary · Mac standby'
+        else:
+            state['state'] = ('Pixel primary · waiting for pulse' if fresh
+                              else 'Pixel connected · waiting for sensor data')

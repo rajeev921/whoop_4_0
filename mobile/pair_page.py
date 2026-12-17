@@ -7,6 +7,10 @@ import tempfile
 from zoneinfo import ZoneInfo
 
 
+VERSION = '1.16'
+RELEASE = f'Strap-Lab-Pixel-{VERSION}.zip'
+
+
 def write_page(path: Path, pin: str, expiry: float, sha256: str):
     """Atomically publish a mode-0600 HTML file. Never use as an HTTP response."""
     path = Path(path)
@@ -14,6 +18,7 @@ def write_page(path: Path, pin: str, expiry: float, sha256: str):
         raise ValueError('Invalid pairing code or APK checksum')
     expires = datetime.fromtimestamp(expiry, ZoneInfo('Europe/Berlin')).strftime('%d %b %Y · %H:%M:%S %Z')
     content = (_TEMPLATE
+               .replace('{VERSION}', VERSION).replace('{RELEASE}', RELEASE)
                .replace('{PIN}', pin[:5] + ' ' + pin[5:])
                .replace('{EXPIRES}', expires).replace('{SHA256}', sha256))
     with tempfile.TemporaryDirectory(dir=path.parent) as temp:
@@ -44,9 +49,9 @@ samp{font-size:13px;overflow-wrap:anywhere;user-select:all}
 </style></head>
 <body><main><header>Strap Lab <small>Private · Keep this page on your Mac</small></header>
 <h1>Connect your Pixel 10</h1>
-<p class="intro">Strap Lab 1.2 · Use the same home Wi-Fi for pairing and local sync.</p>
+<p class="intro">Strap Lab {VERSION} · Use the same home Wi-Fi for pairing and local sync.</p>
 <section><figure><h2>1 &nbsp; Install on the Pixel</h2>
-<p>In Files, extract <b>Strap-Lab-Pixel-1.2.zip</b>. Open <b>Strap-Lab.apk</b> and confirm installation. Choose Update if already installed.</p>
+<p>In Files, extract <b>{RELEASE}</b>. Open <b>Strap-Lab.apk</b> and confirm installation. Choose Update if already installed.</p>
 <p>Use only the package from your Mac. Keep Android security checks on.</p></figure>
 <article><h2>2 &nbsp; Open Strap Lab on the Pixel</h2>
 <p>Tap <b>Pair Mac</b>, enter these ten digits and tap <b>Pair</b>. Keep the code private.</p>

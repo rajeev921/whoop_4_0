@@ -45,6 +45,20 @@ def check(folder, browser):
         assert '68.1%' in page.locator('#battery').inner_text()
         assert 'disagree' in page.locator('#battery').inner_text()
         assert page.locator('#pulseNow').inner_text() == '65'
+        # The previous Mac session can be paused while the Pixel is making progress.
+        assert page.evaluate("""() => {
+            const baseline=data;
+            const state={...data.state,state:'Pixel primary · Mac standby',pixelSignals:['pulse'],
+                historyStatus:'Paused · prior Mac link',historyProgress:{cleared:32,backedUp:400}};
+            show({...baseline,state,counts:{...baseline.counts,history:12}});
+            const device=document.getElementById('device').innerText;
+            show({...baseline,state:{...state,state:'Connected'}});
+            const mac=document.getElementById('device').innerText;
+            show(baseline);
+            return device.includes('On standby') && device.includes('No recent Pixel bursts') &&
+                device.includes('History records in view') && !device.includes('prior Mac link') &&
+                !device.includes('New history acknowledged') && mac.includes('prior Mac link');
+        }""")
         if len(sys.argv) > 1:
             page.screenshot(path=sys.argv[1] + '/desktop.png', full_page=True)
         page.locator('#axis').click()

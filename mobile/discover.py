@@ -4,6 +4,7 @@ Bonjour is only an address hint. The connection must still authenticate the
 phone and the Mac before disclosing anything from the archive.
 """
 import ctypes as c
+from functools import lru_cache
 import ipaddress
 import math
 import re
@@ -36,6 +37,7 @@ _address_cb = c.CFUNCTYPE(None, _ref, _uint, _uint, _err, _name,
                           _word, _word, _word, c.c_void_p, _uint, c.c_void_p)
 
 
+@lru_cache(maxsize=1)
 def _library():
     lib = c.CDLL('/usr/lib/libSystem.B.dylib')
     prefix = [c.POINTER(_ref), _uint, _uint, _name]
@@ -109,7 +111,7 @@ def _lookup(lib, name, index, config, deadline):
                  index, target, TYPE_A, CLASS_IN, address)
 
 
-def discover(name: str, timeout: float = 6.0) -> str | None:
+def discover(name: str, timeout: float = 6.0, *, config=None) -> str | None:
     """Return a same-subnet IPv4 address or None, sharing one lookup deadline."""
     if (not isinstance(name, str) or not re.fullmatch(r'StrapLab-[0-9a-f]{16}', name)
             or not math.isfinite(timeout) or timeout <= 0):
@@ -117,7 +119,8 @@ def discover(name: str, timeout: float = 6.0) -> str | None:
     deadline = time.monotonic() + timeout
     try:
         index = socket.if_nametoindex('en0')
-        config = bridge.interface()
+        if config is None:
+            config = bridge.interface()
         if not index or not config:
             return None
         return _lookup(_library(), name, index, config, deadline)

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import time
@@ -209,6 +210,50 @@ class RecoveryDBTests(unittest.TestCase):
         self.assertEqual(self.rebuild(), dict(packets=0, auxiliary=3, segments=2))
         self.assertEqual(provision_mac.validate_archive(self.dest), vault.receipts(self.db))
         self.assertEqual(vault.cycle(self.dest, self.drive, self.key)['uploaded'], 0)
+
+    def test_phone_history_markers_cross_mac_generations_and_pixel_tail(self):
+        source = 'a' * 32
+        # A first-generation archive without the new tables must still replay.
+        self.mac_rows(self.src, 70, 1)
+        vault.cycle(self.src, self.drive, self.key, reclaim=False)
+        self.assertNotIn('pixel_history_sources', vault.tables(self.db))
+        pixel_sync._schema(self.db)
+        binding = (source, self.when - 1, 50, 3)
+        with self.db:
+            self.db.execute("INSERT INTO pixel_history_sources VALUES(?,?,?,?)", binding)
+
+        rows = []
+        def append(channel, data):
+            rows.append([len(rows)+1, (self.when+10)*1000, channel, base64.b64encode(data).decode()])
+
+        for i in range(3):
+            append('history', protocol.frame(bytes([47,24,0])
+                    + struct.pack('<II', i, self.when+i) + bytes(85)))
+            append('history-event', protocol.frame(bytes([48,i,3,0])
+                    + struct.pack('<I', self.when+i) + bytes(4)))
+            end = protocol.frame(bytes([49,1,2]) + bytes(10)
+                                 + struct.pack('<II', 101+i, 3) + bytes(3))
+            append('history-end', struct.pack('<II', 100+i, 2) + end)
+        # Two complete markers plus a partial third batch in the Mac prefix.
+        pixel_sync.sync(self.src, dict(v=1, mode='off', source=source, after=0, rows=rows[:7]))
+        vault.cycle(self.src, self.drive, self.key, count=2, reclaim=False)
+        body = json.dumps(dict(v=1, source=source, rows=rows[7:])).encode()
+        derived = hmac.digest(self.key, b'pixel-v1:' + source.encode(), 'sha256')
+        self.drive.items['a'*32+'.slp'] = source.encode() + vault.crypt(
+            self.src/'Vault', 'seal', derived, gzip.compress(body))
+        result = self.rebuild()
+        self.assertEqual((result['packets'], result['fromPixel']), (10, 2))
+        with closing(sqlite3.connect(self.target)) as db:
+            self.assertEqual(db.execute("SELECT * FROM pixel_history_sources").fetchall(), [binding])
+            self.assertEqual(db.execute("""SELECT seq,start,stop,wrap,samples
+                FROM pixel_history_batches ORDER BY seq""").fetchall(),
+                [(3,100,101,3,1), (6,101,102,3,1), (9,102,103,3,1)])
+            self.assertEqual(db.execute("SELECT ack,verified FROM pixel_sources").fetchone(), (9, 7))
+            self.assertFalse(db.execute("SELECT 1 FROM meta WHERE k='history4'").fetchone())
+            self.assertIsNone(pixel_sync._history_grant(self.dest, db, 'b'*64, self.when-1, source))
+        self.assertFalse((self.dest/'pixel-history.json').exists())
+        self.assertEqual(vault.cycle(self.dest, self.drive, self.key, reclaim=False)['through'], 10)
+        self.assertEqual(vault.restore(self.dest, self.drive, self.key)['packets'], 10)
 
     def test_inventory_changes_block_publication(self):
         self.backup()

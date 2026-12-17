@@ -30,6 +30,14 @@ public class PulseDecoderTest {
                 "104b03", "014b01", "204e", "005504"}) {
             check(PulseDecoder.standard(hex(invalid)) == null);
         }
+        for (String waiting : new String[]{"0000", "010000", "0400", "044b", "054b00", "144b0004"}) {
+            check(PulseDecoder.standardWaiting(hex(waiting)));
+            check(PulseDecoder.standard(hex(waiting)) == null);
+        }
+        for (String other : new String[]{"", "04", "0500", "040001", "0c0001", "1400", "144b00",
+                "2000", "0001", "00ff", "010001", "064b", "004b"}) {
+            check(!PulseDecoder.standardWaiting(hex(other)));
+        }
         check(Arrays.equals(PulseDecoder.realtime(true), hex("aa0800a82300030199bce9cf")));
         check(Arrays.equals(PulseDecoder.realtime(false), hex("aa0800a82301030038e62cb9")));
         String a = "aa1800ff28000000000000004b020a032c030000000000008376f120";

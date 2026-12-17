@@ -22,10 +22,15 @@ ID = re.compile('[a-f0-9]{32}')
 FILE = re.compile(r'([a-f0-9]{32})[.]slp')
 MAX_BYTES = 32 * 1024**2
 MAX_ROWS = 8192
+# Keep the existing wire expiry scale so a new grant always sorts after a
+# legacy grant on the phone. Rotate the Mac pool much earlier. Drive may
+# invalidate an unused session well before its nominal lifetime.
 LIFETIME = 6 * 86400
-MIN_LIFE = 12 * 3600
+ROTATE_AFTER = 6 * 3600
+MIN_LIFE = LIFETIME - ROTATE_AFTER
 TARGET = 104
 REFILL = 12
+REFILL_SECONDS = 12
 CACHE = 'pixel-grants.sqlite'
 
 
@@ -92,7 +97,7 @@ def offer(base, source, used):
         if used:
             db.executemany("DELETE FROM slots WHERE id=? AND source=?", ((s, source) for s in used))
         slots = db.execute("""SELECT id,expires,url FROM slots WHERE source=? AND expires>=?
-                              ORDER BY expires,rowid LIMIT ?""",
+                              ORDER BY expires DESC,rowid DESC LIMIT ?""",
                            (source, int(time.time())+MIN_LIFE, TARGET))
         results = []
         for token, expires, url in slots:
@@ -153,13 +158,17 @@ def _receive(base, drive, db, cache, keys, acks, identity, entries, counts):
                                   (digest,)).fetchone()
             if prior:
                 source, first, last, done = prior
-                if source not in acks or (done and acks[source] >= last):
+                if source not in acks:
+                    counts['invalid'] += 1
+                    continue
+                if done and acks[source] >= last:
                     continue
                 if acks[source]+1 < first:
                     counts['deferred'] += 1
                     continue
             if size > budget:
-                break
+                counts['deferred'] += 1
+                continue
             budget -= size
             wire = drive.get('Pixel', name)
             if len(wire) != size or hashlib.sha256(wire).hexdigest() != digest:
@@ -176,6 +185,7 @@ def _receive(base, drive, db, cache, keys, acks, identity, entries, counts):
 
 def refresh(base, drive, key):
     """Vault worker only. Preserve every partial refill on a network outage."""
+    import drive_api
     import vault
     if len(key) != 32:
         raise ValueError('Expected 256-bit recovery key')
@@ -202,19 +212,39 @@ def refresh(base, drive, key):
             try:
                 entries = drive.files('Pixel')
                 completed = {m[1] for item in entries if (m := FILE.fullmatch(item.get('name', '')))}
+                reserved = {token for token, in cache.execute("SELECT id FROM slots")}
                 with cache:
-                    for (token,) in cache.execute("SELECT id FROM slots").fetchall():
-                        if token in completed:
-                            cache.execute("DELETE FROM slots WHERE id=?", (token,))
+                    for token in reserved & completed:
+                        cache.execute("DELETE FROM slots WHERE id=?", (token,))
                 _receive(base, drive, db, cache, keys, acks, identity, entries, counts)
                 totals = dict(cache.execute("SELECT source,count(*) FROM slots GROUP BY source"))
-                for _ in range(REFILL):
-                    source = min(keys, key=lambda s: totals.get(s, 0))
-                    if totals.get(source, 0) >= TARGET:
+                needed = min(REFILL, sum(max(0, TARGET-totals.get(s, 0)) for s in keys))
+                if not needed:
+                    return counts
+                started = time.monotonic()
+                tokens = [secrets.token_hex(16) for _ in range(needed)]
+                if (reserved | completed).intersection(tokens):
+                    raise OSError('Pixel upload name already in use')
+                # Only a quota response while provisioning *future* sessions
+                # can defer this step alone. Inventory, file reads and all
+                # independent retention checks still have to succeed.
+                try:
+                    slots = drive.pixel_slots([token+'.slp' for token in tokens])
+                except drive_api.DriveRateLimit:
+                    counts['refillThrottled'] = True
+                    return counts
+                for token in tokens:
+                    # Include the single group preflight in the time budget.
+                    # A slow POST never costs the grants already committed.
+                    if time.monotonic() - started >= REFILL_SECONDS:
                         break
-                    token = secrets.token_hex(16)
+                    source = min(keys, key=lambda s: totals.get(s, 0))
                     expires = int(time.time()) + LIFETIME
-                    url = drive.slot('Pixel', token+'.slp')
+                    try:
+                        url = next(slots)
+                    except drive_api.DriveRateLimit:
+                        counts['refillThrottled'] = True
+                        break
                     _check_url(url)
                     with cache:
                         cache.execute("INSERT INTO slots VALUES(?,?,?,?)", (token, source, expires, url))

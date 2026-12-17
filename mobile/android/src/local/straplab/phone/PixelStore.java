@@ -1,26 +1,40 @@
 package local.straplab.phone;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.SQLiteStatement;
 import android.os.Build;
+import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.StructStat;
 
+import org.json.JSONArray;
 import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.File;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /** App-private, offline-first journal. The DB owns the source identity and both
  * cursors. No preference write or UI refresh can advance either cursor. */
@@ -35,15 +49,71 @@ final class PixelStore extends SQLiteOpenHelper {
     }
 
     private final File database;
+    private final SharedPreferences prefs;
     private final DriveBackup drive;
     private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor();
+    private final ExecutorService analysis = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean analysing = new AtomicBoolean();
+    private static final class ZoneCache {
+        final long midnight, completedEnd, epoch;
+        final int[] limits, zones;
+        final int observed, active, weight;
+
+        ZoneCache(long midnight, long completedEnd, long epoch, int[] limits,
+                  int[] zones, int observed, int active, int weight) {
+            this.midnight = midnight;
+            this.completedEnd = completedEnd;
+            this.epoch = epoch;
+            this.limits = limits;
+            this.zones = zones;
+            this.observed = observed;
+            this.active = active;
+            this.weight = weight;
+        }
+    }
+    private static final class TimelineCache {
+        final int span;
+        final long step, prefixStart, prefixEnd, epoch;
+        final long[] times;
+        final int[] bpms;
+        final int[] hist;
+        final int count, low, high;
+
+        TimelineCache(int span, long step, long prefixStart, long prefixEnd, long epoch,
+                      long[] times, int[] bpms, int[] hist, int count, int low, int high) {
+            this.span = span;
+            this.step = step;
+            this.prefixStart = prefixStart;
+            this.prefixEnd = prefixEnd;
+            this.epoch = epoch;
+            this.times = times;
+            this.bpms = bpms;
+            this.hist = hist;
+            this.count = count;
+            this.low = low;
+            this.high = high;
+        }
+    }
+    private static final int[] ZONE_WEIGHTS = {0, 1, 2, 3, 5, 8};
+    private final PixelWellness.Derived derived = new PixelWellness.Derived();
+    private final PixelWellness.Summary<JSONObject> wellness = new PixelWellness.Summary<>();
+    private final Object snapshotCacheLock = new Object();
+    private ZoneCache zoneCache;
+    private TimelineCache timelineCache;
+    private final PixelWellness.Waves waves = new PixelWellness.Waves();
+    private volatile boolean hasCoverage;
+    private volatile boolean hasHistoryMotion;
     private final ArrayDeque<Reading> queue = new ArrayDeque<>();
     private boolean draining;
     private final AtomicBoolean refreshPending = new AtomicBoolean();
+    private volatile int[] thresholds = PixelMetrics.DEFAULT_ZONES;
     private volatile long cutoff;
     private volatile boolean rawAllowed, pulseAllowed;
     private volatile String metrics = "Loading local history…", status = "", warning = "", lost = "";
     private volatile String syncMessage = "";
+    private volatile String historyMessage = "";
+    private volatile boolean historyReady;
+    private volatile HistoryReader.Grant grant;
     private long nextPrune;
 
     private PixelStore(Context app) {
@@ -51,14 +121,100 @@ final class PixelStore extends SQLiteOpenHelper {
         // Leave the original intact so that it remains recoverable.
         super(app, NAME, null, 2, db -> { throw new IllegalStateException("Recorder needs recovery"); });
         database = app.getDatabasePath(NAME);
+        prefs = app.getSharedPreferences("pixel-store-prefs", Context.MODE_PRIVATE);
+        thresholds = loadThresholds(prefs);
         setWriteAheadLoggingEnabled(true);
         drive = new DriveBackup(this, app);
         refresh(0);
     }
 
+    private static int[] loadThresholds(SharedPreferences prefs) {
+        String raw = prefs.getString("zones", null);
+        if (raw == null) return PixelMetrics.DEFAULT_ZONES;
+        String[] parts = raw.split(",");
+        if (parts.length != 5) return PixelMetrics.DEFAULT_ZONES;
+        int[] parsed = new int[5];
+        try {
+            for (int i = 0; i < 5; i++) {
+                parsed[i] = Integer.parseInt(parts[i]);
+            }
+            return PixelMetrics.validZones(parsed) ? parsed : PixelMetrics.DEFAULT_ZONES;
+        } catch (NumberFormatException bad) {
+            return PixelMetrics.DEFAULT_ZONES;
+        }
+    }
+
+    void setThresholds(int[] next) {
+        if (!PixelMetrics.validZones(next)) return;
+        int[] copy = next.clone();
+        if (Arrays.equals(thresholds, copy)) return;
+        thresholds = copy;
+        wellness.pulseChanged();
+        prefs.edit().putString("zones",
+                copy[0] + "," + copy[1] + "," + copy[2] + "," + copy[3] + "," + copy[4]).apply();
+    }
+
     @Override public void onConfigure(SQLiteDatabase db) {
         if (Build.VERSION.SDK_INT >= 30) db.execPerConnectionSQL("PRAGMA synchronous=FULL", null);
         else db.execSQL("PRAGMA synchronous=FULL");
+    }
+
+    @Override public void onOpen(SQLiteDatabase db) {
+        super.onOpen(db);
+        // Keep the existing journal and its version readable by older recorders.
+        // A disabled grant keeps the independently verified interval for re-pairing.
+        if (!db.isReadOnly()) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS history_access(slot INTEGER PRIMARY KEY," +
+                    " since INTEGER NOT NULL, pageLimit INTEGER NOT NULL, cursor INTEGER NOT NULL," +
+                    " pending INTEGER NOT NULL, wrap INTEGER NOT NULL," +
+                    " previous INTEGER NOT NULL, next INTEGER NOT NULL)");
+            // History can arrive days late, so sequence order is not time order.
+            db.execSQL("CREATE INDEX IF NOT EXISTS frames_by_ms ON frames(ms)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS retention_state(slot INTEGER PRIMARY KEY," +
+                    " checked INTEGER, removed INTEGER, uploadedAt INTEGER, prior INTEGER)");
+            db.execSQL("INSERT INTO retention_state SELECT 1,0,0,0,seq-(SELECT count(*) FROM frames)" +
+                    " FROM state WHERE NOT EXISTS (SELECT 1 FROM retention_state)");
+            cutoff = scalar(db, "SELECT since FROM state");
+            grant = readGrant(db);
+            // Only collisions need extra storage. Capture the losing source
+            // before the per-second upsert, in the same transaction. Both
+            // deletion guards remain on the parent sample, including replays.
+            db.execSQL("CREATE TABLE IF NOT EXISTS wellness_rr(sec INTEGER,source INTEGER,rr BLOB," +
+                    "PRIMARY KEY(sec,source)) WITHOUT ROWID");
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS wellness_rr_expire AFTER DELETE ON samples " +
+                    "BEGIN DELETE FROM wellness_rr WHERE sec=OLD.sec; END");
+            String incoming = rrRank("NEW.");
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS wellness_rr_overlap BEFORE INSERT ON samples " +
+                    "WHEN length(NEW.rr)>0 BEGIN INSERT INTO wellness_rr(sec,source,rr) " +
+                    "SELECT sec,min(" + RR_RANK + "," + incoming + "),CASE WHEN " + RR_RANK +
+                    "<" + incoming + " THEN rr ELSE NEW.rr END FROM samples WHERE sec=NEW.sec " +
+                    "AND length(rr)>0 AND " + RR_RANK + "<>" + incoming +
+                    " ON CONFLICT(sec,source) DO UPDATE SET rr=excluded.rr; END");
+        } else grant = null;
+        // A rolling cache only. Keep the existing schema, version and cursors
+        // compatible with earlier recorders, including a v1 to v2 upgrade.
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS wellness_motion(slot INTEGER PRIMARY KEY," +
+                    " t INTEGER, motion INTEGER, moving INTEGER, paired INTEGER)");
+            hasCoverage = true;
+        } catch (RuntimeException unavailable) {
+            hasCoverage = false;
+        }
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS wellness_history(slot INTEGER PRIMARY KEY," +
+                    " t INTEGER, motion INTEGER, moving INTEGER, marks BLOB)");
+            hasHistoryMotion = true;
+            // Freeze an upgrade-only range. Fresh installs have an empty
+            // range forever. A restart can resume only an unfinished slice.
+            db.execSQL("CREATE TABLE IF NOT EXISTS wellness_repair(slot INTEGER PRIMARY KEY," +
+                    " floor INTEGER, high INTEGER)");
+            db.execSQL("INSERT OR IGNORE INTO wellness_repair SELECT 1,max(0,seq-65536),seq FROM state");
+            if (scalar(db, "SELECT high-floor FROM wellness_repair") > 0) {
+                writer.schedule(this::repairStep, 2, TimeUnit.SECONDS);
+            }
+        } catch (RuntimeException unavailable) {
+            hasHistoryMotion = false;
+        }
     }
 
     @Override public void onCreate(SQLiteDatabase db) {
@@ -92,9 +248,48 @@ final class PixelStore extends SQLiteOpenHelper {
         return pulseAllowed && warning.isEmpty();
     }
 
-    String summary() {
+    String healthSummary() {
         refresh(0);
-        return metrics + "\n" + status + syncMessage + drive.status() + warning + lost;
+        return metrics;
+    }
+
+    String sensorSummary() {
+        String history = historyMessage;
+        return status + syncMessage + drive.status() + warning + lost
+                + (history.isEmpty() ? "" : "\n" + history);
+    }
+
+    HistoryReader.Grant historyGrant() { return grant; }
+
+    void historyStatus(String message, boolean ready) {
+        historyMessage = message == null ? "" : message.trim();
+        historyReady = ready && grant != null;
+    }
+
+    private static HistoryReader.Grant readGrant(SQLiteDatabase db) {
+        try (Cursor row = db.rawQuery("SELECT since,pageLimit,cursor,pending,wrap,previous,next " +
+                "FROM history_access WHERE slot=1 AND cursor>0 AND since=(SELECT since FROM state)", null)) {
+            if (!row.moveToFirst()) return null;
+            return new HistoryReader.Grant(row.getLong(0), row.getInt(1), row.getInt(2),
+                    row.getInt(3), row.getInt(4), row.getInt(5), row.getInt(6));
+        }
+    }
+
+    private static HistoryReader.Grant updateGrant(SQLiteDatabase db, HistoryReader.Grant incoming) {
+        if (incoming == null || incoming.since != scalar(db, "SELECT since FROM state")) {
+            db.execSQL("UPDATE history_access SET cursor=0,pending=0 WHERE cursor<>0");
+            return null;
+        }
+        // The Mac may be several batches behind. Only this Pixel's independent
+        // verification can populate previous/next, scoped to this exact archive.
+        String same = "since=excluded.since AND pageLimit=excluded.pageLimit AND wrap=excluded.wrap";
+        db.execSQL("INSERT INTO history_access VALUES(1,?,?,?,?,?,0,0) ON CONFLICT(slot) DO UPDATE SET " +
+                "since=excluded.since,pageLimit=excluded.pageLimit,cursor=excluded.cursor," +
+                "pending=excluded.pending,wrap=excluded.wrap," +
+                "previous=CASE WHEN " + same + " THEN previous ELSE 0 END," +
+                "next=CASE WHEN " + same + " THEN next ELSE 0 END",
+                new Object[]{incoming.since, incoming.limit, incoming.cursor, incoming.pending, incoming.wrap});
+        return readGrant(db);
     }
 
     void syncError(Exception error) {
@@ -136,26 +331,308 @@ final class PixelStore extends SQLiteOpenHelper {
         writer.execute(this::drain);
     }
 
+    private static void insertFrame(SQLiteStatement stmt, long seq, long ms, String channel, byte[] raw) {
+        stmt.clearBindings();
+        stmt.bindLong(1, seq);
+        stmt.bindLong(2, ms);
+        stmt.bindString(3, channel);
+        stmt.bindLong(4, raw.length);
+        stmt.bindBlob(5, PixelMetrics.pack(raw));
+        if (stmt.executeInsert() != seq) throw new IllegalStateException("Frame insert failed");
+    }
+
+    /** A true result authorizes the caller to consider a receipt. A crash or
+     * failed check can leave a retained batch, never an unverified checkpoint. */
+    void saveHistory(HistoryReader.Batch batch, Consumer<Boolean> done) {
+        writer.execute(() -> {
+            boolean verified = false;
+            try {
+                verified = commitHistory(batch);
+            } catch (RuntimeException | ErrnoException failed) {
+                historyStatus("History paused · local verification failed", false);
+            }
+            done.accept(verified);
+            if (verified && hasHistoryMotion) {
+                try {
+                    saveHistoryMotion(batch.items);
+                } catch (RuntimeException unavailable) {
+                    // This optional cache must never participate in a receipt or retry.
+                }
+            }
+        });
+    }
+
+    // At most 4,320 blocks of 300 one-byte movement flags. The retained
+    // per-second marks let independent retries overlap without inflating time.
+    private void saveHistoryMotion(List<HistoryReader.Item> items) {
+        PixelWellness.HistoryMotion history = new PixelWellness.HistoryMotion();
+        for (HistoryReader.Item item : items) {
+            if (item.sensorMs > 0 && item.sensorMs >= cutoff) history.accept(item.sensorMs / 1000, item.raw);
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        if (history.blocks().isEmpty()) return;
+        db.beginTransactionNonExclusive();
+        try {
+            for (Map.Entry<Long, byte[]> block : history.blocks().entrySet()) {
+                long start = block.getKey(), slot = start / 300 % (15 * 288);
+                byte[] saved = null;
+                try (Cursor row = db.rawQuery("SELECT marks FROM wellness_history WHERE slot=? AND t=?",
+                        args(slot, start))) {
+                    if (row.moveToFirst()) saved = row.getBlob(0);
+                }
+                PixelWellness.Bin b = PixelWellness.HistoryMotion.combine(start, block.getValue(), saved);
+                db.execSQL("INSERT INTO wellness_history VALUES(?,?,?,?,?) ON CONFLICT(slot) DO UPDATE SET " +
+                        "t=excluded.t,motion=excluded.motion,moving=excluded.moving,marks=excluded.marks " +
+                        "WHERE excluded.t>=t", new Object[]{slot, start, b.motion, b.moving, block.getValue()});
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        wellness.coverageChanged();
+    }
+
+    // Repair missing intervals and recover displaced source-specific beats. No
+    // insertion of samples and no changes to frames, identities or receipts.
+    private static void repairRR(SQLiteStatement fill, SQLiteStatement overlap, Set<Long> dirty, long seq, long second,
+                                 int source, double[] intervals) {
+        byte[] rr = PixelMetrics.encode(intervals);
+        if (PixelMetrics.lastRR(rr) == null) return;
+        fill.bindBlob(1, rr);
+        fill.bindLong(2, source);
+        fill.bindLong(3, second);
+        fill.bindLong(4, seq);
+        if (fill.executeUpdateDelete() == 0) {
+            overlap.bindLong(1, source);
+            overlap.bindBlob(2, rr);
+            overlap.bindLong(3, second);
+            overlap.bindLong(4, seq);
+            overlap.bindLong(5, source);
+            if (overlap.executeUpdateDelete() == 0) return;
+        }
+        dirty.add(second / 300 * 300);
+    }
+
+    private static boolean intact(byte[] raw) {
+        PulseDecoder decoder = new PulseDecoder();
+        List<byte[]> packets = decoder.frames(raw);
+        return packets.size() == 1 && Arrays.equals(raw, packets.get(0));
+    }
+
+    // Both the Mac's authenticated import (including its history-end proof)
+    // and this journal's verified archive range must cover a historical batch.
+    // Check every retained record before using any part of it.
+    private void repairHistory(SQLiteDatabase db, SQLiteStatement fill, SQLiteStatement overlap, Set<Long> dirty,
+                               HistoryReader.Grant active, long seq, byte[] marker) {
+        if (active == null || marker.length != 40 || marker[12] != 49 || marker[14] != 2
+                || !intact(Arrays.copyOfRange(marker, 8, 40))) return;
+        long start = PulseDecoder.u32(marker, 0), count = PulseDecoder.u32(marker, 4);
+        long stop = PulseDecoder.u32(marker, 25);
+        if (count < 1 || count > 256 || count >= seq || start <= active.limit || stop <= start
+                || stop - start > 14 || stop > active.next || PulseDecoder.u32(marker, 29) != active.wrap) return;
+        List<PixelSync.Frame> batch = frames(db, seq - count - 1, seq - 1, (int)count);
+        if (batch.size() != count) return;
+        List<HistoryReader.Item> items = new ArrayList<>();
+        for (PixelSync.Frame f : batch) {
+            if (f.time < active.since || !intact(f.raw)) return;
+            if ("history-event".equals(f.channel)) {
+                if (f.raw[4] != 48 && !(f.raw.length == 72 && f.raw[4] == 50)) return;
+                items.add(new HistoryReader.Item(f.channel, f.raw, f.time));
+                continue;
+            }
+            if (!"history".equals(f.channel) || f.raw[4] != 47 ||
+                    !((f.raw.length == 104 && f.raw[5] == 24 && (f.raw[22] & 255) <= 4)
+                            || (f.raw.length == 84 && f.raw[5] == 25))) return;
+            HistoryReader.Item item = new HistoryReader.Item(f.channel, f.raw, f.time);
+            if (item.sensorMs < active.since || item.sensorMs > f.time + 5000) return;
+            items.add(item);
+        }
+        for (int i = 0; i < items.size(); ++i) {
+            HistoryReader.Item item = items.get(i);
+            if (item.sensorMs != 0) repairRR(fill, overlap, dirty, seq - count + i,
+                    item.sensorMs / 1000, PixelMetrics.HISTORY, item.rr);
+        }
+        saveHistoryMotion(items);
+    }
+
+    // Newest first, at most 256 sequence positions per writer turn. The
+    // checkpoint and derived changes commit together. Never retry a failed
+    // transaction in a loop competing with the recorder.
+    private void repairStep() {
+        try {
+            if (repairSlice(getWritableDatabase())) writer.schedule(this::repairStep, 100, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException unavailable) {
+            // Resume on the next open. The ordinary recording path is independent.
+        }
+    }
+
+    private boolean repairSlice(SQLiteDatabase db) {
+        Set<Long> dirty = new HashSet<>();
+        long low, floor;
+        boolean motion = false;
+        db.beginTransactionNonExclusive();
+        try (SQLiteStatement fill = db.compileStatement("UPDATE samples SET rr=?,rank=(rank&3)|(?<<2) " +
+                "WHERE sec=? AND localId>=? AND (rr IS NULL OR length(rr)=0)");
+             SQLiteStatement overlap = db.compileStatement("INSERT OR IGNORE INTO wellness_rr " +
+                     "SELECT sec,?,? FROM samples WHERE sec=? AND localId>=? AND " + RR_RANK + "<>?")) {
+            floor = scalar(db, "SELECT floor FROM wellness_repair");
+            long high = scalar(db, "SELECT high FROM wellness_repair");
+            if (high <= floor) return false;
+            low = Math.max(floor, high - 256);
+            long since = scalar(db, "SELECT since FROM state");
+            HistoryReader.Grant active = readGrant(db);
+            try (Cursor rows = db.rawQuery("SELECT seq,ms,channel,payload FROM frames WHERE seq>? AND seq<=? " +
+                    "AND ms>=? AND ((channel='history-end' AND seq<=(SELECT ack FROM state) AND size=40) " +
+                    "OR (channel='hr' AND size<=70) OR (channel='data' AND size IN (28,32))) ORDER BY seq DESC",
+                    args(low, high, since))) {
+                while (rows.moveToNext()) {
+                    long seq = rows.getLong(0), ms = rows.getLong(1);
+                    String channel = rows.getString(2);
+                    byte[] raw = rows.getBlob(3); // sub-512-byte frames are stored literally
+                    if ("history-end".equals(channel)) {
+                        repairHistory(db, fill, overlap, dirty, active, seq, raw);
+                        motion = true;
+                        continue;
+                    }
+                    boolean standard = "hr".equals(channel);
+                    if (!standard && (!intact(raw) || !PulseDecoder.recent(raw, ms, since))) continue;
+                    PulseDecoder.Sample pulse = standard ? PulseDecoder.standard(raw) : PulseDecoder.compact(raw);
+                    if (pulse != null) repairRR(fill, overlap, dirty, seq, ms / 1000,
+                            standard ? PixelMetrics.STANDARD : PixelMetrics.COMPACT, pulse.rrMillis);
+                }
+            }
+            rollup(db, dirty);
+            db.execSQL("UPDATE wellness_repair SET high=?", new Object[]{low});
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        invalidateCommitted(dirty, motion);
+        return low > floor;
+    }
+
+    private static void requireHistory(boolean valid) {
+        if (!valid) throw new IllegalStateException("History verification failed");
+    }
+
+    private void checkStorage(SQLiteDatabase db, StructStat before) throws ErrnoException {
+        StructStat current = Os.stat(database.getPath());
+        requireHistory(before.st_dev == current.st_dev && before.st_ino == current.st_ino
+                && db.isOpen() && !db.isReadOnly() && canRecordRaw()
+                && database.getUsableSpace() >= 2048 * MIB
+                && (scalar(db, "PRAGMA page_count") - scalar(db, "PRAGMA freelist_count"))
+                * scalar(db, "PRAGMA page_size") < 500 * MIB);
+    }
+
+    private static void checkHistoryState(SQLiteDatabase db, HistoryReader.Grant expected,
+                                          String source, long seq) {
+        HistoryReader.Grant actual = readGrant(db);
+        requireHistory(actual != null && actual.sameArchive(expected)
+                && actual.cursor == expected.cursor && actual.pending == expected.pending
+                && actual.previous == expected.previous && actual.next == expected.next
+                && source.equals(source(db)) && scalar(db, "SELECT seq FROM state") == seq);
+    }
+
+    private synchronized boolean commitHistory(HistoryReader.Batch batch) throws ErrnoException {
+        SQLiteDatabase db = getWritableDatabase();
+        HistoryReader.Grant active = grant;
+        requireHistory(active != null && active.sameArchive(batch.grant) && active.since == cutoff
+                && active.accepts(batch.start) && batch.stop > batch.start && batch.stop >= active.next
+                && batch.items.size() > 1 && batch.items.size() <= 257);
+        // Validate the proposed endpoints before allocating any sequence
+        // numbers. They do not become an authorized checkpoint until readback.
+        HistoryReader.Grant proposed = new HistoryReader.Grant(active.since, active.limit,
+                active.cursor, active.pending, active.wrap, batch.start, batch.stop);
+        StructStat before = Os.stat(database.getPath());
+        checkStorage(db, before);
+        String identity = source(db);
+        long startSeq = scalar(db, "SELECT seq FROM state");
+        long endSeq = Math.addExact(startSeq, batch.items.size());
+        Set<Long> dirty = new HashSet<>();
+        db.beginTransactionNonExclusive();
+        try (SQLiteStatement insFrame = db.compileStatement("INSERT INTO frames VALUES(?,?,?,?,?)");
+             SQLiteStatement insSample = db.compileStatement(MERGE_SQL)) {
+            // Inside the transaction this checks the actual writer connection.
+            requireHistory(scalar(db, "PRAGMA synchronous") == 2);
+            checkHistoryState(db, active, identity, startSeq);
+            long seq = startSeq;
+            for (HistoryReader.Item item : batch.items) {
+                ++seq;
+                boolean sample = "history".equals(item.channel);
+                boolean marker = "history-end".equals(item.channel);
+                requireHistory(item.ms >= active.since && item.raw.length > 0 && item.raw.length <= 8196
+                        && (sample || marker || "history-event".equals(item.channel))
+                        && marker == (seq == endSeq));
+                if (marker) {
+                    requireHistory(item.raw.length == 40 && PulseDecoder.u32(item.raw, 0) == batch.start
+                            && PulseDecoder.u32(item.raw, 4) == batch.items.size() - 1
+                            && PulseDecoder.u32(item.raw, 25) == batch.stop
+                            && PulseDecoder.u32(item.raw, 29) == active.wrap);
+                } else {
+                    long sensorMs = PulseDecoder.u32(item.raw, sample ? 11 : 8) * 1000;
+                    requireHistory(sensorMs >= active.since && sensorMs <= item.ms + 5000
+                            && (sample ? item.sensorMs == sensorMs : item.sensorMs == 0));
+                }
+                insertFrame(insFrame, seq, item.ms, item.channel, item.raw);
+                if (sample) {
+                    merge(insSample, dirty, item.sensorMs, item.bpm, PixelMetrics.encode(item.rr),
+                            1, null, seq, 0);
+                }
+            }
+            rollup(db, dirty);
+            db.execSQL("UPDATE state SET seq=?", new Object[]{endSeq});
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        invalidateCommitted(dirty, false);
+        refresh(500);
+
+        // A separate pool must see the exact contiguous frames, including the
+        // final proof marker. Never use Android's deleting corruption handler.
+        try (SQLiteDatabase reader = SQLiteDatabase.openDatabase(database.getPath(), null,
+                SQLiteDatabase.OPEN_READONLY, damaged -> { throw new IllegalStateException("Recorder needs recovery"); })) {
+            checkHistoryState(reader, active, identity, endSeq);
+            List<PixelSync.Frame> saved = frames(reader, startSeq, endSeq, batch.items.size());
+            requireHistory(saved.size() == batch.items.size());
+            for (int i = 0; i < saved.size(); i++) {
+                PixelSync.Frame frame = saved.get(i);
+                HistoryReader.Item original = batch.items.get(i);
+                requireHistory(frame.seq == startSeq + i + 1 && frame.time == original.ms
+                        && original.channel.equals(frame.channel) && Arrays.equals(original.raw, frame.raw));
+            }
+            checkStorage(db, before);
+            // Publish the interval only after independent verification. If the
+            // app dies before the receipt, either endpoint permits a fresh read.
+            db.beginTransactionNonExclusive();
+            try {
+                requireHistory(scalar(db, "PRAGMA synchronous") == 2);
+                checkHistoryState(db, active, identity, endSeq);
+                db.execSQL("UPDATE history_access SET previous=?,next=? WHERE slot=1",
+                        new Object[]{batch.start, batch.stop});
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+            checkHistoryState(reader, proposed, identity, endSeq);
+            grant = proposed;
+            checkStorage(db, before);
+        }
+        return true;
+    }
+
     private void drain() {
         List<Reading> group = new ArrayList<>();
         synchronized (queue) {
             for (Reading frame : queue) {
                 group.add(frame);
-                if (group.size() >= 32) break;
+                if (group.size() >= 48) break;
             }
         }
+        Set<Long> dirty = new HashSet<>();
         try {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransactionNonExclusive();
-            try {
+            try (SQLiteStatement insFrame = db.compileStatement("INSERT INTO frames VALUES(?,?,?,?,?)");
+                 SQLiteStatement insSample = db.compileStatement(MERGE_SQL)) {
                 long seq = scalar(db, "SELECT seq FROM state");
-                Set<Long> dirty = new HashSet<>();
                 for (Reading frame : group) {
                     if (frame.ms < cutoff) continue;
-                    db.execSQL("INSERT INTO frames VALUES(?,?,?,?,?)", new Object[]{++seq,
-                            frame.ms, frame.channel, frame.raw.length, PixelMetrics.pack(frame.raw)});
+                    insertFrame(insFrame, ++seq, frame.ms, frame.channel, frame.raw);
                     int rank = "hr".equals(frame.channel) ? 3 : 2;
-                    merge(db, dirty, frame.ms, frame.pulse, frame.rr, rank, frame.battery, seq, 0);
+                    merge(insSample, dirty, frame.ms, frame.pulse, frame.rr, rank, frame.battery, seq, 0);
                 }
                 rollup(db, dirty);
                 db.execSQL("UPDATE state SET seq=?", new Object[]{seq});
@@ -166,7 +643,24 @@ final class PixelStore extends SQLiteOpenHelper {
             writer.schedule(this::drain, 3, TimeUnit.SECONDS);
             return;
         }
+        invalidateCommitted(dirty, false);
         warning = "";
+        // This cache must never participate in a frame commit or its retry.
+        // Missing coverage is preferable to a failed or duplicated recording.
+        if (hasCoverage) {
+            try {
+                for (Reading frame : group) {
+                    if (frame.ms >= cutoff && "data".equals(frame.channel)) {
+                        saveCoverage(waves.accept(frame.ms / 1000, frame.raw));
+                    }
+                }
+                if (waves.armCheckpoint()) {
+                    writer.schedule(this::flushCoverage, 60, TimeUnit.SECONDS);
+                }
+            } catch (RuntimeException unavailable) {
+                waves.take();
+            }
+        }
         refresh(3000);
         synchronized (queue) {
             for (int i = 0; i < group.size(); i++) queue.removeFirst();
@@ -175,34 +669,127 @@ final class PixelStore extends SQLiteOpenHelper {
         }
     }
 
-    // One preferred pulse per second (standard, compact, then Mac). Keep both
+    private void invalidateCommitted(Set<Long> dirty, boolean changed) {
+        long completedSlot = System.currentTimeMillis() / 1000 / 300 * 300;
+        for (Long start : dirty) {
+            derived.invalidate(start);
+            if (start < completedSlot) changed = true;
+        }
+        if (changed) wellness.pulseChanged();
+    }
+
+    private void flushCoverage() {
+        PixelWellness.Bin b = waves.checkpoint();
+        if (!hasCoverage) return;
+        try {
+            saveCoverage(b);
+        } catch (RuntimeException unavailable) {
+            // Coverage is advisory. Original frames are already committed.
+        }
+    }
+
+    private void saveCoverage(PixelWellness.Bin b) {
+        if (b == null || b.motion + b.paired == 0) return;
+        // At most 4,320 small rows, no raw bytes. Only this Pixel contributes.
+        long slot = b.t / 300 % (15 * 288);
+        getWritableDatabase().execSQL(
+                "INSERT INTO wellness_motion VALUES(?,?,?,?,?) ON CONFLICT(slot) DO UPDATE SET " +
+                "motion=MIN(300,excluded.motion + CASE WHEN t=excluded.t THEN motion ELSE 0 END)," +
+                "moving=MIN(300,excluded.moving + CASE WHEN t=excluded.t THEN moving ELSE 0 END)," +
+                "paired=MIN(300,excluded.paired + CASE WHEN t=excluded.t THEN paired ELSE 0 END)," +
+                "t=excluded.t WHERE excluded.t>=t",
+                new Object[]{slot, b.t, b.motion, b.moving, b.paired});
+        // A rollover can commit after analysis for the new slot has started.
+        // Invalidate wellness independently of pulse/zone/timeline caches.
+        wellness.coverageChanged();
+    }
+
+    // Keep the seven-column journal readable, including old rows with a single
+    // rank (0 none, 1 history/Mac, 2 compact, 3 standard). Only overlapping
+    // or RR-only rows need a separate RR rank above the two pulse bits.
+    // RR priority: 1 history, 2 untyped Mac, 4-7 typed Mac, 8/9 Pixel compact/standard. A pulse-only
+    // notification must neither eclipse a measured interval nor change its source.
+    private static String rrRank(String p) {
+        return "(CASE WHEN " + p + "rr IS NULL OR length(" + p + "rr)=0 THEN 0 WHEN " + p + "rank>3 THEN (" + p
+                + "rank>>2) WHEN " + p + "rank=1 THEN CASE WHEN " + p +
+                "macId=0 THEN 1 ELSE 2 END ELSE " + p + "rank+6 END)";
+    }
+
+    private static final String RR_RANK = rrRank(""), NEXT_RR = rrRank("excluded.");
+    private static final String PREFER = "(excluded.rank&3)>=(rank&3) AND " +
+            "((excluded.rank&3)<>1 OR macId=0 OR excluded.macId<>0 OR bpm IS NULL)";
+    private static final String MERGE_SQL =
+            "INSERT INTO samples VALUES(?,?,?,?,?,?,?) ON CONFLICT(sec) DO UPDATE SET " +
+            "bpm=CASE WHEN " + PREFER + " THEN coalesce(excluded.bpm,bpm) ELSE bpm END," +
+            "rr=CASE WHEN excluded.rr IS NOT NULL AND " + NEXT_RR + ">=" + RR_RANK +
+            " THEN excluded.rr ELSE rr END," +
+            "rank=max(rank&3,excluded.rank&3) | (max(" + NEXT_RR + "," + RR_RANK + ")<<2)," +
+            "charge=coalesce(excluded.charge,charge)," +
+            "localId=max(localId,excluded.localId),macId=max(macId,excluded.macId)";
+
+    // One preferred pulse per second (standard, compact, Mac, history). Keep both
     // source coordinates so a mixed observation survives until BOTH are safe.
-    private static void merge(SQLiteDatabase db, Set<Long> dirty, long ms, Integer pulse,
+    private static void merge(SQLiteStatement stmt, Set<Long> dirty, long ms, Integer pulse,
                               byte[] rr, int rank, Number charge, long localId, long macId) {
+        int source = rank == 1 ? macId == 0 ? PixelMetrics.HISTORY : PixelMetrics.MAC
+                : rank == 2 ? PixelMetrics.COMPACT : PixelMetrics.STANDARD;
+        merge(stmt, dirty, ms, pulse, rr, rank, charge, localId, macId, source);
+    }
+
+    private static void merge(SQLiteStatement stmt, Set<Long> dirty, long ms, Integer pulse,
+                              byte[] rr, int rank, Number charge, long localId, long macId, int source) {
+        // Preserve the interruption in a run of RR pairs without allowing
+        // a rejected packet to displace valid intervals from another source.
+        if (rr != null && PixelMetrics.lastRR(rr) == null) rr = new byte[0];
         if (pulse == null || pulse < 30 || pulse > 240) {
             if (charge == null && rr == null) return;
             pulse = null;
-            if (rr == null) rank = 0;
+            rank = 0;
         }
+        if (rr != null && (rank == 0 || (macId != 0 && source != PixelMetrics.MAC))) rank |= source << 2;
         long sec = ms / 1000;
-        db.execSQL("INSERT INTO samples VALUES(?,?,?,?,?,?,?) ON CONFLICT(sec) DO UPDATE SET " +
-                "bpm=CASE WHEN excluded.rank>=rank THEN coalesce(excluded.bpm,bpm) ELSE bpm END," +
-                "rr=CASE WHEN excluded.rank>=rank THEN excluded.rr ELSE rr END," +
-                "rank=max(rank,excluded.rank),charge=coalesce(excluded.charge,charge)," +
-                "localId=max(localId,excluded.localId),macId=max(macId,excluded.macId)",
-                new Object[]{sec, pulse, rr, rank, charge, localId, macId});
+        stmt.clearBindings();
+        stmt.bindLong(1, sec);
+        if (pulse == null) stmt.bindNull(2); else stmt.bindLong(2, pulse);
+        if (rr == null) stmt.bindNull(3); else stmt.bindBlob(3, rr);
+        stmt.bindLong(4, rank);
+        if (charge == null) stmt.bindNull(5); else stmt.bindDouble(5, charge.doubleValue());
+        stmt.bindLong(6, localId);
+        stmt.bindLong(7, macId);
+        stmt.execute();
         if (pulse != null || rr != null) dirty.add(sec / 300 * 300);
     }
 
     private static PixelMetrics window(SQLiteDatabase db, long start) {
-        PixelMetrics result = new PixelMetrics();
-        try (Cursor rows = db.rawQuery("SELECT sec,bpm,rr,rank FROM samples " +
-                "WHERE sec>=? AND sec<? ORDER BY sec", args(start, start + 300))) {
+        return window(db, start, null);
+    }
+
+    private static PixelMetrics window(SQLiteDatabase db, long start, PixelWellness.Breath[] breathing) {
+        PixelMetrics.SourceWindow result = new PixelMetrics.SourceWindow();
+        try (Cursor rows = db.rawQuery("SELECT sec,bpm,rr," + RR_RANK + ",1 FROM samples " +
+                "WHERE sec>=? AND sec<? UNION ALL SELECT w.sec,0,w.rr,w.source,0 FROM wellness_rr w " +
+                "JOIN samples s ON s.sec=w.sec WHERE w.sec>=? AND w.sec<? AND w.source<>" + rrRank("s.") +
+                " ORDER BY 1,5 DESC", args(start, start + 300, start, start + 300))) {
             while (rows.moveToNext()) {
-                result.add(rows.getLong(0), rows.getInt(1), rows.getBlob(2), rows.getInt(3));
+                long sec = rows.getLong(0);
+                byte[] rr = rows.getBlob(2);
+                int source = rows.getInt(3);
+                boolean primary = rows.getInt(4) == 1;
+                result.add(sec, rows.getInt(1), rr, source, primary);
+                if (breathing == null || rr == null) continue;
+                if (primary) breathing[0].add(sec, rr, source);
+                if (source > 0 && source < breathing.length) {
+                    if (breathing[source] == null) breathing[source] = new PixelWellness.Breath();
+                    breathing[source].add(sec, rr, source);
+                } else {
+                    for (int i = 1; i < breathing.length; i++) {
+                        if (breathing[i] != null) breathing[i].add(sec, rr, source);
+                    }
+                }
             }
         }
-        return result;
+        if (breathing != null) breathing[0] = breathing[result.winner()];
+        return result.result();
     }
 
     private static void rollup(SQLiteDatabase db, Set<Long> dirty) {
@@ -231,8 +818,10 @@ final class PixelStore extends SQLiteOpenHelper {
         private static final long serialVersionUID = 1L;
     }
 
-    String source() {
-        try (Cursor row = getReadableDatabase().rawQuery("SELECT source FROM state", null)) {
+    String source() { return source(getReadableDatabase()); }
+
+    private static String source(SQLiteDatabase db) {
+        try (Cursor row = db.rawQuery("SELECT source FROM state", null)) {
             if (!row.moveToFirst()) throw new IllegalStateException("Missing database state");
             return row.getString(0);
         }
@@ -259,7 +848,7 @@ final class PixelStore extends SQLiteOpenHelper {
     }
 
     // Called only on the replica worker, never with the DB locked across the network.
-    PixelSync.Request request(String mode) {
+    PixelSync.Request request(String mode, PixelSync.Reports<ReverseSession> reports, ReverseSession link) {
         SQLiteDatabase db = getReadableDatabase();
         long ack, after, highest;
         String source;
@@ -275,14 +864,62 @@ final class PixelStore extends SQLiteOpenHelper {
             if (frames.get(i).seq != ack + i + 1) throw new RestoreRequired();
         }
         if (frames.isEmpty() && ack < highest) throw new RestoreRequired();
-        return new PixelSync.Request(source, mode, ack, after, frames, DriveBackup.used(db));
+        return new PixelSync.Request(source, mode, ack, after, frames,
+                reports.unreported(link, DriveBackup.used(db)),
+                historyReady && grant != null && canRecordRaw(), reportCounters(db, reports.fields(link)));
     }
 
-    PixelSync.Reply accept(PixelSync.Request request, String payload) throws JSONException {
+    // Diagnostics are optional. A failed counter read must not hold up the
+    // authenticated frame exchange or be mistaken for an acknowledgement.
+    private long[] reportCounters(SQLiteDatabase db, int fields) {
+        if (fields != PixelSync.STORAGE_FIELDS && fields != PixelSync.UPLOAD_FIELDS) return null;
+        try {
+            long[] counters;
+            try (Cursor row = db.rawQuery("SELECT seq-prior-removed,removed,checked,uploaded," +
+                    "uploadedAt FROM retention_state,state,drive_progress", null)) {
+                if (!row.moveToFirst()) return null;
+                counters = new long[]{row.getLong(0), row.getLong(1), row.getLong(2),
+                        row.getLong(3), row.getLong(4)};
+            }
+            if (!PixelSync.validStorage(counters)) return null;
+            if (fields == PixelSync.UPLOAD_FIELDS) {
+                long[] upload = drive.report(counters);
+                if (PixelSync.validStorage(upload) && upload.length == fields) return upload;
+            }
+            return counters;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    // Serialize grant replacement / revocation with local history verification.
+    synchronized PixelSync.Reply accept(PixelSync.Request request, String payload) throws JSONException {
         SQLiteDatabase db = getWritableDatabase();
-        PixelSync.Reply reply = new PixelSync.Reply(request, payload, scalar(db,"SELECT seq FROM state"));
+        PixelSync.Reply reply;
+        long ack, verified, remote, since;
+        try (Cursor row = db.rawQuery("SELECT seq,ack,verified,remote,since FROM state", null)) {
+            if (!row.moveToFirst()) throw new IllegalStateException("Missing database state");
+            reply = new PixelSync.Reply(request, payload, row.getLong(0));
+            ack = row.getLong(1);
+            verified = row.getLong(2);
+            remote = row.getLong(3);
+            since = row.getLong(4);
+        }
+        if (request.previousAck != ack || request.after != remote)
+            throw new IllegalStateException("Stale sync response");
         long now = System.currentTimeMillis() / 1000;
-        boolean prune = now >= nextPrune && (reply.verified > 0 || reply.macVerified > 0);
+        long mono = SystemClock.elapsedRealtime();
+        boolean prune = mono >= nextPrune && (reply.verified > 0 || reply.macVerified > 0);
+        // All replica cursor and grant writers hold this object's monitor.
+        // Live drain may advance seq only. Never skip processing a Drive offer.
+        if (!prune && reply.unchanged(ack, verified, remote, since, grant)) {
+            syncMessage = "";
+            drive.offer(reply.drive);
+            return reply;
+        }
+        boolean moreDue = false;
+        Set<Long> dirty = new HashSet<>();
+        HistoryReader.Grant updated;
         db.beginTransactionNonExclusive();
         try {
             if (request.previousAck != scalar(db, "SELECT ack FROM state")
@@ -295,39 +932,538 @@ final class PixelStore extends SQLiteOpenHelper {
                     "SELECT count(*) FROM frames WHERE seq=?", reply.ack + 1) == 0) {
                 throw new RestoreRequired();
             }
-            Set<Long> dirty = new HashSet<>();
-            for (PixelSync.Observation row : reply.rows) {
-                if (row.time < Math.max(reply.since, cutoff)) continue;
-                merge(db, dirty, row.time, row.bpm, PixelMetrics.encode(row.rr), 1,
-                        row.battery, 0, row.id);
+            try (SQLiteStatement insSample = db.compileStatement(MERGE_SQL)) {
+                for (PixelSync.Observation row : reply.rows) {
+                    if (row.time < Math.max(reply.since, cutoff)) continue;
+                    merge(insSample, dirty, row.time, row.bpm, PixelMetrics.encode(row.rr), 1,
+                            row.battery, 0, row.id, row.rrSource);
+                }
             }
             rollup(db, dirty);
             db.execSQL("UPDATE state SET ack=?,verified=?,remote=?,since=max(since,?)",
                     new Object[]{reply.ack, reply.verified, reply.after, reply.since});
-            if (prune) prune(db, reply, now);
+            updated = since == reply.since && reply.sameGrant(grant)
+                    ? grant : updateGrant(db, reply.history);
+            if (prune) moreDue = PixelRetention.prune(db, reply, now);
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
-        cutoff = Math.max(cutoff, reply.since);
-        if (prune) nextPrune = now + 60;
+        if (updated == null || grant == null || !updated.sameArchive(grant)) historyReady = false;
+        grant = updated;
+        boolean advanced = reply.since > cutoff;
+        if (advanced) cutoff = reply.since;
+        // Pruning only touches raw frames and >30-day samples, both outside
+        // the cached pulse ranges. A no-op prune must not reset the timeline.
+        invalidateCommitted(dirty, advanced);
+        if (prune) nextPrune = SystemClock.elapsedRealtime() + (moreDue ? 2_000 : 60_000);
         syncMessage = "";
         drive.offer(reply.drive);
         refresh(500);
         return reply;
     }
 
-    // Only the authenticated Mac can supply these two independent verified
-    // prefixes. They mean a downloaded, restored Drive copy, never a local ACK.
-    // Keep five-minute blocks indefinitely and reuse free pages in place.
-    private static void prune(SQLiteDatabase db, PixelSync.Reply reply, long now) {
-        long through = Math.min(reply.ack, reply.verified);
-        if (through > 0) {
-            db.execSQL("DELETE FROM frames WHERE seq IN (SELECT seq FROM frames " +
-                    "WHERE seq<=? AND ms<? ORDER BY seq LIMIT 8192)",
-                    new Object[]{through, (now - DAY) * 1000});
+    private static void appendRange(JSONArray points, PixelMetrics.PulseRange range) {
+        if (range.highTime < range.lowTime) {
+            points.put(new JSONArray().put(range.highTime).put(range.high));
         }
-        db.execSQL("DELETE FROM samples WHERE sec IN (SELECT sec FROM samples " +
-                "WHERE sec<? AND localId<=? AND macId<=? ORDER BY sec LIMIT 4096)",
-                new Object[]{(now - 30 * DAY) / 300 * 300, through, reply.macVerified});
+        points.put(new JSONArray().put(range.lowTime).put(range.low));
+        if (range.highTime > range.lowTime) {
+            points.put(new JSONArray().put(range.highTime).put(range.high));
+        }
+    }
+
+    // Called from the local snapshot, never from a Bluetooth callback. A cold
+    // report may be absent until the next snapshot. Do not retain stale data
+    // across a date, time-zone, cutoff or completed five-minute boundary.
+    private JSONObject wellness(long now) {
+        long generation = wellness.generation();
+        ZoneId zone = ZoneId.systemDefault();
+        long boundary = cutoff;
+        int[] limits = thresholds;
+        JSONObject cached = wellness.current(now, zone, limits, boundary);
+        if (cached != null) return cached;
+        if (analysing.compareAndSet(false, true)) {
+            analysis.execute(() -> {
+                try {
+                    JSONObject result = analyze(getReadableDatabase(), now, zone, limits, boundary);
+                    wellness.publish(generation, now, zone, limits, boundary, result);
+                } catch (RuntimeException | JSONException unavailable) {
+                    // Retry at the next snapshot without restamping old data.
+                } finally {
+                    analysing.set(false);
+                }
+            });
+        }
+        return null;
+    }
+
+    private JSONObject analyze(SQLiteDatabase db, long now, ZoneId zone, int[] limits,
+                               long boundary) throws JSONException {
+        LocalDate today = Instant.ofEpochSecond(now).atZone(zone).toLocalDate();
+        long lo = Math.max(today.minusDays(PixelWellness.LOOKBACK_DAYS)
+                .atStartOfDay(zone).toEpochSecond(), (boundary + 999) / 1000);
+        long hi = now / 300 * 300;
+        derived.trim(lo, hi);
+        TreeMap<Long, PixelWellness.Bin> bins = new TreeMap<>();
+        try (Cursor rows = db.rawQuery("SELECT t,observed,total,hrv,weight,pairs FROM blocks " +
+                "WHERE t>=? AND t<? ORDER BY t", args(lo, hi))) {
+            while (rows.moveToNext()) {
+                PixelWellness.Bin b = new PixelWellness.Bin(rows.getLong(0));
+                b.seconds = rows.getInt(1);
+                b.sum = rows.getInt(2);
+                b.pairs = rows.getInt(5);
+                if (!rows.isNull(3) && b.pairs >= PixelMetrics.MIN_PAIRS) b.hrv = rows.getDouble(3);
+                b.weight = rows.getInt(4);
+                bins.put(b.t, b);
+            }
+        }
+        if (hasCoverage) {
+            try (Cursor rows = db.rawQuery("SELECT t,motion,moving,paired FROM wellness_motion " +
+                    "WHERE t>=? AND t<?", args(lo, hi))) {
+                while (rows.moveToNext()) {
+                    PixelWellness.Bin b = bins.computeIfAbsent(rows.getLong(0), PixelWellness.Bin::new);
+                    b.motion = rows.getInt(1);
+                    b.moving = rows.getInt(2);
+                    b.paired = rows.getInt(3);
+                }
+            }
+        }
+        if (hasHistoryMotion) {
+            try (Cursor rows = db.rawQuery("SELECT t,motion,moving FROM wellness_history " +
+                    "WHERE t>=? AND t<?", args(lo, hi))) {
+                while (rows.moveToNext()) {
+                    PixelWellness.Bin b = bins.get(rows.getLong(0));
+                    if (b != null) b.preferHistoryMotion(rows.getInt(1), rows.getInt(2));
+                }
+            }
+        }
+        // Existing blocks use default weights. Recompute only missing or
+        // invalidated personalized weights in the visible and comparison weeks.
+        if (!Arrays.equals(limits, PixelMetrics.DEFAULT_ZONES)) {
+            long first = Math.max(lo, today.minusDays(PixelWellness.LOOKBACK_DAYS - 1)
+                    .atStartOfDay(zone).toEpochSecond());
+            derived.weights(bins.tailMap(first).values(), limits,
+                    (dirty, zones) -> readWeights(db, dirty, zones));
+        }
+        PixelWellness result = new PixelWellness(new ArrayList<>(bins.values()), zone, now,
+                b -> respiratory(db, b.t));
+        int baselineNights = result.days.get(result.days.size()-1).baselineNights;
+        Object stressVal = nullable(result.stress);
+        Object stressAtVal = result.stress == null ? JSONObject.NULL : result.stressAt;
+        return new JSONObject().put("asOf", now).put("zone", zone.getId())
+                .put("days", daysJson(result.days)).put("priorDays", daysJson(result.priorDays))
+                .put("baselineNights", baselineNights)
+                .put("stress", stressVal).put("stressAt", stressAtVal)
+                .put("stressSource", result.stress == null ? JSONObject.NULL :
+                        result.stressHistory ? "history" : "pixel")
+                .put("stressReason", result.stressReason).put("stressWindows", result.stressWindows)
+                .put("lastStress", result.lastStress == null ? JSONObject.NULL :
+                        new JSONObject().put("t", result.lastStressAt).put("v", result.lastStress)
+                                .put("source", result.lastStressHistory ? "history" : "pixel"));
+    }
+
+    private static JSONArray daysJson(List<PixelWellness.Day> days) throws JSONException {
+        JSONArray recent = new JSONArray();
+        for (PixelWellness.Day d : days) {
+            JSONArray episodes = new JSONArray();
+            for (PixelWellness.Episode e : d.episodes) {
+                episodes.put(new JSONObject().put("kind", e.kind).put("start", e.start)
+                        .put("end", e.end).put("restMin", e.restMin));
+            }
+            recent.put(new JSONObject().put("date", d.date.toString())
+                    .put("start", d.restMin == null ? JSONObject.NULL : d.start)
+                    .put("end", d.restMin == null ? JSONObject.NULL : d.end)
+                    .put("episodes", episodes).put("breakMin", d.breakMin)
+                    .put("confidence", d.confidence == null ? JSONObject.NULL : d.confidence)
+                    .put("restMin", nullable(d.restMin)).put("provisional", d.provisional)
+                    .put("motionMin", d.motionMin).put("rawMin", nullable(d.rawMin))
+                    .put("historyMotionMin", d.historyMotionMin)
+                    .put("rhr", nullable(d.rhr)).put("hrv", nullable(d.hrv))
+                    .put("resp", nullable(d.resp)).put("recovery", nullable(d.recovery))
+                    .put("eligible", d.eligible()).put("recoveryReason", d.recoveryReason())
+                    .put("baselineNights", d.baselineNights)
+                    .put("nextBaselineNights", d.nextBaselineNights)
+                    .put("hrvWindows", d.hrvWindows).put("respWindows", d.respWindows)
+                    .put("observedMin", d.observedMin).put("cardio", nullable(d.cardio)));
+        }
+        return recent;
+    }
+
+    // Both tables use an integer primary key. A batch of sparse repairs
+    // should visit at most 300 sample seconds per affected block.
+    private static void readWeights(SQLiteDatabase db, List<PixelWellness.Bin> dirty, int[] limits) {
+        long[] params = new long[5 + dirty.size()];
+        for (int i = 0; i < 5; i++) params[i] = limits[i];
+        StringBuilder placeholders = new StringBuilder();
+        for (int i = 0; i < dirty.size(); i++) {
+            params[i + 5] = dirty.get(i).t;
+            placeholders.append(i == 0 ? "?" : ",?");
+        }
+        String sql = "SELECT b.t, (SELECT SUM(CASE WHEN bpm<? THEN 0 " +
+                "WHEN bpm<? THEN 1 WHEN bpm<? THEN 2 WHEN bpm<? THEN 3 WHEN bpm<? THEN 5 " +
+                "ELSE 8 END) FROM samples WHERE sec>=b.t AND sec<b.t+300 AND bpm BETWEEN 30 AND 240) " +
+                "FROM blocks b WHERE b.t IN (" + placeholders + ") ORDER BY b.t";
+        try (Cursor rows = db.rawQuery(sql, args(params))) {
+            for (PixelWellness.Bin b : dirty) {
+                if (!rows.moveToNext() || rows.getLong(0) != b.t) {
+                    throw new IllegalStateException("Missing personalized zone samples");
+                }
+                b.weight = rows.isNull(1) ? -1 : rows.getInt(1);
+            }
+        }
+    }
+
+    private static Object nullable(Number value) { return value == null ? JSONObject.NULL : value; }
+
+    private Double respiratory(SQLiteDatabase db, long t) {
+        PixelWellness.Derived.Entry entry = derived.entry(t);
+        if (entry.rate != null) return entry.rate.isNaN() ? null : entry.rate;
+        PixelWellness.Breath[] breathing = new PixelWellness.Breath[PixelMetrics.SOURCES];
+        breathing[0] = new PixelWellness.Breath();
+        window(db, t, breathing);
+        Double rate = breathing[0].estimate();
+        entry.rate = rate == null ? Double.NaN : rate;
+        return rate;
+    }
+
+    private ZoneCache completedZones(SQLiteDatabase db, long midnight, long completedEnd,
+                                     long epoch, int[] activeThresholds) {
+        ZoneCache prev;
+        synchronized (snapshotCacheLock) { prev = zoneCache; }
+        if (prev != null && prev.midnight == midnight && prev.completedEnd == completedEnd
+                && prev.epoch == epoch && prev.limits == activeThresholds) {
+            return prev;
+        }
+        int[] zones;
+        int observed, active, weight;
+        long scanFrom;
+        if (prev != null && prev.midnight == midnight && prev.epoch == epoch
+                && prev.limits == activeThresholds && completedEnd > prev.completedEnd) {
+            zones = prev.zones.clone();
+            observed = prev.observed;
+            active = prev.active;
+            weight = prev.weight;
+            scanFrom = prev.completedEnd;
+        } else {
+            zones = new int[6];
+            observed = active = weight = 0;
+            scanFrom = midnight;
+        }
+        if (scanFrom < completedEnd) {
+            try (Cursor zRows = db.rawQuery(
+                    "SELECT bpm FROM samples WHERE sec>=? AND sec<? AND bpm BETWEEN 30 AND 240",
+                    args(scanFrom, completedEnd))) {
+                while (zRows.moveToNext()) {
+                    int bpm = zRows.getInt(0);
+                    int z = PixelMetrics.zone(bpm, activeThresholds);
+                    zones[z]++;
+                    observed++;
+                    if (z > 0) active++;
+                    weight += ZONE_WEIGHTS[z];
+                }
+            }
+        }
+        ZoneCache next = new ZoneCache(midnight, completedEnd, epoch, activeThresholds,
+                zones, observed, active, weight);
+        synchronized (snapshotCacheLock) { zoneCache = next; }
+        return next;
+    }
+
+    private static void scanTimelineSlice(SQLiteDatabase db, long lo, long hi, boolean inclusiveHi,
+                                          long step, int[] hist, int[] stats, JSONArray points) {
+        long lastBucket = -1;
+        PixelMetrics.PulseRange range = new PixelMetrics.PulseRange();
+        String op = inclusiveHi ? "<=" : "<";
+        try (Cursor rows = db.rawQuery(
+                "SELECT sec,bpm FROM samples WHERE sec>=? AND sec" + op + "? AND bpm BETWEEN 30 AND 240 ORDER BY sec",
+                args(lo, hi))) {
+            while (rows.moveToNext()) {
+                long sec = rows.getLong(0);
+                int bpm = rows.getInt(1);
+                stats[0]++;
+                hist[bpm]++;
+                if (bpm < stats[1]) stats[1] = bpm;
+                if (bpm > stats[2]) stats[2] = bpm;
+                long bucket = sec / step;
+                if (bucket != lastBucket) {
+                    if (lastBucket >= 0) appendRange(points, range);
+                    range.start(sec, bpm);
+                    lastBucket = bucket;
+                } else {
+                    range.add(sec, bpm);
+                }
+            }
+        }
+        if (lastBucket >= 0) appendRange(points, range);
+    }
+
+    private TimelineCache completedTimeline(SQLiteDatabase db, int span, long step,
+                                            long prefixStart, long prefixEnd, long epoch) {
+        TimelineCache prev;
+        synchronized (snapshotCacheLock) { prev = timelineCache; }
+        if (prev != null && prev.span == span && prev.step == step
+                && prev.prefixStart == prefixStart && prev.prefixEnd == prefixEnd
+                && prev.epoch == epoch) {
+            return prev;
+        }
+        int[] hist = new int[256];
+        int count = 0, low = 999, high = 0;
+        long[] times = new long[768];
+        int[] bpms = new int[768];
+        int outLen = 0;
+        long lastBucket = -1;
+        PixelMetrics.PulseRange range = new PixelMetrics.PulseRange();
+        try (Cursor rows = db.rawQuery(
+                "SELECT sec,bpm FROM samples WHERE sec>=? AND sec<? AND bpm BETWEEN 30 AND 240 ORDER BY sec",
+                args(prefixStart, prefixEnd))) {
+            while (rows.moveToNext()) {
+                long sec = rows.getLong(0);
+                int bpm = rows.getInt(1);
+                count++;
+                hist[bpm]++;
+                if (bpm < low) low = bpm;
+                if (bpm > high) high = bpm;
+                long bucket = sec / step;
+                if (bucket != lastBucket) {
+                    if (lastBucket >= 0) {
+                        if (outLen + 3 > times.length) {
+                            times = Arrays.copyOf(times, times.length * 2);
+                            bpms = Arrays.copyOf(bpms, bpms.length * 2);
+                        }
+                        if (range.highTime < range.lowTime) {
+                            times[outLen] = range.highTime; bpms[outLen++] = range.high;
+                        }
+                        times[outLen] = range.lowTime; bpms[outLen++] = range.low;
+                        if (range.highTime > range.lowTime) {
+                            times[outLen] = range.highTime; bpms[outLen++] = range.high;
+                        }
+                    }
+                    range.start(sec, bpm);
+                    lastBucket = bucket;
+                } else {
+                    range.add(sec, bpm);
+                }
+            }
+        }
+        if (lastBucket >= 0) {
+            if (outLen + 3 > times.length) {
+                times = Arrays.copyOf(times, times.length * 2);
+                bpms = Arrays.copyOf(bpms, bpms.length * 2);
+            }
+            if (range.highTime < range.lowTime) {
+                times[outLen] = range.highTime; bpms[outLen++] = range.high;
+            }
+            times[outLen] = range.lowTime; bpms[outLen++] = range.low;
+            if (range.highTime > range.lowTime) {
+                times[outLen] = range.highTime; bpms[outLen++] = range.high;
+            }
+        }
+        TimelineCache next = new TimelineCache(span, step, prefixStart, prefixEnd, epoch,
+                Arrays.copyOf(times, outLen), Arrays.copyOf(bpms, outLen), hist, count, low, high);
+        synchronized (snapshotCacheLock) { timelineCache = next; }
+        return next;
+    }
+
+    // Keep saved readings separate from the rolling five-minute estimate.
+    // Use measurement seconds, never the time a backfill was imported.
+    private static void putLastIntervals(SQLiteDatabase db, JSONObject out, long now, long since)
+            throws JSONException {
+        out.put("lastRR", JSONObject.NULL);
+        out.put("lastHRV", JSONObject.NULL);
+        // Android can materialize all matching rows on a cursor's first move.
+        // Seek backward in small pages only if legacy rows contain invalid RR.
+        long fromSec = Math.max(since, now - DAY), end = now;
+        search: while (end >= fromSec) {
+            try (Cursor rows = db.rawQuery("SELECT sec,rr," + RR_RANK + " FROM samples " +
+                    "WHERE sec BETWEEN ? AND ? AND length(rr)>0 ORDER BY sec DESC LIMIT 8",
+                    args(fromSec, end))) {
+                if (!rows.moveToFirst()) break;
+                do {
+                    end = rows.getLong(0) - 1;
+                    Double ms = PixelMetrics.lastRR(rows.getBlob(1));
+                    if (ms == null) continue;
+                    int source = rows.getInt(2);
+                    String from = source >= PixelMetrics.COMPACT ? "pixel" : source >= PixelMetrics.MAC ? "mac"
+                            : source == 1 ? "history" : "stored";
+                    out.put("lastRR", new JSONObject().put("t", rows.getLong(0))
+                            .put("v", Math.round(ms * 10) / 10.0).put("source", from));
+                    break search;
+                } while (rows.moveToNext());
+            }
+        }
+        try (Cursor row = db.rawQuery("SELECT t,hrv,pairs FROM blocks WHERE t BETWEEN ? AND ? " +
+                "AND hrv IS NOT NULL AND pairs>=? ORDER BY t DESC LIMIT 1",
+                args(Math.max(since, now - DAY - 300), now - 300, PixelMetrics.MIN_PAIRS))) {
+            if (row.moveToFirst()) {
+                out.put("lastHRV", new JSONObject().put("t", row.getLong(0) + 300)
+                        .put("v", Math.round(row.getDouble(1) * 10) / 10.0)
+                        .put("pairs", row.getInt(2)));
+            }
+        }
+    }
+
+    /** The offline chart only needs pulse. The rolling HRV window reads RR separately. */
+    String localSnapshot(int span, boolean includeChart) {
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            long now = System.currentTimeMillis() / 1000;
+            ZoneId zone = ZoneId.systemDefault();
+            long pages = scalar(db, "PRAGMA page_count") - scalar(db, "PRAGMA freelist_count");
+            long bytes = pages * scalar(db, "PRAGMA page_size");
+            long free = database.getUsableSpace();
+            boolean canPulse = free >= 512 * MIB;
+            boolean canRaw = bytes < 500 * MIB && free >= 2048 * MIB;
+            long midnight = Instant.ofEpochSecond(now).atZone(zone).toLocalDate()
+                    .atStartOfDay(zone).toEpochSecond();
+            PixelMetrics recent5m = window(db, now - 299);
+            PixelMetrics prior5m = window(db, now - 599);
+            String rolling = recent5m.window(prior5m);
+            long totalFrames = 0, ack = 0, verified = 0;
+            try (Cursor row = db.rawQuery("SELECT seq,ack,verified FROM state", null)) {
+                if (row.moveToFirst()) {
+                    totalFrames = row.getLong(0);
+                    ack = row.getLong(1);
+                    verified = row.getLong(2);
+                }
+            }
+            String localStatus = (bytes / MIB) + " MiB · " + (totalFrames - ack) + " unsent"
+                    + (verified == 0 ? " · Drive unverified" : " · Drive verified " + verified + "/" + totalFrames)
+                    + (canRaw ? "" : canPulse ? "\nStorage limit · high rate paused"
+                            : "\nLow disk space · recording paused");
+
+            // Incrementally cache today's completed 5m zone counts; scan only the current partial bin.
+            int[] activeThresholds = thresholds;
+            long epoch = wellness.pulseGeneration();
+            long completedEnd = Math.max(midnight, now / 300 * 300);
+            ZoneCache baseZones = completedZones(db, midnight, completedEnd, epoch, activeThresholds);
+            int[] zones = baseZones.zones.clone();
+            int observedToday = baseZones.observed;
+            int activeToday = baseZones.active;
+            int weightToday = baseZones.weight;
+            try (Cursor zRows = db.rawQuery(
+                    "SELECT bpm FROM samples WHERE sec>=? AND sec<=? AND bpm BETWEEN 30 AND 240",
+                    args(completedEnd, now))) {
+                while (zRows.moveToNext()) {
+                    int bpm = zRows.getInt(0);
+                    int z = PixelMetrics.zone(bpm, activeThresholds);
+                    zones[z]++;
+                    observedToday++;
+                    if (z > 0) activeToday++;
+                    weightToday += ZONE_WEIGHTS[z];
+                }
+            }
+            if (observedToday == 0) {
+                try (Cursor row = db.rawQuery("SELECT sum(observed),sum(active),sum(weight) " +
+                        "FROM blocks WHERE t>=? AND t<?", args(midnight, now + 1))) {
+                    if (row.moveToFirst()) {
+                        observedToday = row.getInt(0);
+                        activeToday = row.getInt(1);
+                        weightToday = row.getInt(2);
+                    }
+                }
+            }
+            String localMetrics = rolling + "\n" + PixelMetrics.day(
+                    observedToday, activeToday, weightToday, activeThresholds[0]);
+
+            // Collect local timeline only when needed, caching completed middle buckets.
+            long clampedSpan = Math.max(300, Math.min(span, 604800));
+            long start = now - clampedSpan;
+            JSONArray hrPts = new JSONArray();
+            int hrCount = 0, hrLow = 999, hrHigh = 0;
+            Double hrMedian = null;
+            if (includeChart) {
+                long step = Math.max(1, clampedSpan / 360);
+                int[] hrHist = new int[256];
+                int[] stats = {0, 999, 0};
+                long completedSlot = now / 300 * 300;
+                long prefixUnit = step <= 300 && 300 % step == 0 ? 300 : step;
+                long prefixStart = ((start + prefixUnit - 1) / prefixUnit) * prefixUnit;
+                long prefixEnd = (completedSlot / step) * step;
+                if (clampedSpan > 300 && prefixEnd > prefixStart) {
+                    if (start < prefixStart) {
+                        scanTimelineSlice(db, start, prefixStart, false, step, hrHist, stats, hrPts);
+                    }
+                    TimelineCache mid = completedTimeline(db, (int)clampedSpan, step,
+                            prefixStart, prefixEnd, epoch);
+                    stats[0] += mid.count;
+                    if (mid.count > 0) {
+                        if (mid.low < stats[1]) stats[1] = mid.low;
+                        if (mid.high > stats[2]) stats[2] = mid.high;
+                        for (int b = 30; b <= 240; b++) hrHist[b] += mid.hist[b];
+                        for (int i = 0; i < mid.times.length; i++) {
+                            hrPts.put(new JSONArray().put(mid.times[i]).put(mid.bpms[i]));
+                        }
+                    }
+                    scanTimelineSlice(db, prefixEnd, now, true, step, hrHist, stats, hrPts);
+                } else {
+                    scanTimelineSlice(db, start, now, true, step, hrHist, stats, hrPts);
+                }
+                hrCount = stats[0];
+                hrLow = stats[1];
+                hrHigh = stats[2];
+                hrMedian = PixelWellness.pulseMedian(hrHist, hrCount);
+            }
+            JSONObject out = new JSONObject();
+            out.put("now", now);
+            out.put("retention", PixelRetention.snapshot(db, now, drive));
+            out.put("start", start);
+            out.put("end", now);
+            out.put("span", span);
+            // Read independently of chart sampling. A later battery-only row
+            // must never hide a valid pulse or move its reading time forward.
+            out.put("lastPulse", JSONObject.NULL);
+            try (Cursor row = db.rawQuery("SELECT sec,bpm,(rank&3),localId,macId FROM samples " +
+                    "WHERE sec BETWEEN ? AND ? AND bpm BETWEEN 30 AND 240 " +
+                    "ORDER BY sec DESC LIMIT 1", args(cutoff / 1000, now))) {
+                if (row.moveToFirst()) {
+                    String from = row.getInt(2) >= 2 ? "pixel"
+                            : row.getLong(3) > 0 && row.getLong(4) == 0 ? "history" : "mac";
+                    out.put("lastPulse", new JSONObject().put("t", row.getLong(0))
+                            .put("bpm", row.getInt(1)).put("source", from));
+                }
+            }
+            out.put("summaryText", localMetrics + "\n" + localStatus + syncMessage + drive.status() + warning + lost);
+            out.put("hr5m", recent5m.seconds > 0 ? Math.round((double)recent5m.sum / recent5m.seconds) : JSONObject.NULL);
+            out.put("hr5mDelta", recent5m.seconds >= 60 && prior5m.seconds >= 60
+                    ? Math.round((double)recent5m.sum / recent5m.seconds - (double)prior5m.sum / prior5m.seconds)
+                    : JSONObject.NULL);
+            out.put("hrv5m", recent5m.hrv() != null ? Math.round(recent5m.hrv() * 10.0) / 10.0 : JSONObject.NULL);
+            out.put("pairs5m", recent5m.pairs);
+            out.put("minPairs5m", PixelMetrics.MIN_PAIRS);
+            putLastIntervals(db, out, now, (cutoff + 999) / 1000);
+            out.put("observedMin", observedToday / 60);
+            out.put("activeMin", activeToday / 60);
+            out.put("cardio", observedToday >= 60
+                    ? Math.round(1000.0 * (1.0 - Math.exp(-weightToday / 7200.0))) / 10.0
+                    : JSONObject.NULL);
+            JSONArray zArr = new JSONArray();
+            for (int z : zones) zArr.put(z);
+            out.put("zones", zArr);
+            JSONArray thArr = new JSONArray();
+            for (int t : activeThresholds) thArr.put(t);
+            out.put("thresholds", thArr);
+            out.put("dbMiB", Math.round((bytes / (double)MIB) * 10.0) / 10.0);
+            out.put("unsent", Math.max(0, totalFrames - ack));
+            out.put("verified", verified);
+            out.put("totalFrames", totalFrames);
+            out.put("driveStatus", drive.status().trim());
+            out.put("syncMessage", syncMessage.trim());
+            out.put("historyStatus", historyMessage);
+            out.put("warning", (warning + lost).trim());
+            JSONObject hrObj = new JSONObject();
+            hrObj.put("n", hrCount);
+            hrObj.put("points", hrPts);
+            if (hrCount > 0) {
+                hrObj.put("low", hrLow);
+                hrObj.put("high", hrHigh);
+                hrObj.put("median", hrMedian);
+            }
+            if (includeChart) out.put("hr", hrObj);
+            out.put("wellness", wellness(now));
+            metrics = localMetrics;
+            return out.toString();
+        } catch (RuntimeException | JSONException unavailable) {
+            return null;
+        }
     }
 
     private void refresh(long delay) {
@@ -340,15 +1476,8 @@ final class PixelStore extends SQLiteOpenHelper {
                 long free = database.getUsableSpace();
                 pulseAllowed = free >= 512 * MIB;
                 rawAllowed = bytes < 500 * MIB && free >= 2048 * MIB;
-                long end = System.currentTimeMillis() / 1000 + 1;
-                long midnight = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toEpochSecond();
-                String rolling = window(db, end - 300).window(window(db, end - 600));
-                try (Cursor row = db.rawQuery("SELECT sum(observed),sum(active),sum(weight) " +
-                        "FROM blocks WHERE t>=? AND t<?", args(midnight, end))) {
-                    row.moveToFirst();
-                    metrics = rolling + "\n" + PixelMetrics.day(
-                            row.getInt(0), row.getInt(1), row.getInt(2));
-                }
+                // Rolling RR/HR is computed by the visible snapshot worker.
+                // Storage admission on the recorder queue needs only counters.
                 try (Cursor row = db.rawQuery("SELECT seq,ack,verified,since FROM state", null)) {
                     row.moveToFirst();
                     cutoff = row.getLong(3);

@@ -4,6 +4,7 @@ Use the Mac's configured Drive identity. Never persist credentials, follow
 redirects, modify existing objects, or log bearer tokens or upload URLs.
 """
 import configparser
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -29,6 +30,10 @@ UPLOAD = '/upload/drive/v3/files'
 
 class DriveError(OSError):
     """Sanitized failure. Never include request URLs or response bodies."""
+
+
+class DriveRateLimit(DriveError):
+    """Request quota exhausted after backoff."""
 
 
 def _rclone(*args):
@@ -74,7 +79,8 @@ def _throttled(status, raw):
     if status == 429 or 500 <= status <= 599:
         return True
     if status == 403:
-        return any(mark in raw for mark in (b'rateLimitExceeded', b'userRateLimitExceeded'))
+        return any(mark in raw for mark in (
+            b'rateLimitExceeded', b'userRateLimitExceeded', b'RATE_LIMIT_EXCEEDED'))
     return False
 
 
@@ -102,6 +108,20 @@ def _session(url):
     raise DriveError('Unexpected Drive upload endpoint')
 
 
+@contextmanager
+def background_session(root):
+    """Share a transport for consecutive GETs on a single vault worker."""
+    drive = Drive(root)
+    drive._reuse_reads = True
+    try:
+        yield drive
+    finally:
+        conn = getattr(drive, '_idle', None)
+        if conn is not None:
+            conn.close()
+            drive._idle = None
+
+
 class Drive:
     """One local vault, bound to three private Drive folders by ID."""
 
@@ -111,6 +131,9 @@ class Drive:
         self._bearer = None
         self._started = 0
         self._folders = None
+        self._listed = {}
+        self._idle = None
+        self._reuse_reads = False
 
     def _request(self, method, path, body=None, *, auth=True, headers=None):
         headers = dict(headers or {})
@@ -124,17 +147,36 @@ class Drive:
                     self._bearer = _token()
                     self._started = time.monotonic()
                 headers['Authorization'] = 'Bearer ' + self._bearer
-            conn = http.client.HTTPSConnection(HOST, timeout=90)
+            # Never risk an ambiguous write on a stale pooled socket.
+            reuse = self._reuse_reads and auth and method == 'GET'
+            conn = self._idle if reuse else None
+            if conn is None:
+                conn = http.client.HTTPSConnection(HOST, timeout=90)
+            if reuse:
+                self._idle = None
+            keep = False
             try:
                 conn.request(method, path, body=body, headers=headers)
                 response = conn.getresponse()
                 status = response.status
                 location = response.getheader('Location')
+                retry_after = response.getheader('Retry-After')
                 raw = response.read()
-            except (OSError, ValueError, http.client.HTTPException):
+                keep = reuse and status == 200 and not response.will_close
+            except (OSError, http.client.HTTPException):
+                # Retry a lost read from byte zero. An interrupted write may
+                # already have succeeded, so never replay it on socket errors.
+                if method == 'GET' and attempt < 2:
+                    time.sleep(2**attempt + random.random())
+                    continue
+                raise DriveError('Drive connection interrupted') from None
+            except ValueError:
                 raise DriveError('Drive connection interrupted') from None
             finally:
-                conn.close()
+                if keep:
+                    self._idle = conn
+                else:
+                    conn.close()
             if status in (200, 201):
                 return raw, location
             if status == 401 and auth and not refreshed:
@@ -142,8 +184,19 @@ class Drive:
                 refreshed = True
                 continue
             if attempt < 5 and _throttled(status, raw):
-                time.sleep(2**attempt + random.random())
+                # Spread quota retries across a full minute. A longer
+                # server hold is left to the next scheduled archive job.
+                delay = (2 if status in (403, 429) else 1) * 2**attempt
+                if isinstance(retry_after, str) and re.fullmatch(r'[0-9]{1,9}', retry_after):
+                    delay = max(delay, int(retry_after))
+                if delay > 120:
+                    if status not in (403, 429):
+                        raise DriveError('Drive service temporarily unavailable')
+                    raise DriveRateLimit('Drive requested a longer hold')
+                time.sleep(delay + random.random())
                 continue
+            if status in (403, 429) and _throttled(status, raw):
+                raise DriveRateLimit('Drive request rate limited')
             raise DriveError(f'Drive request failed (HTTP {status})')
         raise DriveError('Drive retry budget exhausted')
 
@@ -158,10 +211,13 @@ class Drive:
             raise DriveError('Expected a private owner-only Drive item')
         _safe_id(item.get('id'))
 
-    def _list(self, parent, name=None):
+    def _list(self, parent, name=None, *, slot_names=()):
         query = f"'{_safe_id(parent)}' in parents and trashed=false"
         if name is not None:
             query += " and name='" + name.replace('\\', '\\\\').replace("'", "\\'") + "'"
+        if slot_names:
+            terms = (f"name='{_safe_name(label)}'" for label in slot_names)
+            query += " and (" + " or ".join(terms) + ")"
         params = dict(q=query, spaces='drive', corpora='user', pageSize=1000,
                       fields=f'nextPageToken,incompleteSearch,files({FIELDS})')
         items = []
@@ -173,7 +229,8 @@ class Drive:
             for item in batch['files']:
                 self._validate(item, parent)
                 label = item.get('name')
-                if not isinstance(label, str) or label in names or (name and name != label):
+                if (not isinstance(label, str) or label in names or (name and name != label)
+                        or (slot_names and label not in slot_names)):
                     raise DriveError('Ambiguous Drive names')
                 names.add(label)
                 items.append(item)
@@ -237,6 +294,7 @@ class Drive:
 
     def check(self):
         self._folders = None
+        self._listed.clear()
         if self.path.is_symlink() or self.path.stat().st_mode & 0o077:
             raise DriveError('Invalid private Drive binding')
         saved = _json(self.path.read_bytes())
@@ -255,25 +313,37 @@ class Drive:
         return self._folders[folder]['id']
 
     def files(self, folder):
-        return self._list(self._parent(folder))
+        parent = self._parent(folder)
+        self._listed.pop(parent, None)
+        entries = self._list(parent)
+        self._listed[parent] = {item['name']: (item['id'], item.get('sha256Checksum'))
+                                for item in entries}
+        return entries
 
     def slot(self, folder, name):
         parent = self._parent(folder)
         if self._list(parent, _safe_name(name)):
             raise DriveError('Archive name already used')
+        return self._start_slot(parent, name)
+
+    def pixel_slots(self, names):
+        """Check the whole group now. Start each upload only when consumed."""
+        names = tuple(names)
+        if (not 1 <= len(names) <= 12
+                or any(not re.fullmatch(r'[a-f0-9]{32}[.]slp', _safe_name(name)) for name in names)
+                or len(set(names)) != len(names)):
+            raise DriveError('Invalid Pixel upload names')
+        parent = self._parent('Pixel')
+        if self._list(parent, slot_names=names):
+            raise DriveError('Archive name already used')
+        return (self._start_slot(parent, name) for name in names)
+
+    def _start_slot(self, parent, name):
         path = UPLOAD + '?' + urlencode(dict(uploadType='resumable', fields=FIELDS))
         meta = dict(name=name, mimeType=BINARY, parents=[parent])
         _, location = self._request('POST', path, meta, headers={'X-Upload-Content-Type': BINARY})
         _session(location)
         return location
-
-    def _upload(self, folder, name, data):
-        path = _session(self.slot(folder, name))
-        result = self._request('PUT', path, data, auth=False, headers={'Content-Type': BINARY})[0]
-        item = _json(result)
-        self._validate(item, self._parent(folder))
-        self._verify(item, name, data)
-        return item
 
     @staticmethod
     def _verify(item, name, data):
@@ -283,14 +353,38 @@ class Drive:
             raise DriveError('Drive file did not verify')
 
     def put(self, folder, name, data):
-        existing = self._list(self._parent(folder), _safe_name(name))
+        parent = self._parent(folder)
+        existing = self._list(parent, _safe_name(name))
         if existing:
             self._verify(existing[0], name, data)
             return
-        self._upload(folder, name, data)
+        path = _session(self._start_slot(parent, name))
+        result = self._request('PUT', path, data, auth=False, headers={'Content-Type': BINARY})[0]
+        item = _json(result)
+        self._validate(item, parent)
+        self._verify(item, name, data)
+        # A readback still checks the current parent, privacy, name, digest
+        # and downloaded bytes. The upload already identified the object.
+        self._listed.setdefault(parent, {})[name] = (item['id'], item['sha256Checksum'])
 
     def get(self, folder, name):
-        return self._download(self._parent(folder), name)
+        parent = self._parent(folder)
+        known = self._listed.get(parent, {}).get(_safe_name(name))
+        if known is None:
+            return self._download(parent, name)
+        # A complete, duplicate-checked inventory already resolved the name.
+        # Read current metadata by ID so every segment gets a fresh ownership
+        # check without repeating a folder search for each cleanup candidate.
+        identifier, checksum = known
+        path = FILES + '/' + _safe_id(identifier)
+        item = self._read(path, fields=FIELDS)
+        self._validate(item, parent)
+        if (item['id'] != identifier or item.get('name') != name
+                or item.get('mimeType') != BINARY or item.get('sha256Checksum') != checksum):
+            raise DriveError('Archive changed after inventory')
+        body = self._request('GET', path + '?alt=media')[0]
+        self._verify(item, name, body)
+        return body
 
     def _download(self, parent, name):
         items = self._list(parent, _safe_name(name))

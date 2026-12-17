@@ -11,12 +11,24 @@ NOTIFY = (RESPONSE, EVENT, DATA)
 CONTROL = {7: b'\0', 11: b'\0', 34: b'\0', 26: b'\0', 35: b'\0', 22: b'\0', 3: b'\1', 63: b'\1'}
 
 
+def _build_crc8_table():
+    table = []
+    for i in range(256):
+        v = i
+        for _ in range(8):
+            v = ((v << 1) ^ (7 if v & 128 else 0)) & 255
+        table.append(v)
+    return tuple(table)
+
+
+_CRC8 = _build_crc8_table()
+
+
 def crc8(data):
     value = 0
+    table = _CRC8
     for byte in data:
-        value ^= byte
-        for _ in range(8):
-            value = ((value << 1) ^ (7 if value & 128 else 0)) & 255
+        value = table[value ^ byte]
     return value
 
 
@@ -48,28 +60,36 @@ class Stream:
     def feed(self, chunk):
         self.buf.extend(chunk)
         frames = []
-        while len(self.buf) >= 4:
-            n = int.from_bytes(self.buf[1:3], 'little')
-            if self.buf[0] != 170 or not 7 <= n <= 8192 or crc8(self.buf[1:3]) != self.buf[3]:
-                self.errors += 1
-                del self.buf[0]
+        buf = self.buf
+        table = _CRC8
+        while len(buf) >= 4:
+            if buf[0] != 170:
+                pos = buf.find(170, 1)
+                skip = len(buf) if pos < 0 else pos
+                self.errors += skip
+                del buf[:skip]
                 continue
-            if len(self.buf) < n + 4:
+            n = buf[1] | (buf[2] << 8)
+            if not 7 <= n <= 8192 or table[table[buf[1]] ^ buf[2]] != buf[3]:
+                self.errors += 1
+                del buf[0]
+                continue
+            if len(buf) < n + 4:
                 break
-            b = bytes(self.buf[:n + 4])
-            del self.buf[:n + 4]
+            b = bytes(buf[:n + 4])
+            del buf[:n + 4]
             if zlib.crc32(b[4:n]) != int.from_bytes(b[n:], 'little'):
                 self.errors += 1
                 continue
             # 41.17.4.0 sends 7 x 244 + 228 bytes for both R10 and R11.
             # Only discard the observed trailer after both CRCs succeed.
-            if (len(chunk) == 228 and len(b) + len(self.buf) == 1936
+            if (len(chunk) == 228 and len(b) + len(buf) == 1936
                     and (b[4:6], len(b)) in ((bytes([43,10]),1928),(bytes([43,11]),1932))
-                    and not (self.buf[0] == 170
-                             and 7 <= int.from_bytes(self.buf[1:3], 'little') <= 8192
-                             and crc8(self.buf[1:3]) == self.buf[3])):
-                self.tail_bytes += len(self.buf)
-                self.buf.clear()
+                    and not (buf[0] == 170
+                             and 7 <= (buf[1] | (buf[2] << 8)) <= 8192
+                             and table[table[buf[1]] ^ buf[2]] == buf[3])):
+                self.tail_bytes += len(buf)
+                buf.clear()
             frames.append(b)
         return frames
 
@@ -81,7 +101,7 @@ def get_rr(b, pos, cap=4):
     return [v for v in struct.unpack_from(f'<{n}H', b, pos+1) if v]
 
 
-def metrics(channel, b):
+def metrics(channel, b, *, wave=True):
     """Return kind, optional sensor epoch, numeric series and optional waveform."""
     if channel == HR:
         s = parse_hr(b)
@@ -129,39 +149,55 @@ def metrics(channel, b):
             if version == 11 and b[19] == 4 and b[1294:1296] == bytes([2,200]):
                 # The two fixed blocks can be active independently. Only
                 # 50-sample blocks have a verified layout on 41.17.4.0.
-                wave = {}
+                waves = {}
                 for names, start, count in (('AB', 42, b[18]), ('CD', 1317, b[1293])):
                     for i, name in enumerate(names):
-                        samples = (list(struct.unpack_from('<50i', b, start + i*200))
-                                   if count == 50 else [])
-                        wave[name] = samples
-                        if samples:
-                            values['span_' + name] = max(samples)-min(samples)
-                if wave['A']:
+                        if count == 50:
+                            raw_samples = struct.unpack_from('<50i', b, start + i*200)
+                            values['span_' + name] = max(raw_samples) - min(raw_samples)
+                            if wave:
+                                waves[name] = list(raw_samples)
+                        elif wave:
+                            waves[name] = []
+                if 'span_A' in values:
                     values['ppg_span'] = values['span_A']
-                wave['ppg'] = wave['A']
-                return 'optical', None, values, wave
+                if wave:
+                    waves['ppg'] = waves['A']
+                return 'optical', None, values, waves
             # One candidate lane. Retain the unresolved byte of each 4-byte stride.
             pos=range(42,42+419*4,4)
             pp=[int.from_bytes(b[i:i+3],'little',signed=True) for i in pos]
-            aux=[b[i+3] for i in pos]
             values['ppg_span']=max(pp)-min(pp)
+            if not wave:
+                return 'optical', None, values, {}
+            aux=[b[i+3] for i in pos]
             return 'optical', None, values, {'ppg':pp, 'aux':aux}
-        wave = {}
-        if version == 10 and b[1496:1498] == bytes([50,4]):
-            wave['aux_1'] = list(struct.unpack_from('<50i', b, 1520))
-            wave['aux_2'] = list(struct.unpack_from('<50i', b, 1720))
+        waves = {}
+        if wave and version == 10 and b[1496:1498] == bytes([50,4]):
+            waves['aux_1'] = list(struct.unpack_from('<50i', b, 1520))
+            waves['aux_2'] = list(struct.unpack_from('<50i', b, 1720))
         if b[22]<=4:
             values['hr']=b[21] or None
             values['rr']=get_rr(b,22)
         else:
             values['invalid_pulse_header']=1
+        gyro_sq = [0.0] * 100
         for key, offset in zip(('ax','ay','az','wx','wy','wz'), (89,289,489,692,892,1092)):
             scale = 1 / 4096 if key[0] == 'a' else 2000 / 32768
-            wave[key+'_counts']=list(struct.unpack_from('<100h', b, offset))
-            wave[key] = [round(x*scale, 7) for x in wave[key+'_counts']]
-            values[key] = round(sum(wave[key])/100, 5)
-        return 'motion', None, values, wave
+            counts = struct.unpack_from('<100h', b, offset)
+            if wave:
+                scaled = [round(x*scale, 7) for x in counts]
+                waves[key+'_counts'] = list(counts)
+                waves[key] = scaled
+                values[key] = round(sum(scaled)/100, 5)
+            else:
+                values[key] = round(sum(counts) * scale / 100, 5)
+            if key[0] == 'w':
+                s2 = scale * scale
+                for i, c in enumerate(counts):
+                    gyro_sq[i] += c * c * s2
+        values['w_rms'] = round(math.sqrt(sum(gyro_sq) / 100), 3)
+        return 'motion', None, values, waves
     if typ == 49:
         return 'marker', None, {'marker': op}, {}
     if typ == 48:

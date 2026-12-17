@@ -101,7 +101,7 @@ def command():
 
 def login_spec():
     return dict(Label=LABEL,ProgramArguments=command(),RunAtLoad=True,KeepAlive={'SuccessfulExit':False},
-                WorkingDirectory=str(BASE),ThrottleInterval=90,ProcessType='Background',
+                WorkingDirectory=str(BASE),ThrottleInterval=90,ProcessType='Standard',
                 StandardErrorPath=str(BASE/'errors.log'))
 
 def unregister():

@@ -13,6 +13,7 @@ import archive
 import continuous
 import lab
 import live
+import logbook
 import monitor
 import patterns
 import protocol as p
@@ -39,6 +40,12 @@ class Live(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.tmp.cleanup()
+
+    def test_monitor_uses_saved_zone_thresholds(self):
+        logbook.edit(self.db, dict(key='settings', rev=0, value={'zone1': 90}))
+        data = lab.api(self.db, '/api/monitor', {}, {})
+        self.assertEqual(data['thresholds'], [90, 120, 140, 160, 180])
+        self.assertEqual(data['thresholds'], lab.api(self.db, '/api/coach', {}, {})['thresholds'])
 
     def test_power(self):
         self.r.persist(p.EVENT, power(19.2, charging=1), 100)

@@ -13,17 +13,23 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPOutputStream;
 
@@ -41,12 +47,18 @@ final class DriveBackup {
     private static final int MAX_ROWS = 8192;
     private static final int INITIAL_ROWS = 512;
     private static final long INTERVAL = 15 * 60;
+    private static final int MAX_PLAIN = 24 * 1024 * 1024;
+    private static final int MAX_COMPRESSED = 4 * 1024 * 1024;
+    private static final int MAX_EXPIRED_RETRIES = 3;
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final PixelStore store;
     private final ConnectivityManager network;
     private volatile String status = "";
     private volatile String lastGrant = "";
-    private long retryAt;
+    private final Retry retry = new Retry();
+    private int failures;
+    // Immutable snapshots for diagnostics only. No response text or upload URL.
+    private volatile long[] outcome = {0, 0, 0};
 
     DriveBackup(PixelStore store, Context context) {
         this.store = store;
@@ -63,6 +75,15 @@ final class DriveBackup {
     }
 
     String status() { return status; }
+
+    long retryAt() { return retry.at; }
+
+    long[] report(long[] counters) {
+        long[] result = Arrays.copyOf(counters, 9);
+        System.arraycopy(outcome, 0, result, 5, 3);
+        result[8] = retryAt();
+        return result;
+    }
 
     private static long now() { return System.currentTimeMillis() / 1000; }
 
@@ -132,8 +153,42 @@ final class DriveBackup {
                 && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
+    // Only the single upload worker changes the timer. Periodic ticks and
+    // fresh grants cannot consume another link while a retry is outstanding.
+    static final class Retry {
+        volatile long at;
+        void schedule(ScheduledExecutorService worker, long delay, Runnable task) {
+            if (at != 0) return;
+            at = now() + delay;
+            worker.schedule(() -> {
+                at = 0;
+                task.run();
+            }, delay, TimeUnit.SECONDS);
+        }
+    }
+
+    private void retry(Reason reason, int code, long after) {
+        long wait = Math.max(after, delay(reason, failures++));
+        if (wait < INTERVAL) wait += ThreadLocalRandom.current().nextInt(8);
+        outcome = new long[]{now(), code, reason.id};
+        status = "\n" + reason.label + (code == 0 ? "" : " · HTTP " + code);
+        retry.schedule(worker, wait, () -> upload(1));
+    }
+
+    static long delay(Reason reason, int failures) {
+        if (reason == Reason.ACCESS || reason == Reason.STORAGE || reason == Reason.DAILY)
+            return 3600;
+        if (reason == Reason.LOCAL) return INTERVAL;
+        long first = reason == Reason.REJECTED ? 120 : 30;
+        return Math.min(INTERVAL, first << Math.min(failures, 5));
+    }
+
     private void upload(int minimum) {
-        if (now() < retryAt) return;
+        if (retry.at == 0) upload(minimum, 0);
+    }
+
+    private void upload(int minimum, int expired) {
+        if (retry.at != 0) return;
         try {
             SQLiteDatabase db = store.getWritableDatabase();
             String slot, target;
@@ -141,7 +196,8 @@ final class DriveBackup {
             long after, expiry;
             try (Cursor row = db.rawQuery("SELECT id,url,secret,uploaded,expires FROM " +
                     "drive_slots,drive_progress WHERE url IS NOT NULL AND expires>? " +
-                    "ORDER BY expires,drive_slots.rowid LIMIT 1", new String[]{Long.toString(now() + 60)})) {
+                    "ORDER BY expires DESC,drive_slots.rowid DESC LIMIT 1",
+                    new String[]{Long.toString(now() + 60)})) {
                 if (!row.moveToFirst()) {
                     status = "\nDrive · waiting for Mac upload slots";
                     return;
@@ -160,26 +216,45 @@ final class DriveBackup {
                 }
             }
             if (!online()) {
-                status = "\nDrive offline · retry in 15 min";
+                retry(Reason.OFFLINE, 0, 0);
                 return;
             }
             status = "\nDrive · encrypting local frames";
             Chunk chunk = seal(store.source(), key, after, store::cloudBatch);
-            if (chunk.count == 0 || expiry <= now() || !online()) {
-                status = "\nDrive · waiting for connection or upload slots";
+            if (chunk.count == 0) return;
+            if (expiry <= now() || !online()) {
+                retry(expiry <= now() ? Reason.EXPIRED : Reason.OFFLINE, 0, 0);
                 return;
             }
             // Spend once *before* opening the socket. On a lost response the
             // original frames are sent to a different slot on the next attempt.
             db.execSQL("UPDATE drive_slots SET secret=NULL,url=NULL WHERE id=?", new Object[]{slot});
             status = "\nDrive · uploading encrypted frames";
-            send(target, chunk.body);
-            db.execSQL("UPDATE drive_progress SET uploaded=?", new Object[]{chunk.through});
-            status = "\nDrive uploaded · awaiting Mac restore check";
-            if (chunk.count == MAX_ROWS) worker.execute(() -> upload(INITIAL_ROWS));
+            int code = send(target, chunk.body);
+            db.beginTransactionNonExclusive();
+            try {
+                db.execSQL("UPDATE drive_progress SET uploaded=?", new Object[]{chunk.through});
+                db.execSQL("UPDATE retention_state SET uploadedAt=?", new Object[]{now()});
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+            failures = 0;
+            outcome = new long[]{now(), code, Reason.SUCCESS.id};
+            status = "\nUpload confirmed by Drive";
+            if (chunk.more) worker.schedule(() -> upload(1), 3, TimeUnit.SECONDS);
+        } catch (ExpiredSession stale) {
+            // Stale session URLs can outlive their usable server-side lifetime.
+            // Retry a different unused URL without advancing the frame cursor.
+            if (expired < MAX_EXPIRED_RETRIES) {
+                status = "\nDrive link expired · trying another";
+                worker.execute(() -> upload(minimum, expired + 1));
+            } else {
+                retry(Reason.EXPIRED, stale.code, 60);
+            }
+        } catch (UploadFailure failure) {
+            retry(failure.reason, failure.code, failure.after);
         } catch (IOException | GeneralSecurityException | JSONException | RuntimeException error) {
-            retryAt = now() + INTERVAL;
-            status = "\nDrive will retry · local frames retained";
+            retry(error instanceof IOException || error instanceof JSONException ?
+                    Reason.CONNECTION : Reason.LOCAL, 0, 0);
         }
     }
 
@@ -191,10 +266,12 @@ final class DriveBackup {
         final byte[] body;
         final long through;
         final int count;
-        Chunk(byte[] body, long through, int count) {
+        final boolean more;
+        Chunk(byte[] body, long through, int count, boolean more) {
             this.body = body;
             this.through = through;
             this.count = count;
+            this.more = more;
         }
     }
 
@@ -220,16 +297,24 @@ final class DriveBackup {
         if (!source.matches("[0-9a-f]{32}") || key.length != 32) throw new IllegalArgumentException();
         Compressed payload = new Compressed();
         long last = after;
-        int count = 0;
+        int count = 0, plain = 0;
+        boolean more = false;
         try (GZIPOutputStream zip = new GZIPOutputStream(payload, 16384)) {
             zip.write(("{\"v\":1,\"source\":\"" + source + "\",\"rows\":[")
                     .getBytes(StandardCharsets.UTF_8));
             chunk: while (count < MAX_ROWS) {
                 List<PixelSync.Frame> rows = page.read(PixelSync.LIMIT, last);
                 for (PixelSync.Frame row : rows) {
-                    if (row.seq <= last || (count != 0 && row.seq != last + 1)) break chunk;
+                    if (row.seq <= last) throw new IllegalArgumentException();
+                    byte[] encoded = row.json().getBytes(StandardCharsets.UTF_8);
+                    if (count != 0 && (row.seq != last + 1 || plain + encoded.length > MAX_PLAIN
+                            || payload.size() >= MAX_COMPRESSED)) {
+                        more = true;
+                        break chunk;
+                    }
                     if (count != 0) zip.write(',');
-                    zip.write(row.json().getBytes(StandardCharsets.UTF_8));
+                    zip.write(encoded);
+                    plain += encoded.length + 1;
                     count++;
                     last = row.seq;
                     if (count == MAX_ROWS) break chunk;
@@ -239,7 +324,8 @@ final class DriveBackup {
             zip.write(']');
             zip.write('}');
         }
-        return new Chunk(count == 0 ? new byte[0] : payload.encrypt(source, key), last, count);
+        return new Chunk(count == 0 ? new byte[0] : payload.encrypt(source, key), last, count,
+                more || count == MAX_ROWS);
     }
 
     static URI checkUrl(String value) {
@@ -274,15 +360,98 @@ final class DriveBackup {
         }
     }
 
+    // Stable numeric codes on the authenticated diagnostic channel. The server
+    // may include account information in its message. Never render or log it.
+    enum Reason {
+        SUCCESS(1, "Receipt verified"),
+        RATE(2, "Drive rate limit"),
+        STORAGE(3, "Drive storage full"),
+        ACCESS(4, "Drive permission denied"),
+        DAILY(5, "Drive daily limit"),
+        REJECTED(6, "Drive rejected the upload"),
+        SERVICE(7, "Drive temporarily unavailable"),
+        EXPIRED(8, "Upload links expired"),
+        OFFLINE(9, "Phone offline"),
+        CONNECTION(10, "Connection or receipt unavailable"),
+        LOCAL(11, "Local encryption or storage failed");
+
+        final int id;
+        final String label;
+        Reason(int id, String label) { this.id = id; this.label = label; }
+    }
+
+    static Reason classify(int code, String body) {
+        if (code == 429) return Reason.RATE;
+        if (code >= 500) return Reason.SERVICE;
+        if (code == 401) return Reason.ACCESS;
+        if (code != 403 || body == null || body.length() > 8192) return Reason.REJECTED;
+        try {
+            JSONObject error = new JSONObject(body).getJSONObject("error");
+            for (String field : new String[]{"errors", "details"}) {
+                JSONArray errors = error.optJSONArray(field);
+                if (errors == null) continue;
+                for (int i = 0; i < errors.length(); i++) {
+                    JSONObject item = errors.optJSONObject(i);
+                    if (item == null) continue;
+                    switch (item.optString("reason")) {
+                        case "rateLimitExceeded": case "userRateLimitExceeded":
+                        case "RATE_LIMIT_EXCEEDED": return Reason.RATE;
+                        case "storageQuotaExceeded": return Reason.STORAGE;
+                        case "dailyLimitExceeded": return Reason.DAILY;
+                        case "insufficientFilePermissions": case "insufficientPermissions":
+                        case "appNotAuthorizedToFile": case "domainPolicy":
+                        case "accessNotConfigured": case "forbidden": return Reason.ACCESS;
+                    }
+                }
+            }
+        } catch (JSONException ignored) { }
+        return Reason.REJECTED;
+    }
+
+    static long retryAfter(String header, long current) {
+        if (header == null || header.length() > 64) return 0;
+        if (header.matches("[0-9]{1,10}")) return Math.min(86400, Long.parseLong(header));
+        try {
+            long seconds = ZonedDateTime.parse(header,
+                    DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond() - current;
+            return Math.min(86400, Math.max(0, seconds));
+        } catch (DateTimeParseException invalid) { return 0; }
+    }
+
+    static final class ExpiredSession extends IOException {
+        final int code;
+        ExpiredSession(int code) { this.code = code; }
+    }
+
+    static final class UploadFailure extends IOException {
+        final int code;
+        final Reason reason;
+        final long after;
+        UploadFailure(int status, String body, String header) {
+            code = status >= 100 && status <= 599 ? status : 0;
+            reason = classify(code, body);
+            after = retryAfter(header, now());
+        }
+    }
+
+    static void checkStatus(int status, String body, String header) throws IOException {
+        if (status == 404 || status == 410) throw new ExpiredSession(status);
+        if (status != 200 && status != 201) throw new UploadFailure(status, body, header);
+    }
+
     static void verify(byte[] payload, int status, String body) throws JSONException, IOException {
-        if ((status != 200 && status != 201)
-                || !hash(payload).equalsIgnoreCase(new JSONObject(body).getString("sha256Checksum"))) {
+        checkStatus(status, body, null);
+        if (!hash(payload).equalsIgnoreCase(new JSONObject(body).getString("sha256Checksum"))) {
             throw new IOException("Upload receipt unavailable");
         }
     }
 
-    private static void send(String target, byte[] payload) throws IOException, JSONException {
+    static int send(String target, byte[] payload) throws IOException, JSONException {
         HttpsURLConnection http = (HttpsURLConnection)checkUrl(target).toURL().openConnection();
+        return send(http, payload);
+    }
+
+    static int send(HttpsURLConnection http, byte[] payload) throws IOException, JSONException {
         try {
             http.setInstanceFollowRedirects(false);
             http.setUseCaches(false);
@@ -293,9 +462,22 @@ final class DriveBackup {
             http.setRequestProperty("Content-Type", "application/octet-stream");
             http.setFixedLengthStreamingMode(payload.length);
             try (OutputStream out = http.getOutputStream()) { out.write(payload); }
+            catch (IOException interrupted) {
+                // A server can reject the upload before the last byte is sent.
+                if (http.getResponseCode() < 400) throw interrupted;
+            }
             int code = http.getResponseCode();
-            if (code != 200 && code != 201) throw new IOException("Upload incomplete");
+            if (code != 200 && code != 201) {
+                String body = "";
+                InputStream error = http.getErrorStream();
+                if (error != null) {
+                    try { body = MacClient.read(error, 8192); }
+                    catch (IOException ignored) { } // preserve HTTP status
+                }
+                checkStatus(code, body, http.getHeaderField("Retry-After"));
+            }
             verify(payload, code, MacClient.read(http.getInputStream(), 65536));
+            return code;
         } finally { http.disconnect(); }
     }
 }

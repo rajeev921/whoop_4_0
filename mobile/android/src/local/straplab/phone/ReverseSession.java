@@ -1,6 +1,8 @@
 package local.straplab.phone;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.EOFException;
@@ -9,6 +11,8 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
@@ -21,6 +25,8 @@ public final class ReverseSession implements Closeable {
     private final SSLSocket socket;
     private final DataInputStream input;
     private final OutputStream output;
+    private static volatile boolean gzipReportSupported = true;
+    private static volatile boolean gzipSyncSupported = true;
 
     public static final class Rejected extends IOException {
         private static final long serialVersionUID = 1L;
@@ -37,6 +43,7 @@ public final class ReverseSession implements Closeable {
     public static ReverseSession connect(Socket accepted, SSLSocketFactory factory, String hostname)
             throws IOException {
         try {
+            accepted.setTcpNoDelay(true);
             accepted.setSoTimeout(5000);
             SSLSocket tls = (SSLSocket)factory.createSocket(accepted, hostname, accepted.getPort(), true);
             tls.setUseClientMode(true);
@@ -52,15 +59,53 @@ public final class ReverseSession implements Closeable {
         }
     }
 
+    private static byte[] gzip(byte[] raw) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length / 2 + 64);
+        try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+            gz.write(raw);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] gunzip(byte[] compressed) throws IOException {
+        try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(compressed));
+             ByteArrayOutputStream out = new ByteArrayOutputStream(compressed.length * 3)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = gz.read(buf)) != -1) {
+                if (n > LIMIT - out.size()) throw new IOException("Report too large");
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
     /** No application bytes are written until TLS authenticates the Mac. */
     public String report(String key, int span, String pin) throws IOException {
         if (key == null || !key.matches("[0-9a-f]{64}")
                 || (pin != null && !pin.matches("[0-9]{10}"))
-                || (span != 3600 && span != 21600 && span != 86400 && span != 604800)) {
+                || (span != 300 && span != 3600 && span != 21600 && span != 86400 && span != 604800)) {
             throw new IOException("Invalid report request");
         }
-        String line = "REPORT " + key + " " + span + " " + (pin == null ? "-" : pin) + "\n";
-        return request(line, null);
+        // Enroll once with a request understood by 1.2. A legacy Mac closes
+        // the connection on REPORTZ or 300 before it can process the PIN.
+        int legacySpan = span == 300 ? 3600 : span;
+        if (pin != null) {
+            String enrolled = request("REPORT " + key + " " + legacySpan + " " + pin + "\n", null, false);
+            if (span == legacySpan || !gzipReportSupported) return enrolled;
+            // A 5-minute selection needs one more request, now without a PIN.
+        }
+        if (gzipReportSupported) {
+            try {
+                return request("REPORTZ " + key + " " + span + " -\n", null, true);
+            } catch (Rejected denied) {
+                if (denied.code != 400) throw denied;
+                gzipReportSupported = false;
+                try { close(); } catch (IOException ignored) { }
+                throw new IOException("Peer does not support REPORTZ; retrying uncompressed");
+            }
+        }
+        return request("REPORT " + key + " " + legacySpan + " -\n", null, false);
     }
 
     public String sync(String key, byte[] payload) throws IOException {
@@ -68,16 +113,29 @@ public final class ReverseSession implements Closeable {
                 || payload.length == 0 || payload.length > UPLOAD_LIMIT) {
             throw new IOException("Invalid sync request");
         }
-        return request("SYNC " + key + " " + payload.length + "\n", payload);
+        if (gzipSyncSupported && payload.length > 512) {
+            byte[] compressed = gzip(payload);
+            if (compressed.length < payload.length) {
+                try {
+                    return request("SYNCZ " + key + " " + compressed.length + "\n", compressed, true);
+                } catch (Rejected denied) {
+                    if (denied.code != 400) throw denied;
+                    gzipSyncSupported = false;
+                    try { close(); } catch (IOException ignored) { }
+                    throw new IOException("Peer does not support SYNCZ; retrying uncompressed");
+                }
+            }
+        }
+        return request("SYNC " + key + " " + payload.length + "\n", payload, false);
     }
 
     // Both the foreground report and background replica share this TLS stream.
     // Never let one caller read the other caller's reply, including on timeout.
-    private synchronized String request(String line, byte[] payload) throws IOException {
+    private synchronized String request(String line, byte[] payload, boolean zipped) throws IOException {
         try {
             output.write(line.getBytes(StandardCharsets.US_ASCII));
             if (payload != null) output.write(payload);
-            return response();
+            return response(zipped);
         } catch (Rejected denied) {
             throw denied;
         } catch (IOException lost) {
@@ -86,7 +144,7 @@ public final class ReverseSession implements Closeable {
         }
     }
 
-    private String response() throws IOException {
+    private String response(boolean zipped) throws IOException {
         output.flush();
         StringBuilder head = new StringBuilder(11);
         while (true) {
@@ -107,6 +165,7 @@ public final class ReverseSession implements Closeable {
         if (length > LIMIT) throw new IOException("Report too large");
         byte[] body = new byte[length];
         input.readFully(body);
+        if (zipped) body = gunzip(body);
         return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
     }
 

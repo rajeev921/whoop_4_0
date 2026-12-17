@@ -6,11 +6,22 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+from xml.etree import ElementTree
 
 from mobile import rebuild
 
 
 class Rebuild(unittest.TestCase):
+    def test_distribution_uses_manifest_version(self):
+        manifest = Path(rebuild.__file__).parent / 'android/AndroidManifest.xml'
+        version = ElementTree.parse(manifest).getroot().get(
+            '{http://schemas.android.com/apk/res/android}versionName')
+        expected = f'Strap-Lab-Pixel-{version}.zip'
+        self.assertEqual(rebuild.setup_phone.RELEASE, expected)
+        target = self.root / 'instructions.html'
+        rebuild.setup_phone.write_page(target, '1234567890', 1800000000, 'a'*64)
+        self.assertIn(expected, target.read_text())
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)

@@ -33,6 +33,15 @@ class Evidence(unittest.TestCase):
         self.store = archive.Archive(Path(tmp.name)/'demo','demo',compact=True)
         self.addCleanup(self.store.close)
 
+    def test_no_intervals_do_not_imply_continuous_capture(self):
+        t = 1700000000
+        self.assertIsNone(evidence.paired(self.store.db, t)['gaps'])
+        for version in (10, 11):
+            self.store.add(p.DATA, burst(version, 1, t), t)
+        report = evidence.paired(self.store.db, t)
+        self.assertEqual(report['paired'], 1)
+        self.assertIsNone(report['gaps'])
+
     def test_paired(self):
         for i in range(24):
             for v in (10,11):
@@ -63,6 +72,37 @@ class Evidence(unittest.TestCase):
             corrupt[104]^=2
             self.assertFalse(s.feed(corrupt))
             self.assertGreater(s.errors,0)
+
+    def test_night_pairs_require_same_tick_and_cover_both_edges(self):
+        start = 1_700_000_100  # 900-second boundary
+        db = self.store.db
+        self.assertIsNone(evidence.night_coverage(db, start, start))
+        lo, hi = start - 60, start + 120
+        empty = evidence.night_coverage(db, lo, hi)
+        self.assertEqual((empty['seconds'], empty['longestGap']), (0, 180))
+        self.assertEqual(empty['gapStart'], lo)
+        for i, t in enumerate([start-.3, start+.2, start+.6, start+1.1]):
+            self.store.add(p.DATA, burst(10, i, t), t)
+            self.store.add(p.DATA, burst(11, i, t if i != 3 else t+.01), t+.4)
+        self.store.add(p.HR, bytes([0,72]), start+2)
+        x = evidence.night_coverage(db, lo, hi)
+        self.assertEqual((x['seconds'], x['total'], x['longestGap']), (2,180,119))
+        self.assertEqual(x['gapStart'], start + 1)
+        self.assertEqual(evidence.night_coverage(db, lo, start)['gapStart'], lo)
+        self.assertIsNone(evidence.night_coverage(db, start, start + 1)['gapStart'])
+        self.assertEqual(len(x['bins']), 48)
+        self.assertTrue(all(0 <= v <= 100 for v in x['bins']))
+        self.assertEqual(x, evidence.night_coverage(db, lo, hi))
+        self.store.add(p.DATA, burst(11,3,start+1.1), start+5)
+        self.assertEqual(evidence.night_coverage(db,lo,hi)['seconds'], 3)
+        self.assertEqual(evidence.night_coverage(db, start+1, start+10)['longestGap'], 8)
+
+    def test_night_empty_legacy_table(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE packets(t REAL,kind TEXT)')
+        self.assertIsNone(evidence.night_coverage(db, 100, 110))
 
     def test_rr_segments(self):
         data=[(n,{'rr':[1000]}) for n in range(35) if n != 12 and n != 13 and n != 14]

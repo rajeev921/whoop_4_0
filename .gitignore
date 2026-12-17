@@ -47,6 +47,7 @@
 !/tests/test_ownership.py
 !/evidence.py
 !/tests/test_evidence.py
+!/tests/test_packet_cache.py
 !/history4.py
 !/tests/test_history4.py
 !/sleep_worker.py
@@ -59,6 +60,9 @@
 !/stages.json
 !/COACH.md
 !/tests/test_coach.py
+!/tests/test_rest_episodes.py
+!/tests/test_stage_gaps.py
+!/tests/test_week_progress.py
 !/tests/browser_coach.py
 !/ANDROID.md
 !/Pair Android.command

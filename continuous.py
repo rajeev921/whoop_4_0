@@ -18,6 +18,21 @@ from ble_recorder import bleak_api, DEVICE_INFO
 CHANNELS={p.HR:'Heart rate',p.BATTERY:'Battery',p.EVENT:'Events',p.RESPONSE:'Responses',p.DATA:'Live data'}
 GB=1024**3
 RAW_DELAY=12
+LINK_OPEN_TIMEOUT = 38
+LINK_CLOSE_TIMEOUT = 8
+
+
+class _BoundedLink:
+    """Include service discovery and disconnect callbacks in the deadline."""
+
+    def __init__(self, client):
+        self.client = client
+
+    async def __aenter__(self):
+        return await asyncio.wait_for(self.client.__aenter__(), LINK_OPEN_TIMEOUT)
+
+    async def __aexit__(self, *exc):
+        return await asyncio.wait_for(self.client.__aexit__(*exc), LINK_CLOSE_TIMEOUT)
 
 
 def identity(dev):
@@ -71,6 +86,15 @@ class Recorder:
         self.session_start = time.monotonic()
         self.standard_level = None
         self.retry_raw = 0
+        self.burst_times = {}
+        self.compact_at = None
+        self.last_signal = self.session_start
+        self.last_event = None
+        self.last_pulse = self.session_start
+        self.last_pulse_at = None
+        self.off_wrist = False
+        self.fallback_at = None
+        self.fallback_retry_at = 0
         self.battery_seq = None
         self.requests = {}
         self.recovery = None
@@ -111,6 +135,20 @@ class Recorder:
 
     def publish(self, stamp, kind, values, wave):
         now = time.monotonic()
+        # A motion header can include pulse, but cannot prove the dedicated
+        # beat interval stream is still alive. Off-wrist compact reports count
+        # as transport traffic independently of whether a BPM is available.
+        if kind == 'realtime':
+            self.compact_at = now
+        if kind == 'motion' or (kind == 'optical' and
+                               ('span_A' in values or 'span_C' in values or 'ppg_span' in values)):
+            self.burst_times[kind] = now
+            self.state['last_' + kind] = stamp
+            if all(now - self.burst_times.get(k, -float('inf')) <= 25
+                   for k in ('motion', 'optical')):
+                self.state['raw'] = 'Receiving'
+            else:
+                self.state['raw'] = 'Waiting for ' + ('optical' if kind == 'motion' else 'motion')
         if 'strap_charge' in values or 'vendor_battery' in values:
             self.event_at = now
             self.battery_at = now
@@ -125,12 +163,18 @@ class Recorder:
         if values.get('hr') and values.get('contact') != 0:
             if self.retry_raw > now and now - self.last_pulse > 60:
                 self.retry_raw = now
+            self.off_wrist = False
             self.last_pulse = now
+            self.last_pulse_at = now
             self.state['lastPulse'] = stamp
         if kind == 'event':
             self.last_event = now
-        if values.get('event') == 9:
-            self.retry_raw = now
+            ev = values.get('event')
+            if ev == 10:
+                self.off_wrist = True
+            elif ev == 9:
+                self.off_wrist = False
+                self.retry_raw = now
         self.feed.publish(stamp, kind, values, wave)
 
     def charge_query_due(self, now):
@@ -186,10 +230,6 @@ class Recorder:
             kind=self.store.add(c,frame,when,publish=self.publish)
             if kind=='unparsed':
                 self.state['invalid']+=1
-            if kind in ('motion','optical'):
-                self.state['raw']='Receiving'
-                self.last_raw=time.monotonic()
-                self.state['last_' + kind] = when
             if kind in ('standard','realtime','motion','optical'):
                 self.last_signal=time.monotonic()
                 self.state['lastSignal']=when
@@ -220,9 +260,13 @@ class Recorder:
         self.session_start = time.monotonic()
         if self.event_at is None:
             self.battery = self.battery_at = None
-        self.last_raw = None
+        self.burst_times.clear()
+        self.compact_at = None
         self.last_pulse = time.monotonic()
+        self.last_pulse_at = None
         self.last_event = None
+        self.off_wrist = False
+        self.fallback_at = None
         self.requests.clear()
         self.state.pop("pulseStartResult", None)
         self.state.pop("pulseTransport", None)
@@ -236,7 +280,11 @@ class Recorder:
         def lost(*_):
             detached.set()
             changed.set()
-        async with client_type(device,timeout=25,disconnected_callback=lost) as client:
+        # CoreBluetooth can already be connected when service discovery hangs.
+        # Keep the handle even if __aenter__ never returns. The run loop must
+        # verify disconnection before granting a lease or opening another link.
+        self.link = client_type(device, timeout=25, disconnected_callback=lost)
+        async with _BoundedLink(self.link) as client:
             self.link = client
             if self.handoff and self.handoff.requested():
                 return
@@ -326,7 +374,7 @@ class Recorder:
                     if detached.is_set():
                         raise ConnectionError('Disconnected')
                     if self.handoff and now >= check_handoff:
-                        check_handoff = now + .5
+                        check_handoff = now + .25
                         if self.handoff.requested() and not self.alarm.busy:
                             # The loop serializes BLE writes. Never initiate a new
                             # receipt during handoff. Give an in-flight reply its
@@ -381,16 +429,23 @@ class Recorder:
                             except Exception:
                                 self.state['error']='Stop unconfirmed · using passive channels'
 
-                    if (direct and p.HR not in subscribed
-                            and (not custom or (now >= next_hr and self.last_signal <= start
-                                                and self.state.get('pulseStartResult') not in (1,2)))):
+                    if (direct and p.HR not in subscribed and not self.alarm.busy and
+                            not self.history_in_flight(self.recovery) and
+                            (not custom or (hr_active and self.compact_stalled(now, next_hr)))):
                         ch = lookup(p.HR)
                         if ch and 'notify' in ch.properties:
+                            # Do not let a single lane hide a failed pulse stream.
+                            # Stop the fast producer before subscribing to HR.
+                            if raw_active:
+                                await toggle(63, False)
+                                raw_active = False
                             await asyncio.wait_for(client.start_notify(
                                 ch, lambda _, raw: receive(p.HR, raw)), 7)
                             subscribed.append(p.HR)
                             self.state['channels'] = [CHANNELS[c] for c in subscribed]
                             self.state['pulseTransport'] = 'Bluetooth fallback'
+                            self.fallback_at = now
+                            self.last_pulse_at = None
                             direct = False
                     blocked=self.raw_blocked(custom,free,now,raw_active)
                     if self.recovery and self.recovery.plan and p.HR in subscribed:
@@ -434,11 +489,13 @@ class Recorder:
                                     sync.pause('write unavailable')
                         if sync.active and not direct:
                             blocked = blocked or 'History transfer'
-                    if raw_active and (blocked or now-(self.last_raw or raw_start)>25):
+                    missing = self.missing_burst(now, raw_start) if raw_active else None
+                    if raw_active and (blocked or (missing and not self.alarm.busy
+                                                  and not (sync and sync.active))):
                         await toggle(63,False)
                         raw_active=False
                         self.retry_raw = now+900
-                        self.state['raw']=blocked or 'No bursts · retry in 15 min'
+                        self.state['raw']=blocked or 'Missing ' + missing + ' · retry in 15 min'
                     elif not raw_active:
                         if blocked:
                             self.state['raw']=blocked
@@ -449,7 +506,7 @@ class Recorder:
                             self.state['raw'] = 'Retry in ' + str(int(self.retry_raw-now)+1) + ' s'
                         elif now>=next_raw:
                             self.state['raw']='Requesting motion and optical'
-                            self.last_raw=None
+                            self.burst_times.clear()
                             try:
                                 await toggle(63,True)
                             except Exception:
@@ -463,11 +520,16 @@ class Recorder:
                             else:
                                 raw_active=True
                                 raw_start=now
-                    if raw_active and now - raw_start > 300 and self.last_raw:
+                    if raw_active and now - raw_start > 300 and len(self.burst_times) == 2:
                         self.raw_failures = 0
+                    if (self.should_retry_direct(now, direct, subscribed)
+                            and not self.alarm.busy and not self.history_in_flight(sync)):
+                        self.fallback_retry_at = now + 900
+                        self.retry_raw = 0
+                        self.state['pulseTransport'] = 'Retrying WHOOP realtime'
+                        return
                     silent = now - self.last_signal
-                    event_only = self.last_event is not None and now - self.last_event < 150
-                    if silent > 90 and (not event_only or silent > 600):
+                    if self.measurement_stalled(now):
                         raise TimeoutError('No measurements')
                     self.state['state'] = 'Connected · waiting for signals' if silent > 30 else 'Connected'
                     if now-last_commit>=1:
@@ -500,6 +562,37 @@ class Recorder:
                     self.state['pendingStops']=len(self.stop_pending)
                     self.state['channels']=[]
                     self.state['raw']='Offline'
+
+    def measurement_stalled(self, now):
+        """Reconnect in 90 s on an unexpected stall; allow 600 s only when confirmed off-wrist."""
+        silent = now - self.last_signal
+        idle_expected = (self.off_wrist and self.last_event is not None
+                         and now - self.last_event < 150)
+        return silent > 90 and (not idle_expected or silent > 600)
+
+    @staticmethod
+    def history_in_flight(sync):
+        """True only when a history command or transfer has actually been started."""
+        return bool(sync and sync.active
+                    and (sync.requested or sync.expected is not None or sync.started))
+
+    def should_retry_direct(self, now, direct, subscribed):
+        """Exit passive Bluetooth fallback once live pulse resumes on-wrist, bounded to once per 15 min."""
+        return (self.fallback_at is not None and not direct and p.HR in subscribed
+                and not self.off_wrist
+                and self.last_pulse_at is not None and self.last_pulse_at >= self.fallback_at
+                and now - self.last_pulse_at < 15
+                and now >= self.fallback_retry_at)
+
+    def compact_stalled(self, now, first_deadline):
+        return (now >= first_deadline and
+                (self.compact_at is None or now - self.compact_at >= 25))
+
+    def missing_burst(self, now, started):
+        for kind in ('motion', 'optical'):
+            if now - self.burst_times.get(kind, started) > 25:
+                return kind
+        return None
 
     def raw_blocked(self,custom,free,now,active):
         if not self.raw:
@@ -549,7 +642,7 @@ class Recorder:
             try:
                 # This is outside session(), after stream stops, queue drain,
                 # SQLite commit and the BLE client's __aexit__.
-                if self.handoff and not await self.link_closed():
+                if not await self.link_closed():
                     self.state.update(state='Waiting for Bluetooth disconnect', channels=[])
                     await asyncio.sleep(2)
                     continue
@@ -560,7 +653,7 @@ class Recorder:
                     self.alarm.poll(0, time.time(), False)
                     device = None
                     fails = 0
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(.25)
                     continue
                 if device is None:
                     self.state.update(state='Scanning',error=None)

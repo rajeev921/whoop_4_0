@@ -82,6 +82,39 @@ class Continuous(unittest.TestCase):
         with self.assertRaises(ValueError):
             asyncio.run(self.r.session(Client(),NS(address='another strap')))
         self.assertEqual(self.s['connections'],0)
+
+    def test_stalled_open_or_close_keeps_guard_until_disconnected(self):
+        class Stalled(Client):
+            async def __aenter__(self):
+                if self.mode == 'open':
+                    await asyncio.Event().wait()
+                return self
+
+            async def __aexit__(self, *args):
+                await asyncio.Event().wait()
+
+            async def disconnect(self):
+                if self.refuse:
+                    raise OSError('link still held')
+                self.is_connected = False
+
+        async def check(mode):
+            device = Stalled(mode)
+            device.refuse = True
+            with self.assertRaises(asyncio.TimeoutError):
+                await self.r.session(device, D, duration=.01)
+            self.assertIs(self.r.link, device)
+            self.assertFalse(await self.r.link_closed())
+            device.refuse = False
+            self.assertTrue(await self.r.link_closed())
+            self.assertIsNone(self.r.link)
+            self.assertEqual(device.commands, [])
+
+        with patch.object(c, 'LINK_OPEN_TIMEOUT', .1), patch.object(c, 'LINK_CLOSE_TIMEOUT', .05):
+            for mode in ('open', 'close'):
+                with self.subTest(mode=mode):
+                    asyncio.run(check(mode))
+
     def test_live(self):
         a=Client()
         asyncio.run(self.r.session(a,D,duration=.05))
@@ -137,6 +170,22 @@ class Continuous(unittest.TestCase):
         self.assertEqual(len(lab.last_wave(self.store.db,0,1e11)['wave']['ay']),100)
         self.assertEqual(len(lab.optical_wave(self.store.db,0,1e11)['wave']['ppg']),419)
         self.assertTrue(all(w=='{}' for (w,) in self.store.db.execute('select wave from packets')))
+
+    def test_waveforms_do_not_mask_stalled_compact_or_missing_lanes(self):
+        r = self.r
+        with patch.object(c.time, 'monotonic', return_value=100):
+            r.publish(100, 'realtime', {'hr': None}, {})
+        self.assertFalse(r.compact_stalled(112, 115))
+        with patch.object(c.time, 'monotonic', return_value=130):
+            r.publish(130, 'motion', {'hr': 77}, {})
+            r.publish(130, 'optical', {}, {'A': [], 'B': [], 'C': [], 'D': []})
+            self.assertTrue(r.compact_stalled(130, 115))
+            self.assertEqual(r.missing_burst(130, 100), 'optical')
+            r.publish(130, 'optical', {'span_C': 0}, {})
+            self.assertIsNone(r.missing_burst(130, 100))
+            self.assertEqual(self.s['raw'], 'Receiving')
+        self.assertEqual(r.missing_burst(156, 100), 'motion')
+
     def test_reject(self):
         a=Client('reject')
         self.accelerated(a)
@@ -254,3 +303,90 @@ class Continuous(unittest.TestCase):
         finally:
             s.shutdown()
             s.server_close()
+
+    def test_measurement_stall_timeout_and_fallback_recovery(self):
+        r = self.r
+        r.last_signal = 100.0
+        # On-wrist with periodic battery events: must stall at 91 s, not 600 s.
+        with patch.object(c.time, 'monotonic', return_value=180.0):
+            r.publish(180.0, 'event', {'event': 3, 'charging': 0, 'strap_charge': 80}, {})
+        self.assertFalse(r.measurement_stalled(190.0))
+        self.assertTrue(r.measurement_stalled(191.0))
+
+        # Confirmed off-wrist (event 10) with fresh events allows up to 600 s before reconnect.
+        with patch.object(c.time, 'monotonic', return_value=185.0):
+            r.publish(185.0, 'event', {'event': 10}, {})
+        self.assertFalse(r.measurement_stalled(250.0))
+        with patch.object(c.time, 'monotonic', return_value=680.0):
+            r.publish(680.0, 'event', {'event': 3, 'charging': 1, 'strap_charge': 90}, {})
+        self.assertFalse(r.measurement_stalled(700.0))
+        self.assertTrue(r.measurement_stalled(701.0))
+
+        # Returning on-wrist (event 9) drops back to the 90 s timeout if still silent.
+        with patch.object(c.time, 'monotonic', return_value=260.0):
+            r.publish(260.0, 'event', {'event': 9}, {})
+        self.assertTrue(r.measurement_stalled(260.0))
+
+        # Exiting passive Bluetooth fallback once post-fallback on-wrist pulse arrives.
+        r.fallback_at = 300.0
+        self.assertFalse(r.should_retry_direct(310.0, False, [p.HR]))
+        with patch.object(c.time, 'monotonic', return_value=305.0):
+            r.publish(305.0, 'standard', {'hr': 68, 'contact': 1}, {})
+        self.assertTrue(r.should_retry_direct(310.0, False, [p.HR]))
+        self.assertFalse(r.should_retry_direct(310.0, True, [p.HR]))
+        r.fallback_retry_at = 1210.0
+        self.assertFalse(r.should_retry_direct(320.0, False, [p.HR]))
+        with patch.object(c.time, 'monotonic', return_value=1211.0):
+            r.publish(1211.0, 'standard', {'hr': 68, 'contact': 1}, {})
+        self.assertTrue(r.should_retry_direct(1215.0, False, [p.HR]))
+
+    def test_fallback_recovers_high_rate_with_parked_history_sync(self):
+        # Enrolled archive: history4 starts active ('Checking firmware') even
+        # while blocked in Bluetooth fallback. Once on-wrist standard HR arrives,
+        # session 1 must exit fallback cleanly and session 2 must immediately
+        # restore WHOOP realtime + high-rate motion/optical (no 15-min retry_raw).
+        self.store.since = 1
+        plan = dict(since=1, cursor=100, limit=50, wrap=1, cleared=0, archive_after=True, backedUp=10)
+        self.store.db.execute("INSERT INTO meta VALUES('history4', ?)", (json.dumps(plan),))
+        self.store.db.commit()
+        self.r = c.Recorder(self.store, PIN, self.s, raw=True)
+
+        class FallbackClient(Client):
+            def __init__(self, fail_compact):
+                super().__init__()
+                self.fail_compact = fail_compact
+
+            async def start_notify(self, ch, fn):
+                self.cb[ch.uuid] = fn
+                if ch.uuid == p.HR:
+                    # Simulate on-wrist standard HR arriving right after fallback.
+                    fn(ch, bytes([22, 73, 90, 3]))
+
+        c1 = FallbackClient(fail_compact=True)
+        t0 = c.time.monotonic()
+        with patch.object(c, 'RAW_DELAY', 0), \
+                patch('continuous.shutil.disk_usage', return_value=NS(free=8*c.GB)), \
+                patch.object(self.r, 'compact_stalled', return_value=True):
+            asyncio.run(self.r.session(c1, D, duration=2.0))
+        self.assertLess(c.time.monotonic() - t0, 1.5)
+        self.assertEqual(self.s['pulseTransport'], 'Retrying WHOOP realtime')
+        self.assertEqual(self.r.retry_raw, 0)
+        self.assertIn(p.HR, c1.cb)
+        self.assertTrue(self.r.recovery and self.r.recovery.active)
+        self.assertFalse(self.r.history_in_flight(self.r.recovery))
+
+        c2 = FallbackClient(fail_compact=False)
+        with patch.object(c, 'RAW_DELAY', 0), \
+                patch('continuous.shutil.disk_usage', return_value=NS(free=8*c.GB)), \
+                patch.object(self.r, 'compact_stalled', return_value=False):
+            self.r.battery = 80
+            self.r.battery_at = c.time.monotonic()
+            asyncio.run(self.r.session(c2, D, duration=2.3))
+        self.assertNotIn(p.HR, c2.cb)
+        self.assertEqual(self.s['pulseTransport'], 'WHOOP realtime')
+        self.assertIn((3, 1), c2.commands)
+        self.assertIn((63, 1), c2.commands)
+        self.assertEqual(self.s['raw'], 'Offline')  # cleanly stopped on session exit
+        counts = archive.info(self.store.db)['counts']
+        self.assertGreaterEqual(counts.get('motion', 0), 1)
+        self.assertGreaterEqual(counts.get('optical', 0), 1)

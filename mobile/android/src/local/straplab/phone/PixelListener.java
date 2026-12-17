@@ -101,9 +101,19 @@ final class PixelListener implements Closeable {
             server.setSoTimeout(2500);
             address = link.getAddress().getHostAddress();
             changed.run();
-            NsdManager.RegistrationListener registration = advertise(wifi, service);
+            Advertisement registration = null;
+            long nextAdvertisement = 0;
             try {
                 while (!closed && link.equals(privateWifi(wifi))) {
+                    // A transient discovery error used to leave the phone
+                    // undiscoverable until Wi-Fi changed. Keep the listener
+                    // and any authenticated session open while retrying.
+                    if (nsd != null && Build.VERSION.SDK_INT >= 33
+                            && (registration == null || registration.failed)
+                            && SystemClock.elapsedRealtime() >= nextAdvertisement) {
+                        nextAdvertisement = SystemClock.elapsedRealtime() + 30_000L;
+                        registration = advertise(wifi, service);
+                    }
                     Socket remote;
                     try { remote = server.accept(); }
                     catch (SocketTimeoutException poll) { continue; }
@@ -115,7 +125,7 @@ final class PixelListener implements Closeable {
                     authenticate(remote, factory, hostname);
                 }
             } finally {
-                if (registration != null) {
+                if (registration != null && !registration.failed) {
                     try { nsd.unregisterService(registration); }
                     catch (IllegalArgumentException | IllegalStateException | SecurityException ignored) { }
                 }
@@ -123,7 +133,15 @@ final class PixelListener implements Closeable {
         }
     }
 
-    private NsdManager.RegistrationListener advertise(Network wifi, String instance) {
+    private static final class Advertisement implements NsdManager.RegistrationListener {
+        volatile boolean failed;
+        @Override public void onServiceRegistered(NsdServiceInfo service) { }
+        @Override public void onServiceUnregistered(NsdServiceInfo service) { }
+        @Override public void onRegistrationFailed(NsdServiceInfo service, int code) { failed = true; }
+        @Override public void onUnregistrationFailed(NsdServiceInfo service, int code) { }
+    }
+
+    private Advertisement advertise(Network wifi, String instance) {
         // Restrict announcements to this Wi-Fi network. Older OS versions can
         // still use the address shown in the app with manual Mac setup.
         if (nsd == null || Build.VERSION.SDK_INT < 33) return null;
@@ -132,12 +150,7 @@ final class PixelListener implements Closeable {
         info.setServiceName(instance);
         info.setPort(PORT);
         info.setNetwork(wifi);
-        NsdManager.RegistrationListener registration = new NsdManager.RegistrationListener() {
-            @Override public void onServiceRegistered(NsdServiceInfo service) { }
-            @Override public void onServiceUnregistered(NsdServiceInfo service) { }
-            @Override public void onRegistrationFailed(NsdServiceInfo service, int code) { }
-            @Override public void onUnregistrationFailed(NsdServiceInfo service, int code) { }
-        };
+        Advertisement registration = new Advertisement();
         try {
             nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, registration);
             return registration;

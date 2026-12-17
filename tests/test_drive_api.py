@@ -1,5 +1,6 @@
 """Simulated failures only. These tests never use the Mac's Drive account."""
 import hashlib
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -10,7 +11,7 @@ import drive_api as api
 class DriveTransport(unittest.TestCase):
     def setUp(self):
         self.drive = api.Drive(Path('.'))
-        self.drive._folders = {'Mac': {'id': 'parent'}}
+        self.drive._folders = {'Mac': {'id': 'parent'}, 'Pixel': {'id': 'phone'}}
         self.item = dict(id='one', name='safe.slv', parents=['parent'], ownedByMe=True,
                          mimeType=api.BINARY, shared=False, trashed=False, size='3',
                          sha256Checksum=hashlib.sha256(b'abc').hexdigest())
@@ -50,6 +51,160 @@ class DriveTransport(unittest.TestCase):
                 self.drive.get('Mac', 'safe.slv')
             remote.return_value = b'abc', None
             self.assertEqual(self.drive.get('Mac', 'safe.slv'), b'abc')
+
+    def test_pixel_slot_group_checks_all_names_once_then_starts_on_demand(self):
+        names = [f'{n:032x}.slp' for n in range(12)]
+        replies = [(b'', f'https://www.googleapis.com/upload/drive/v3/files?upload_id=u{n}')
+                   for n in range(12)]
+        with patch.object(self.drive, '_read', return_value=dict(files=[])) as listing, \
+                patch.object(self.drive, '_request', side_effect=replies) as post:
+            slots = self.drive.pixel_slots(names)
+            self.assertEqual(listing.call_count, 1)
+            self.assertEqual(listing.call_args.kwargs['q'], "'phone' in parents and trashed=false and ("
+                             + ' or '.join(f"name='{name}'" for name in names) + ')')
+            post.assert_not_called()
+            self.assertEqual(next(slots), replies[0][1])
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(list(slots), [url for _, url in replies[1:]])
+            for name, call in zip(names, post.call_args_list):
+                self.assertEqual(call.args[0], 'POST')
+                self.assertEqual(call.args[2], dict(name=name, mimeType=api.BINARY, parents=['phone']))
+            self.assertEqual((listing.call_count, post.call_count), (1, 12))
+
+    def test_pixel_preflight_failure_never_issues_even_the_first_grant(self):
+        names = ['a'*32+'.slp', 'b'*32+'.slp']
+        candidate = dict(self.item, name=names[1], parents=['phone'])
+        with patch.object(self.drive, '_read') as listing, patch.object(self.drive, '_request') as post:
+            for bad in ([], [names[0]]*2, ['x.slv'], ["x' or trashed=true"],
+                        [f'{n:032x}.slp' for n in range(13)]):
+                with self.subTest(bad=bad), self.assertRaises(api.DriveError):
+                    self.drive.pixel_slots(bad)
+            listing.assert_not_called()
+            for response in [dict(files=[candidate]), dict(incompleteSearch=True, files=[]),
+                             dict(files=[dict(candidate, ownedByMe=False)]),
+                             dict(files=[dict(candidate, shared=True)]),
+                             dict(files=[dict(candidate, parents=['parent'])]),
+                             dict(files=[dict(candidate, name='unrelated.slp')]),
+                             api.DriveError('interrupted')]:
+                listing.side_effect = [dict(files=[], nextPageToken='two'), response]
+                with self.subTest(response=response), self.assertRaises(api.DriveError):
+                    self.drive.pixel_slots(names)
+                self.assertEqual(listing.call_args.kwargs['pageToken'], 'two')
+            post.assert_not_called()
+
+    def test_mac_put_has_one_preflight_and_checks_ownership_after_upload(self):
+        location = 'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'
+        for change in ({}, dict(shared=True), dict(ownedByMe=False), dict(parents=['phone']),
+                       dict(name='other.slv'), dict(sha256Checksum='0'*64)):
+            replies = [(b'', location), (json.dumps(dict(self.item, **change)).encode(), None)]
+            with self.subTest(change=change), \
+                    patch.object(self.drive, '_read', return_value=dict(files=[])) as listing, \
+                    patch.object(self.drive, '_request', side_effect=replies) as request:
+                if change:
+                    with self.assertRaises(api.DriveError):
+                        self.drive.put('Mac', 'safe.slv', b'abc')
+                else:
+                    self.drive.put('Mac', 'safe.slv', b'abc')
+                self.assertEqual(listing.call_count, 1)
+                self.assertEqual(listing.call_args.kwargs['q'],
+                                 "'parent' in parents and trashed=false and name='safe.slv'")
+                self.assertEqual([c.args[0] for c in request.call_args_list], ['POST', 'PUT'])
+                self.assertFalse(request.call_args.kwargs['auth'])
+
+    def test_inventory_read_rechecks_identity_and_privacy_by_id(self):
+        with patch.object(self.drive, '_list', return_value=[self.item]) as listing, \
+                patch.object(self.drive, '_read', return_value=self.item) as metadata, \
+                patch.object(self.drive, '_request', return_value=(b'abc', None)) as get:
+            self.drive.files('Mac')
+            self.assertEqual(self.drive.get('Mac', 'safe.slv'), b'abc')
+            metadata.assert_called_once_with(api.FILES + '/one', fields=api.FIELDS)
+            for change in (dict(id='other'), dict(name='other'), dict(shared=True),
+                           dict(sha256Checksum='0'*64), dict(parents=['other'])):
+                metadata.return_value = {**self.item, **change}
+                with self.assertRaises(api.DriveError):
+                    self.drive.get('Mac', 'safe.slv')
+            self.assertEqual(listing.call_count, 1)
+            self.assertEqual(get.call_count, 1)
+
+    def test_interrupted_download_restarts_but_uncertain_write_is_not_replayed(self):
+        with patch.object(api.http.client, 'HTTPSConnection') as connection, \
+                patch.object(api.time, 'sleep') as sleep, patch.object(api, '_token', return_value='demo'):
+            client = connection.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [api.http.client.IncompleteRead(b'ab'), TimeoutError(), b'abc']
+            self.assertEqual(self.drive._request('GET', '/dummy')[0], b'abc')
+            self.assertEqual((sleep.call_count, client.close.call_count), (2, 3))
+            for method, attempts in [('POST', 1), ('PUT', 1), ('GET', 3)]:
+                client.request.reset_mock()
+                response.read.side_effect = ConnectionError('private detail')
+                with self.assertRaisesRegex(api.DriveError, '^Drive connection interrupted$'):
+                    self.drive._request(method, '/dummy')
+                self.assertEqual(client.request.call_count, attempts)
+
+    def test_rate_limit_is_distinct_from_access_denied(self):
+        with patch.object(api.http.client, 'HTTPSConnection') as conn, patch.object(api.time, 'sleep'):
+            response = conn.return_value.getresponse.return_value
+            response.status = 403
+            response.read.return_value = b'{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}'
+            with self.assertRaises(api.DriveRateLimit):
+                self.drive._request('POST', '/dummy', auth=False)
+            self.assertEqual(conn.call_count, 6)
+            response.read.return_value = b'{"error":{"errors":[{"reason":"domainPolicy"}]}}'
+            with self.assertRaises(api.DriveError) as failure:
+                self.drive._request('POST', '/dummy', auth=False)
+            self.assertNotIsInstance(failure.exception, api.DriveRateLimit)
+            self.assertEqual(conn.call_count, 7)
+
+    def test_quota_retry_crosses_minute_and_respects_server_delay(self):
+        with patch.object(api.http.client, 'HTTPSConnection') as conn, \
+                patch.object(api.time, 'sleep') as sleep:
+            response = conn.return_value.getresponse.return_value
+            response.status = 403
+            response.read.return_value = b'{"error":{"details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}'
+            response.getheader.return_value = '7'
+            with self.assertRaises(api.DriveRateLimit):
+                self.drive._request('GET', '/dummy', auth=False)
+            delays = [call.args[0] for call in sleep.call_args_list]
+            self.assertEqual(len(delays), 5)
+            self.assertGreaterEqual(sum(delays), 60)
+            self.assertGreaterEqual(min(delays), 7)
+            response.status = 503
+            response.getheader.return_value = '180'
+            with self.assertRaises(api.DriveError) as failure:
+                self.drive._request('GET', '/dummy', auth=False)
+            self.assertNotIsInstance(failure.exception, api.DriveRateLimit)
+
+    def test_one_worker_reuses_only_successful_read_connections(self):
+        with patch.object(api.http.client, 'HTTPSConnection') as connection, \
+                patch.object(api, '_token', return_value='demo'):
+            client = connection.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            response.will_close = False
+            response.read.return_value = b'{}'
+            with api.background_session(Path('.')) as drive:
+                drive._read('/first')
+                drive._read('/second')
+                self.assertEqual(connection.call_count, 1)
+                drive._request('PUT', '/new', b'abc', auth=False)
+                self.assertEqual(connection.call_count, 2)
+                self.assertNotIn('Authorization', client.request.call_args.kwargs['headers'])
+            self.assertEqual(client.close.call_count, 2)
+
+    def test_new_put_readback_uses_exact_id_with_fresh_privacy_and_digest(self):
+        url = 'https://www.googleapis.com/upload/drive/v3/files?upload_id=test'
+        with patch.object(self.drive, '_list', return_value=[]) as listing, \
+                patch.object(self.drive, '_request', side_effect=[
+                    (b'', url), (json.dumps(self.item).encode(), None), (b'abc', None)]), \
+                patch.object(self.drive, '_read', return_value=self.item) as metadata:
+            self.drive.put('Mac', 'safe.slv', b'abc')
+            self.assertEqual(self.drive.get('Mac', 'safe.slv'), b'abc')
+            metadata.assert_called_once_with(api.FILES + '/one', fields=api.FIELDS)
+            metadata.return_value = dict(self.item, shared=True)
+            with self.assertRaises(api.DriveError):
+                self.drive.get('Mac', 'safe.slv')
+            self.assertEqual(listing.call_count, 1)
 
     def test_no_bearer_or_redirect_and_retry_transient_http(self):
         with patch.object(api.http.client, 'HTTPSConnection') as connection, \

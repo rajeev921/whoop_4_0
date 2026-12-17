@@ -12,9 +12,9 @@ class Feed:
 
     def publish(self, stamp, kind, values, wave):
         row = dict(t=stamp, kind=kind, values=values)
-        if kind == 'motion':
+        if kind == 'motion' and wave and 'ax' in wave:
             row['wave'] = {key: wave[key] for key in ('ax', 'ay', 'az', 'wx', 'wy', 'wz')}
-        elif kind == 'optical':
+        elif kind == 'optical' and wave:
             row['wave'] = {key: wave[key] for key in ('ppg','A','B','C','D') if key in wave}
         with self.changed:
             self.seq += 1

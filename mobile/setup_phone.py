@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 import bridge
 import outbound
-from pair_page import write_page
+from pair_page import RELEASE, VERSION, write_page
 
 ROOT = bridge.HOME
 LABEL = 'local.straplab.phone'
@@ -92,9 +92,6 @@ def check(ip):
     raise RuntimeError('The Wi-Fi service is unavailable')
 
 
-RELEASE = 'Strap-Lab-Pixel-1.2.zip'
-
-
 def package(root):
     """Keep the distributor allowlist small. The code only appears on the Mac."""
     apk = (root / bridge.APK).read_bytes()
@@ -107,7 +104,7 @@ def package(root):
             raise ValueError('Private material in release')
     checksum = hashlib.sha256(apk).hexdigest()
     instructions = (
-        'Strap Lab for Pixel 10  |  1.2\n\n'
+        f'Strap Lab for Pixel 10  |  {VERSION}\n\n'
         'Extract this archive in Files. Open Strap-Lab.apk and confirm installation.\n'
         'Keep Android security checks turned on. Use only a copy from your own Mac.\n'
         'Choose Update and keep your existing pairing. Do not uninstall.\n'

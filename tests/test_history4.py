@@ -63,6 +63,42 @@ class Guard(unittest.TestCase):
         self.batch(n=49)
         self.assertIsNone(self.r.poll(4,2,True))
 
+    def test_refuse_new_end_beyond_checked_head(self):
+        self.start()
+        self.r.checked_head = 101
+        self.batch(n=50, cursor=105)
+        self.assertIsNone(self.r.poll(4, 2, True))
+        self.assertIsNone(self.r.plan.get('pending'))
+
+    def test_post_boundary_short_page_replay_and_missing_frame(self):
+        self.start()
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10)
+        for i in range(9):
+            body = bytes([47,24,0])+struct.pack('<II',i,self.t-1)+bytes(85)
+            self.r.receive(p.DATA, p.frame(body), self.t)
+        self.batch(n=0, cursor=101)
+        self.assertIsNone(self.r.poll(4, 2, True))
+        self.assertIsNotNone(self.r.replay)
+        self.r = history4.Recovery(self.store, {}, self.r.replay)
+        self.start()
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10)
+        for i in range(10):
+            body = bytes([47,24,0])+struct.pack('<II',i,self.t-1)+bytes(85)
+            self.r.receive(p.DATA, p.frame(body), self.t)
+        self.batch(n=0, cursor=101)
+        self.assertIsNone(self.r.poll(4, 2, True))
+        self.assertIsNone(self.r.plan.get('pending'))
+        self.r = history4.Recovery(self.store, {})
+        self.start()
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10)
+        for i in range(10):
+            if i != 4:
+                body = bytes([47,24,0])+struct.pack('<II',i,self.t-1)+bytes(85)
+                self.r.receive(p.DATA, p.frame(body), self.t)
+        self.batch(n=0, cursor=101)
+        self.assertIsNone(self.r.poll(4, 2, True))
+        self.assertEqual(self.r.state['historyStatus'], 'Paused · nonconsecutive history records')
+
     def test_unknown(self):
         self.start()
         self.r.receive(p.DATA,p.frame(bytes([47,88,0])+bytes(93)),self.t)
@@ -97,6 +133,47 @@ class Guard(unittest.TestCase):
         with patch.object(self.r,'save',side_effect=OSError):
             with self.assertRaises(OSError):
                 self.r.poll(4,2,True)
+
+    def test_partial_new_page_rolls_back_events_and_preserves_live_rows(self):
+        self.start()
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10)
+        self.r.save()
+        self.db.execute("INSERT INTO meta VALUES('pending-live','keep')")
+        event = p.frame(bytes([48,3,7,0])+struct.pack('<I',self.t-1)+bytes(4))
+        self.r.receive(p.DATA, event, self.t)
+        for i in range(10):
+            body = bytes([47,24,0])+struct.pack('<II',i,self.t-10+i)+bytes(85)
+            self.r.receive(p.DATA, p.frame(body), self.t)
+        self.batch(n=0, cursor=101)
+        add = self.store.add
+        attempted = []
+
+        def fail_fourth(*args):
+            attempted.append(1)
+            return 'unsupported' if len(attempted) == 4 else add(*args)
+
+        with patch.object(self.store, 'add', side_effect=fail_fourth):
+            self.assertIsNone(self.r.poll(4,2,True))
+        self.assertEqual(len(attempted), 4)
+        self.assertFalse(self.db.in_transaction)
+        self.assertFalse(self.r.active)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 0)
+        self.assertFalse(self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='history_aux'").fetchone())
+        self.assertIsNone(history4.Recovery(self.store, {}).plan.get('pending'))
+        self.assertEqual(self.db.execute(
+            "SELECT v FROM meta WHERE k='pending-live'").fetchone()[0], 'keep')
+
+    def test_new_page_and_pending_cursor_commit_together(self):
+        self.start()
+        self.r.plan.update(archive_after=True, limit=102)
+        self.batch(recent=True)
+        with patch.object(self.r, '_write_plan', side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.r.poll(4,2,True)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 0)
+        self.assertIsNone(self.r.plan.get('pending'))
 
     def test_invalid_clock(self):
         self.r.reply(11,1,bytes(11),self.t)
@@ -336,6 +413,142 @@ class Guard(unittest.TestCase):
         self.assertIsNone(self.r.replay)
         self.assertIn('nonconsecutive',self.r.state['historyStatus'])
 
+    def test_new_small_and_event_batches_must_fit_phone_handoff(self):
+        for samples, events, pages in [(11, 0, 1), (0, 15, 15), (9, 6, 15)]:
+            with self.subTest(samples=samples, events=events, pages=pages):
+                self.r = history4.Recovery(self.store, {})
+                self.start()
+                self.r.plan.update(archive_after=True, limit=99, backedUp=10)
+                for n in range(events):
+                    body = bytes([48, n, 3, 0]) + struct.pack('<I', self.t-1) + bytes(4)
+                    self.r.receive(p.DATA, p.frame(body), self.t)
+                for n in range(samples):
+                    body = bytes([47, 24, 0]) + struct.pack('<II', n, self.t-1) + bytes(85)
+                    self.r.receive(p.DATA, p.frame(body), self.t)
+                self.batch(n=0, cursor=100+pages)
+                self.assertIsNone(self.r.poll(4, 2, True))
+                self.assertEqual(self.r.state['historyProgress']['rejected'],
+                                 dict(pages=pages, samples=samples, events=events,
+                                      v24=samples, v25=0, repeated=0,
+                                      discontinuities=0, wrapChanged=False))
+                self.assertEqual(self.r.plan['cursor'], 100)
+                self.assertIsNone(self.r.replay)
+                self.assertIsNone(self.r.plan.get('pending'))
+                self.assertFalse(self.r.active)
+
+    def event_position(self):
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10, pending=None)
+        self.r.save()
+        self.db.execute("""CREATE TABLE history_aux(
+            fingerprint BLOB PRIMARY KEY, t INTEGER, received REAL, raw BLOB)""")
+        known = p.frame(bytes([50, 0, 2, 0]) + struct.pack('<I', self.t-30) + bytes(56))
+        self.db.execute("INSERT INTO history_aux VALUES (?,?,?,?)", (b'old', self.t-30, self.t, known))
+        self.db.commit()
+        anchor = self.store.path.with_name('reviewed-event-position.json')
+        anchor.write_text(json.dumps(self.r.plan))
+        anchor.chmod(0o600)
+        return anchor
+
+    def event_read(self, seq, fault=None):
+        self.r = history4.Recovery(self.store, {}, self.r.replay)
+        self.start()
+        for i in range(49 if fault == 'short' else 50):
+            sn = (i + seq + int(fault == 'skip' and i > 24)) % 256
+            stamp = self.t-2
+            if i == 25 and fault == 'clock':
+                stamp -= 1
+            if fault == 'before':
+                stamp -= 100
+            val = i - 1 if fault == 'duplicate' and i == 25 else i
+            if fault == 'changed' and i == 25:
+                val = 200
+            body = bytes([50, sn, 3 if fault == 'unknown' else 2, int(fault == 'subtype')])
+            raw = p.frame(body + struct.pack('<II', stamp, val) + bytes(52))
+            if fault == 'crc' and i == 25:
+                raw = raw[:-1] + bytes([raw[-1] ^ 1])
+            self.r.receive(p.DATA, raw, self.t)
+        self.batch(n=int(fault == 'mixed'), cursor=116 if fault == 'end' else 117,
+                   wrap=4 if fault == 'wrap' else 3)
+        if fault == 'race':
+            stale = dict(self.r.plan, backedUp=99)
+            self.r.save(stale)
+        return self.r.poll(4, 2, fault != 'loss')
+
+    def test_reviewed_mac_event_position_needs_three_matches_and_range_confirmation(self):
+        self.event_position()
+        for seq in (240, 1):
+            self.assertIsNone(self.event_read(seq))
+            self.assertIsNotNone(self.r.retry_at)
+            self.assertIsNone(self.r.plan['pending'])
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM history_aux").fetchone()[0], 1)
+        self.assertEqual(self.event_read(123), p.command(23, 4, b'\x01' + struct.pack('<II', 117, 3)))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM history_aux").fetchone()[0], 51)
+        self.assertEqual(self.r.plan['pending'], 117)
+        self.assertEqual(self.r.plan['cursor'], 100)
+        self.r.receive(p.RESPONSE, p.frame(bytes([36, 0, 23, 0, 1])), self.t)
+        self.assertFalse(self.r.active)
+        self.assertIsNotNone(self.r.retry_at)
+        resumed = history4.Recovery(self.store, {})
+        resumed.check_range((0, 0, 222, 117, 3, 131072, 0, 0))
+        self.assertEqual(resumed.plan['cursor'], 117)
+        self.assertEqual(resumed.plan['backedUp'], 10)
+        self.assertIsNone(resumed.plan['pending'])
+        self.assertNotIn('pendingEventDigest', resumed.plan)
+
+    def test_event_position_rejects_mismatch_and_stale_grants(self):
+        anchor = self.event_position()
+        for fault in ('clock', 'before', 'duplicate', 'skip', 'unknown', 'crc', 'changed',
+                      'short', 'mixed', 'loss', 'wrap', 'end', 'permission', 'subtype', 'race'):
+            with self.subTest(fault=fault):
+                self.r = history4.Recovery(self.store, {})
+                self.assertIsNone(self.event_read(70))
+                self.assertIsNone(self.event_read(140))
+                if fault == 'permission':
+                    anchor.chmod(0o644)
+                self.assertIsNone(self.event_read(210, fault))
+                anchor.chmod(0o600)
+                self.assertIsNone(self.r.plan.get('pending'))
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM history_aux").fetchone()[0], 1)
+        self.r.save()
+        anchor.unlink()
+        self.r = history4.Recovery(self.store, {})
+        self.assertIsNone(self.event_read(90))
+        self.assertIsNone(self.r.replay)
+
+    def test_event_position_failed_independent_read_never_yields_receipt(self):
+        self.event_position()
+        self.assertIsNone(self.event_read(40))
+        self.assertIsNone(self.event_read(100))
+        with patch.object(history4.Recovery, 'verify_saved', return_value=False) as verify:
+            self.assertIsNone(self.event_read(160))
+            verify.assert_called_once()
+            self.assertEqual(len(verify.call_args.args[0]), 50)
+        self.assertFalse(self.r.active)
+        self.assertEqual(self.r.plan['cursor'], 100)
+        self.r = history4.Recovery(self.store, {})
+        self.r.check_range((0, 0, 222, 100, 3, 131072, 0, 0))
+        self.assertIsNone(self.event_read(1, 'changed'))
+        self.assertIsNone(self.r.replay)
+        self.assertIsNone(self.event_read(2))
+        self.assertIsNone(self.event_read(3))
+        self.assertEqual(self.event_read(4)[6], 23)
+
+    def test_plan_and_ownership_must_match_at_independent_readback(self):
+        self.event_position()
+        self.assertIsNone(self.event_read(30))
+        self.assertIsNone(self.event_read(80))
+        verify = self.r.verify_saved.__func__
+        def changed(reader, records, cursor):
+            reader.save(dict(reader.plan, backedUp=999))
+            self.assertFalse(verify(reader, records, cursor))
+            reader.save()
+            self.db.execute("UPDATE meta SET v=? WHERE k='collect_since'", (str(self.t-20),))
+            self.db.commit()
+            return verify(reader, records, cursor)
+        with patch.object(history4.Recovery, 'verify_saved', changed):
+            self.assertIsNone(self.event_read(140))
+        self.assertEqual(self.r.state['historyStatus'], 'Paused · archive verification failed')
+
     def test_large_limits(self):
         for count,pages in [(61,6),(90,15),(129,14)]:
             with self.subTest(count=count,pages=pages):
@@ -343,3 +556,39 @@ class Guard(unittest.TestCase):
                 self.assertIsNone(self.large_batch(count,pages))
                 self.assertIsNone(self.r.replay)
                 self.assertFalse(self.r.active)
+
+    def test_failed_receipt_preserves_pending_confirmation(self):
+        self.start()
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10,
+                           pending=105, pendingNew=50, pendingCount=50)
+        self.r.save()
+        before_plan = dict(self.r.plan)
+        self.r.accepted = True
+        for i in range(50):
+            b = bytes([47, 24, 0]) + struct.pack('<II', i, self.t - 1) + bytes(85)
+            self.r.receive(p.DATA, p.frame(b), self.t)
+        self.batch(n=0, cursor=110)
+        with patch.object(self.store, 'add', return_value='unknown'):
+            self.assertIsNone(self.r.poll(4, 2, True))
+        self.assertEqual(self.r.plan, before_plan)
+        self.assertTrue(self.r.accepted)
+        saved = json.loads(self.db.execute("SELECT v FROM meta WHERE k='history4'").fetchone()[0])
+        self.assertEqual(saved, before_plan)
+
+    def test_check_range_save_failure_preserves_plan(self):
+        # Confirming pending == cursor must not mutate memory if SQLite save fails.
+        self.r.plan.update(pending=105, pendingNew=10, pendingCount=50)
+        self.r.accepted = True
+        self.r.save()
+        before = dict(self.r.plan)
+        with patch.object(self.r, 'save', side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.r.check_range((0, 0, 222, 105, 3, 131072, 0, 0))
+        self.assertEqual(self.r.plan, before)
+        self.assertTrue(self.r.accepted)
+
+        # Clearing an unaccepted pending cursor must also preserve memory if save fails.
+        with patch.object(self.r, 'save', side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.r.check_range((0, 0, 222, 100, 3, 131072, 0, 0))
+        self.assertEqual(self.r.plan, before)

@@ -1,8 +1,10 @@
 package local.straplab.phone;
 
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
 
 import org.json.JSONArray;
@@ -12,6 +14,57 @@ import org.json.JSONObject;
 /** One authenticated exchange. A Mac receipt is distinct from Drive verification. */
 final class PixelSync {
     static final int LIMIT = 128;
+    static final int STORAGE_FIELDS = 5, UPLOAD_FIELDS = 9;
+    private static final long MAX_EPOCH_SECOND = 253402300799L; // End of UTC year 9999.
+
+    // Owned by the serial sync worker. The Mac omits repeated grants on the
+    // same connection. Never carry report capabilities across connections.
+    static final class Reports<T> {
+        private WeakReference<T> session = new WeakReference<>(null);
+        private int count;
+        private final HashSet<String> reported = new HashSet<>();
+        private List<String> pending;
+
+        int fields(T link) {
+            if (session.get() != link) {
+                session = new WeakReference<>(link);
+                count = 0;
+                reported.clear();
+                pending = null;
+            }
+            return count;
+        }
+
+        // Scope the optimization to one authenticated connection. The next
+        // connection always reconciles all outstanding single-use links.
+        List<String> unreported(T link, List<String> used) {
+            fields(link);
+            pending = used;
+            List<String> delta = new ArrayList<>();
+            for (String id : used) if (!reported.contains(id)) delta.add(id);
+            return delta;
+        }
+
+        void accept(T link, JSONObject grant, boolean usedAccepted) {
+            fields(link);
+            if (pending != null && usedAccepted) {
+                reported.clear();
+                reported.addAll(pending);
+            }
+            pending = null;
+            if (grant == null) return;
+            if (!Boolean.TRUE.equals(grant.opt("storageReport"))) count = 0;
+            else count = Boolean.TRUE.equals(grant.opt("uploadReport")) ? UPLOAD_FIELDS : STORAGE_FIELDS;
+        }
+    }
+
+    static boolean validStorage(long[] counters) {
+        if (counters == null || (counters.length != STORAGE_FIELDS && counters.length != UPLOAD_FIELDS))
+            return false;
+        for (long value : counters) if (value < 0 || value >= (1L << 53)) return false;
+        return counters.length == STORAGE_FIELDS || (counters[5] <= MAX_EPOCH_SECOND
+                && counters[6] <= 599 && counters[7] <= 12 && counters[8] <= MAX_EPOCH_SECOND);
+    }
 
     static final class Request {
         final long sentThrough, previousAck, after;
@@ -23,6 +76,16 @@ final class PixelSync {
 
         Request(String source, String mode, long ack, long after, List<Frame> frames,
                 List<String> used) {
+            this(source, mode, ack, after, frames, used, false);
+        }
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames,
+                List<String> used, boolean historyReady) {
+            this(source, mode, ack, after, frames, used, historyReady, null);
+        }
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames,
+                List<String> used, boolean historyReady, long[] storage) {
             if (!source.matches("[a-f0-9]{32}") || !mode.matches("off|live|claim|standby")
                     || ack < 0 || after < 0 || frames.size() > LIMIT || used.size() > LIMIT) {
                 throw new IllegalArgumentException();
@@ -32,6 +95,16 @@ final class PixelSync {
             // All variable strings are restricted to ASCII without JSON delimiters.
             StringBuilder buffer = new StringBuilder("{\"v\":1,\"source\":\"").append(source)
                     .append("\",\"mode\":\"").append(mode).append("\",\"after\":").append(after);
+            if (historyReady) buffer.append(",\"historyReady\":true");
+            if (storage != null) {
+                if (!validStorage(storage)) throw new IllegalArgumentException();
+                buffer.append(",\"rrSources\":true,\"storage\":[");
+                for (int i = 0; i < storage.length; i++) {
+                    if (i > 0) buffer.append(',');
+                    buffer.append(storage[i]);
+                }
+                buffer.append(']');
+            }
             if (!used.isEmpty()) {
                 buffer.append(",\"used\":[");
                 for (int i = 0; i < used.size(); i++) {
@@ -74,7 +147,7 @@ final class PixelSync {
         }
 
         String json() {
-            if (!channel.matches("hr|data|response|battery") || raw.length == 0
+            if (!channel.matches("hr|data|response|battery|history|history-event|history-end") || raw.length == 0
                     || raw.length > 8196 || time <= 0 || seq < 1) {
                 throw new IllegalArgumentException("Invalid stored frame");
             }
@@ -85,12 +158,16 @@ final class PixelSync {
 
     static final class Observation {
         final long id, time;
+        final int rrSource;
         final Integer bpm;
         final double[] rr;
         final Double battery;
 
         Observation(JSONArray row) throws JSONException {
-            check(row.length() == 5);
+            check(row.length() == 5 || row.length() == 6);
+            long source = row.length() == 6 ? integer(row.get(5)) : 2;
+            check(source == 2 || (source >= 4 && source <= 7));
+            rrSource = (int)source;
             id = integer(row.get(0));
             time = integer(row.get(1));
             check(time > 0 && time <= System.currentTimeMillis() + 300000);
@@ -115,20 +192,40 @@ final class PixelSync {
         final long ack, verified, macVerified, after, since;
         final String role;
         final JSONObject drive;
+        final boolean usedAccepted;
+        final HistoryReader.Grant history;
         final boolean more;
         final List<Observation> rows = new ArrayList<>();
+
+        boolean sameGrant(HistoryReader.Grant current) {
+            return history == null ? current == null : history.sameArchive(current)
+                    && history.cursor == current.cursor && history.pending == current.pending;
+        }
+
+        boolean unchanged(long localAck, long localVerified, long remote, long boundary,
+                          HistoryReader.Grant current) {
+            return rows.isEmpty() && ack == localAck && verified == localVerified
+                    && after == remote && since == boundary && sameGrant(current);
+        }
 
         Reply(Request request, String json, long highestLocalSeq) throws JSONException {
             JSONObject data = new JSONObject(json);
             check(integer(data.get("v")) == 1);
             role = data.getString("role");
             drive = data.optJSONObject("drive");
+            usedAccepted = Boolean.TRUE.equals(data.opt("usedAccepted"));
             check(role.matches("mac|pixel|wait"));
             ack = integer(data.get("ack"));
             verified = integer(data.get("verified"));
             macVerified = data.has("macVerified") ? integer(data.get("macVerified")) : 0;
             since = data.has("since") ? integer(data.get("since")) : 0;
             check(since <= System.currentTimeMillis() + 300000);
+            JSONObject plan = data.optJSONObject("history");
+            history = plan == null ? null : new HistoryReader.Grant(since,
+                    Math.toIntExact(integer(plan.get("limit"))),
+                    Math.toIntExact(integer(plan.get("cursor"))),
+                    Math.toIntExact(integer(plan.get("pending"))),
+                    Math.toIntExact(integer(plan.get("wrap"))), 0, 0);
             after = integer(data.get("after"));
             check(ack <= request.sentThrough && ack <= highestLocalSeq
                     && verified <= ack && after >= request.after);

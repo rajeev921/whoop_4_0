@@ -64,9 +64,11 @@ class Retention(unittest.TestCase):
         self.store.add(p.HR, HR, t)
         restored = self.restore()
         first = self.run_pass(restored)
-        self.assertEqual((first['raw'], first['summarized']), (2, 0))
+        self.assertEqual((first['raw'], first['summarized']), (3, 0))
         self.assertEqual(self.db.execute("SELECT raw FROM packets WHERE id=2").fetchone()[0], b'')
-        self.assertEqual(self.db.execute("SELECT raw FROM packets WHERE id=4").fetchone()[0], HR)
+        raw, vals = self.db.execute("SELECT raw,vals FROM packets WHERE id=4").fetchone()
+        self.assertEqual(raw, b'')
+        self.assertEqual(json.loads(vals)['rr'], [1000])
         self.assertEqual(self.run_pass(restored)['raw'], 0)
         restored.execute('UPDATE packets SET raw=? WHERE id=2', (motion(t-1),))
         second = self.run_pass(restored, 31)
@@ -82,6 +84,75 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM retained_waves").fetchone()[0], 0)
         self.assertEqual(self.db.execute('SELECT id FROM packets ORDER BY id').fetchall(), [(1,), (5,)])
 
+    def test_exact_48h_boundary_uses_later_time_and_preserves_overlap_detection(self):
+        t = self.now - 2*DAY
+        self.store.add(p.DATA, motion(t), t)
+        self.store.add(p.HR, HR, t+1)
+        self.store.add(p.BATTERY, bytes([77]), t)
+        self.db.execute("UPDATE packets SET wave=? WHERE id=2", ('{"x":[1,2]}',))
+        restored = self.restore()
+        self.assertEqual(self.run_pass(restored)['raw'], 1)
+        self.assertEqual(self.db.execute("SELECT raw,wave FROM packets WHERE id=2").fetchone(),
+                         (b'', '{}'))
+        self.assertEqual(self.db.execute("SELECT raw FROM packets WHERE id=3").fetchone(), (HR,))
+        self.assertEqual(self.db.execute("SELECT raw FROM packets WHERE id=4").fetchone(), (bytes([77]),))
+        self.assertEqual(retention.compact(self.db, restored, now=self.now+1)['raw'], 1)
+        pixel_sync.Handoff(self.db)
+        with self.db:
+            frame = [1, t*1000, 'data', base64.b64encode(motion(t)).decode()]
+            packets = pixel_sync.decode_batch([frame], self.store.since, self.now)
+            pixel_sync._import(self.db, 'b'*32, packets)
+        self.assertEqual(self.db.execute("SELECT kind FROM packets WHERE id=6").fetchone(),
+                         ('pixel-overlap',))
+        self.assertFalse(retention.overlap(self.db, 'motion', t, 5, motion(t+1)))
+        restored.execute("UPDATE packets SET wave='{}' WHERE id=2")
+        self.assertEqual(self.run_pass(restored, 31)['skipped'], 1)
+
+    def test_phone_history_needs_verified_marker_and_proven_progress(self):
+        t = self.now - 2*DAY - 10
+        plan = dict(since=self.store.since, cursor=100, limit=95, wrap=3,
+                    archive_after=True, backedUp=50, pending=101)
+        source = 'b'*32
+        pixel_sync.Handoff(self.db)
+        sample = p.frame(bytes([47,24,0]) + struct.pack('<II', 1, t) + bytes(85))
+        marker = struct.pack('<II', 100, 1) + p.frame(
+            bytes([49,1,2]) + bytes(10) + struct.pack('<II', 101, 3) + bytes(3))
+        frames = [[1, (t+1)*1000, 'history', base64.b64encode(sample).decode()],
+                  [2, (t+2)*1000, 'history-end', base64.b64encode(marker).decode()]]
+        with self.db:
+            self.db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
+            self.db.execute("INSERT INTO pixel_history_sources VALUES(?,?,?,?)",
+                            (source, self.store.since, 95, 3))
+            pixel_sync._import(self.db, source, pixel_sync.decode_batch(frames, self.store.since, self.now))
+            self.db.execute("UPDATE pixel_sources SET verified=1")
+        restored = self.restore()
+        self.assertEqual(self.run_pass(restored)['raw'], 0)
+        with self.db:
+            self.db.execute("UPDATE pixel_sources SET verified=2")
+        self.assertEqual(self.run_pass(restored)['raw'], 0)
+        with self.db:
+            plan.update(cursor=101, pending=102)
+            self.db.execute("UPDATE meta SET v=? WHERE k='history4'", (json.dumps(plan),))
+        self.assertEqual(self.run_pass(restored)['raw'], 1)
+        self.assertEqual(self.db.execute("SELECT raw,fingerprint FROM packets WHERE id=2").fetchone(),
+                         (b'', hashlib.sha256(sample).digest()))
+        self.assertEqual(self.db.execute("SELECT raw FROM packets WHERE id=3").fetchone(), (marker,))
+        self.assertEqual(self.run_pass(restored, 31)['summarized'], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pixel_history_batches").fetchone(), (1,))
+
+    def test_mac_pending_must_be_provably_later_than_the_archived_batch(self):
+        plan = dict(since=self.store.since, cursor=100, limit=95, wrap=3,
+                    archive_after=True, backedUp=50, pending=101)
+        self.db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
+        sample = p.frame(bytes([47,24,0]) + struct.pack('<II', 1, self.old) + bytes(85))
+        self.store.add(p.DATA, sample, self.old+1)
+        restored = self.restore()
+        for cursor, wrap, expected in ((114, 3, 0), (115, 4, 0), (115, 3, 1)):
+            with self.db:
+                plan.update(cursor=cursor, pending=cursor+1, wrap=wrap)
+                self.db.execute("UPDATE meta SET v=? WHERE k='history4'", (json.dumps(plan),))
+            self.assertEqual(self.run_pass(restored)['summarized'], expected)
+
     def test_verification_required_for_both_machines(self):
         pixel_sync.Handoff(self.db)
         self.store.add(p.HR, HR, self.old)
@@ -95,6 +166,13 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.run_pass(restored)['summarized'], 0)
         with self.db:
             self.db.execute("UPDATE pixel_sources SET verified=1")
+            self.db.execute("UPDATE pixel_packets SET digest=x'01'")
+        self.assertEqual(self.run_pass(restored)['summarized'], 0)
+        with self.db:
+            self.db.execute("DELETE FROM pixel_packets")
+        self.assertEqual(self.run_pass(restored)['summarized'], 0)
+        with self.db:
+            self.db.execute("INSERT INTO pixel_packets VALUES('p',1,2,x'00')")
         self.assertEqual(self.run_pass(restored)['summarized'], 1)
         self.assertEqual(self.db.execute('SELECT seq FROM pixel_packets').fetchall(), [(1,)])
         self.assertEqual(self.db.execute("SELECT id FROM packets ORDER BY id").fetchall(),
@@ -115,11 +193,21 @@ class Retention(unittest.TestCase):
         with self.db:
             self.db.execute('UPDATE pixel_sources SET verified=4')
         restored = self.restore()
+        self.db.execute("""CREATE TABLE retained_pixel_proofs(
+            source TEXT, block INTEGER, digests BLOB NOT NULL,
+            PRIMARY KEY(source,block)) WITHOUT ROWID""")
+        self.db.execute("""CREATE TRIGGER stop_proof BEFORE INSERT ON retained_pixel_proofs
+                           BEGIN SELECT RAISE(IGNORE); END""")
+        with self.assertRaisesRegex(ValueError, 'replay proof'):
+            self.run_pass(restored)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 6)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM pixel_packets").fetchone()[0], 4)
+        self.db.execute("DROP TRIGGER stop_proof")
         self.assertEqual(self.run_pass(restored)['summarized'], 4)
         self.assertEqual(self.db.execute(
             "SELECT seq FROM pixel_packets ORDER BY seq").fetchall(), [(3,), (4,)])
         with self.assertRaises(ValueError):
-            send(1, 2)  # No replay is accepted without the original digest.
+            send(1, 2)  # Archived proofs do not expand local sync permissions.
         self.assertEqual(send(3, 4)['ack'], 4)  # Lost last reply can still recover.
         reply = send(5)
         self.assertEqual((reply['ack'], reply['verified']), (5, 4))
@@ -146,7 +234,7 @@ class Retention(unittest.TestCase):
             self.run_pass(self.db)
 
     def test_receipt_pending_and_late_imports_do_not_expire(self):
-        plan = dict(since=self.store.since, pending=45, cursor=44, limit=4,
+        plan = dict(since=self.store.since, pending=45, cursor=44, limit=4, wrap=2,
                     archive_after=True, backedUp=50)
         self.db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
         for i, received in enumerate((self.old+1, self.now)):
@@ -157,6 +245,10 @@ class Retention(unittest.TestCase):
         restored = self.restore()
         self.assertEqual(self.run_pass(restored)['summarized'], 0)
         plan.update(pending=None, cursor=45)
+        with self.db:
+            self.db.execute("UPDATE meta SET v=? WHERE k='history4'", (json.dumps(plan),))
+        self.assertEqual(self.run_pass(restored)['summarized'], 0)
+        plan.update(cursor=59)
         with self.db:
             self.db.execute("UPDATE meta SET v=? WHERE k='history4'", (json.dumps(plan),))
         self.assertEqual(self.run_pass(restored)['summarized'], 1)
@@ -185,11 +277,35 @@ class Retention(unittest.TestCase):
                          [retention.PAGE+10, 72*(retention.PAGE+10), 72, 72])
         self.assertEqual(self.db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
 
+    def test_wave_repacking_reuses_pages_and_rolls_back_an_incomplete_reinsert(self):
+        t = self.now - 3*DAY
+        for i in range(retention.PAGE*4):
+            self.store.add(p.DATA, motion(t+i), t+i)
+            self.store.add(p.HR, HR, t+i)
+        restored = self.restore()
+        def active_pages():
+            return (self.db.execute('PRAGMA page_count').fetchone()[0]
+                    - self.db.execute('PRAGMA freelist_count').fetchone()[0])
+        before = active_pages()
+        self.db.execute("""CREATE TRIGGER stop_repack BEFORE INSERT ON packets
+                           WHEN new.id=4 BEGIN SELECT RAISE(IGNORE); END""")
+        with self.assertRaisesRegex(ValueError, 'Repacked'):
+            self.run_pass(restored)
+        self.assertEqual(self.db.execute("SELECT * FROM packets ORDER BY id").fetchall(),
+                         restored.execute("SELECT * FROM packets ORDER BY id").fetchall())
+        self.db.execute("DROP TRIGGER stop_repack")
+        self.assertEqual(self.run_pass(restored)['raw'], retention.PAGE*8)
+        self.assertLess(active_pages(), before)
+        fields = 'id,received,t,kind,channel,vals,fingerprint'
+        self.assertEqual(self.db.execute(f"SELECT {fields} FROM packets ORDER BY id").fetchall(),
+                         restored.execute(f"SELECT {fields} FROM packets ORDER BY id").fetchall())
+        self.assertEqual(self.db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+
     def aux_restore(self):
         base = self.store.path.parent
         (base / 'collection-start').write_text(str(self.store.since))
         (base / 'selected-whoop.sha256').write_text('a'*64)
-        plan = dict(since=self.store.since, pending=None, cursor=45, limit=4,
+        plan = dict(since=self.store.since, pending=None, cursor=45, limit=4, wrap=2,
                     archive_after=True, backedUp=50)
         previous = (2, '000000000002-'+'c'*64+'.slv', 1, 1)
         with self.db:
@@ -213,7 +329,21 @@ class Retention(unittest.TestCase):
         restored = sqlite3.connect(':memory:')
         self.addCleanup(restored.close)
         restored.deserialize(vault.snapshot(base, previous))
+        with self.db:
+            self.db.execute("UPDATE meta SET v=json_set(v,'$.cursor',59) WHERE k='history4'")
         return restored
+
+    def test_settled_cursor_cannot_release_an_unpublished_history_batch(self):
+        restored = self.aux_restore()
+        for cursor in (45, 58):
+            with self.db:
+                self.db.execute("UPDATE meta SET v=json_set(v,'$.cursor',?) WHERE k='history4'",
+                                (cursor,))
+            self.assertEqual(self.run_pass(restored)['auxiliary'], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM history_aux").fetchone()[0], 5)
+        with self.db:
+            self.db.execute("UPDATE meta SET v=json_set(v,'$.cursor',59) WHERE k='history4'")
+        self.assertEqual(self.run_pass(restored)['auxiliary'], 2)
 
     def test_auxiliary_exact_restore_latest_late_and_repeat(self):
         restored = self.aux_restore()
@@ -239,7 +369,7 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.run_pass(restored)['auxiliary'], 0)
         with self.db:
             self.db.execute("UPDATE vault_receipts SET aux=5 WHERE n=3")
-            self.db.execute("UPDATE meta SET v=json_set(v,'$.pending',46) WHERE k='history4'")
+            self.db.execute("UPDATE meta SET v=json_set(v,'$.cursor',45,'$.pending',46) WHERE k='history4'")
         self.assertEqual(self.run_pass(restored)['auxiliary'], 0)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM history_aux').fetchone()[0], 5)
         self.assertEqual(self.db.execute(

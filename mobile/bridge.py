@@ -1,14 +1,17 @@
 """One private Wi-Fi interface, one paired Android client, no recorder controls."""
 from contextlib import closing
+import ctypes
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gzip
+import inspect
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import subprocess
 import sys
@@ -22,10 +25,65 @@ APK_PORT = 28444
 APK = 'Strap-Lab.apk'
 PAIR_PAGE = 'Pair Android.html'
 NETWORKS = tuple(map(ipaddress.ip_network, ('192.168.0.0/16', '172.16.0.0/12', '10.0.0.0/8')))
-REPORTS = {f'/report?span={s}': s for s in (3600, 21600, 86400, 604800)}
+REPORTS = {f'/report?span={s}': s for s in (300, 3600, 21600, 86400, 604800)}
+
+
+class _SockAddr(ctypes.Structure):
+    _fields_ = [('sa_len', ctypes.c_uint8), ('sa_family', ctypes.c_uint8), ('sa_data', ctypes.c_uint8 * 14)]
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [
+    ('ifa_next', ctypes.POINTER(_IfAddrs)),
+    ('ifa_name', ctypes.c_char_p),
+    ('ifa_flags', ctypes.c_uint),
+    ('ifa_addr', ctypes.POINTER(_SockAddr)),
+    ('ifa_netmask', ctypes.POINTER(_SockAddr)),
+    ('ifa_dstaddr', ctypes.POINTER(_SockAddr)),
+    ('ifa_data', ctypes.c_void_p),
+]
+_LIBC = None
+
+
+def _getifaddrs_en0():
+    global _LIBC
+    if _LIBC is None:
+        lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        lib.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+        lib.getifaddrs.restype = ctypes.c_int
+        lib.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+        lib.freeifaddrs.restype = None
+        _LIBC = lib
+    head = ctypes.POINTER(_IfAddrs)()
+    if _LIBC.getifaddrs(ctypes.byref(head)) != 0:
+        return None
+    try:
+        cur = head
+        while cur:
+            ifa = cur.contents
+            if ifa.ifa_name == b'en0' and ifa.ifa_addr and ifa.ifa_netmask:
+                sa = ifa.ifa_addr.contents
+                nm = ifa.ifa_netmask.contents
+                if sa.sa_family == socket.AF_INET and nm.sa_family == socket.AF_INET:
+                    addr = socket.inet_ntop(socket.AF_INET, bytes(sa.sa_data[2:6]))
+                    mask = socket.inet_ntop(socket.AF_INET, bytes(nm.sa_data[2:6]))
+                    network = ipaddress.ip_network((addr, mask), strict=False)
+                    if any(network.subnet_of(private) for private in NETWORKS):
+                        return addr, network
+            cur = ifa.ifa_next
+        return None
+    finally:
+        _LIBC.freeifaddrs(head)
 
 
 def interface():
+    try:
+        return _getifaddrs_en0()
+    except OSError:
+        pass
     info = subprocess.check_output(['/sbin/ifconfig', 'en0'], text=True)
     found = re.search(r'inet ([0-9.]+) netmask (0x[0-9a-fA-F]+)', info)
     if found:
@@ -98,38 +156,106 @@ class Pairing:
             return 200
 
 
-def snapshot(base, span):
-    import archive
+def _snapshot_from_db(db, base, span):
     import lab
     import coach
-    with closing(archive.readonly(base / 'strap.sqlite')) as db:
-        db.execute('PRAGMA query_only=ON')
-        db.execute('BEGIN')
+    db.execute('BEGIN')
+    try:
         pin = db.execute("SELECT v FROM meta WHERE k='device'").fetchone()
         start = db.execute("SELECT v FROM meta WHERE k='collect_since'").fetchone()
         if (not pin or not start or pin[0] == 'demo'
                 or not secrets.compare_digest(pin[0], (base / 'selected-whoop.sha256').read_text().strip())
                 or float(start[0]) != float((base / 'collection-start').read_text())):
             raise ValueError('Archive selection mismatch')
-        d = lab.api(db, '/api/monitor', {'span': str(span)}, {})
+        # A companion can be updated independently of the recorder.
+        options = {'prefetch_coach': True} if 'prefetch_coach' in inspect.signature(lab.api).parameters else {}
+        d = lab.api(db, '/api/monitor', {'span': str(span)}, {}, **options)
         d['state'] = {'state': 'Snapshot', 'model': 'Private recording'}
         d['coach'] = coach.summary(db, now=d['now'])
         return json.dumps(d, allow_nan=False, separators=(',', ':')).encode()
+    finally:
+        if db.in_transaction:
+            db.execute('ROLLBACK')
+
+
+def snapshot(base, span):
+    import archive
+    with closing(archive.readonly(base / 'strap.sqlite')) as db:
+        db.execute('PRAGMA query_only=ON')
+        return _snapshot_from_db(db, base, span)
+
+
+class SnapshotReader:
+    """Reuse one read-only SQLite connection so page cache stays warm across polls."""
+
+    def __init__(self, base):
+        import archive
+        self.base = Path(base)
+        self.lock = threading.Lock()
+        self.db = None
+        self.ino = None
+        # A companion can be upgraded independently. Older recorders only
+        # expose a thread-bound reader. Never share that connection between
+        # workers or mistake a read error for an incompatible interface.
+        self.reusable = 'check_same_thread' in inspect.signature(archive.readonly).parameters
+
+    def _open(self):
+        import archive
+        path = self.base / 'strap.sqlite'
+        ino = path.stat().st_ino
+        if self.db is not None and self.ino != ino:
+            self._close()
+        if self.db is None:
+            db = archive.readonly(path, check_same_thread=False)
+            try:
+                db.execute('PRAGMA query_only=ON')
+            except Exception:
+                db.close()
+                raise
+            self.db = db
+            self.ino = ino
+        return self.db
+
+    def __call__(self, span):
+        with self.lock:
+            if not self.reusable:
+                return snapshot(self.base, span)
+            try:
+                return _snapshot_from_db(self._open(), self.base, span)
+            except Exception:
+                self._close()
+                raise
+
+    def _close(self):
+        if self.db is not None:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            self.db = None
+            self.ino = None
+
+    def close(self):
+        with self.lock:
+            self._close()
 
 
 class Reports:
-    def __init__(self, read):
+    def __init__(self, read, ttl=4):
         self.read = read
+        self.ttl = ttl
         self.lock = threading.Lock()
-        self.cache = {}
+        self.cache = None
 
     def fetch(self, span):
         with self.lock:
-            entry = self.cache.get(span)
-            if entry is None or time.monotonic() - entry[0] > 8:
+            # The Pixel rejects older reports. Returning to an earlier span
+            # must never replay a snapshot from before the last range switch.
+            if (self.cache is None or self.cache[0] != span
+                    or time.monotonic() - self.cache[1] > self.ttl):
                 raw = self.read(span)
-                self.cache[span] = time.monotonic(), raw, gzip.compress(raw, compresslevel=3)
-            return self.cache[span][1:]
+                self.cache = span, time.monotonic(), raw, gzip.compress(raw, compresslevel=3)
+            return self.cache[2:]
 
 
 class Handler(BaseHTTPRequestHandler):

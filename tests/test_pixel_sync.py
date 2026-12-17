@@ -29,10 +29,15 @@ def pulse(t):
     return p.frame(struct.pack('<BBIHBBH', 40, 4, t, 3, 74, 1, 827) + bytes(8))
 
 
-def burst(t, version):
+def burst(t, version, *, active=True):
     frame = bytearray(1920 if version == 10 else 1924)
     frame[:2] = bytes([43, version])
     struct.pack_into('<I', frame, 7, t)
+    if version == 11:
+        frame[15] = 4
+        frame[1290:1292] = bytes([2, 200])
+        if active:
+            frame[1289] = 50
     return p.frame(frame)
 
 
@@ -164,6 +169,9 @@ class PixelTests(unittest.TestCase):
         self.assertFalse(rest['more'])
         self.assertEqual(len(rest['rows']), 2)
         self.assertEqual(rest['after'], 517)
+        labelled = self.send(rrSources=True)
+        self.assertEqual(labelled['rows'][:2], [page['rows'][0]+[7], page['rows'][1]+[2]])
+        self.assertEqual(labelled['after'], page['after'])
         self.assertEqual(monitor.overview(self.db, {}, 300, self.now)['rr']['n'], 1)
 
     def test_handoff_requires_a_fresh_claim_and_disconnected_mac(self):
@@ -203,7 +211,10 @@ class PixelTests(unittest.TestCase):
                 self.assertTrue(self.handoff.released())
                 for elapsed in range(10, attempt, 10):
                     clock.return_value += 10
-                    self.assertEqual(self.send(mode=mode)['role'], 'pixel')
+                    # The maintenance window case represents a recording phone,
+                    # not a stalled link that only renews its heartbeat.
+                    rows = [self.row(elapsed // 10, when=clock.return_value)] if mode == 'live' else []
+                    self.assertEqual(self.send(*rows, mode=mode)['role'], 'pixel')
                 clock.return_value += 10
                 self.assertEqual(self.send(mode=mode)['role'], 'mac')
                 self.assertTrue(self.handoff.released())  # GATT stop hasn't completed
@@ -214,6 +225,76 @@ class PixelTests(unittest.TestCase):
                 self.assertEqual(self.send(mode='standby')['role'], 'wait')
         self.assertEqual(json.loads(self.db.execute(
             "SELECT v FROM meta WHERE k='history4'").fetchone()[0]), plan)
+
+    def test_silent_live_phone_releases_only_after_bounded_wait_and_cleanup(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.assertEqual(self.send(mode='claim')['role'], 'wait')
+            self.assertTrue(self.handoff.released())
+            self.assertEqual(self.send(self.row(1), mode='live')['role'], 'pixel')
+            for i in range(1, 14):
+                clock.return_value += 10
+                # Power, zero pulse and an old backlogged reading cannot keep
+                # claiming a live link. Neither can an empty heartbeat.
+                seq = 2 + (i-1)*3
+                rows = [self.row(seq, 'battery', bytes([80]), clock.return_value),
+                        self.row(seq+1, 'hr', bytes([0, 0]), clock.return_value),
+                        self.row(seq+2, when=self.now-300)]
+                reply = self.send(*rows, mode='live')
+                self.assertEqual(reply['role'], 'mac' if i == 13 else 'pixel')
+            self.assertTrue(self.handoff.released())
+            self.assertEqual(self.send(mode='standby')['role'], 'mac')
+            self.assertFalse(self.handoff.released())
+
+    def test_busy_rejoining_phone_and_resume_before_timeout(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.assertEqual(self.send(mode='claim')['role'], 'wait')
+            self.assertTrue(self.handoff.released())
+            for i in range(1, 30):
+                clock.return_value += 10
+                rows = []
+                if i == 12:
+                    rows = [self.row(j, when=self.now-500+j) for j in range(1, 129)]
+                if i == 24:
+                    rows = [self.row(129, when=clock.return_value)]
+                self.assertEqual(self.send(*rows, mode='live')['role'], 'pixel')
+
+    def test_lease_ignores_stale_replays_inactive_optics_and_power_backlogs(self):
+        readings = [self.row(j, when=self.now-501+j) for j in range(1, 129)]
+        packets = sync.decode_batch(readings, self.start, self.now)
+        self.assertTrue(sync._recording_progress(packets, 128, self.now, None))
+        self.assertFalse(sync._recording_progress(packets, 128, self.now, (128, 0)))
+        self.assertFalse(sync._recording_progress(packets, 0, self.now, None))
+        power = [self.row(j, 'battery', bytes([80])) for j in range(1, 129)]
+        self.assertFalse(sync._recording_progress(
+            sync.decode_batch(power, self.start, self.now), 128, self.now, None))
+        raw = burst(self.now, 11, active=False)
+        empty = self.row(1, 'data', raw)
+        self.assertFalse(sync._recording_progress(
+            sync.decode_batch([empty], self.start, self.now), 1, self.now, None))
+        self.send(empty, mode='live')
+        state = {}
+        self.handoff.stream(live.Feed(), state)
+        self.assertEqual(state['pixelSignals'], [])
+        self.assertEqual(self.db.execute("SELECT raw FROM packets").fetchone()[0], raw)
+        skew = sync.decode_batch([self.row(2, when=self.now+7)], self.start, self.now)
+        self.assertTrue(sync._recording_progress(skew, 2, self.now, (1, 0)))
+
+    def test_pixel_freshness_is_per_stream_and_excludes_mac_and_power(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            state = {'last_motion': self.now, 'lastPulse': self.now}
+            feed = live.Feed()
+            self.send(self.row(1, 'battery', bytes([82])), mode='live')
+            self.handoff.stream(feed, state)
+            self.assertEqual(state['pixelSignals'], [])
+            self.assertIn('waiting for sensor data', state['state'])
+            self.send(self.row(2), self.row(3, 'data', burst(self.now, 10)), mode='live')
+            self.handoff.stream(feed, state)
+            self.assertEqual(state['pixelSignals'], ['motion', 'pulse'])
+            clock.return_value += 21
+            self.send(self.row(4, 'data', burst(self.now + 21, 11), self.now + 21), mode='live')
+            self.handoff.stream(feed, state)
+            self.assertEqual(state['pixelSignals'], ['optical'])
+            self.assertIn('waiting for pulse', state['state'])
 
     def test_history_cannot_interrupt_live_pixel_without_matching_consent(self):
         plan = dict(archive_after=True, since=self.start, pending=55, cursor=50)
@@ -298,3 +379,23 @@ class PixelTests(unittest.TestCase):
             with self.assertRaises(asyncio.CancelledError):
                 asyncio.run(recorder.run())
         self.assertEqual(adapter.attempts, 2)
+
+    def test_stream_multiple_motion_frames(self):
+        stamps = [self.now - 2, self.now - 1, self.now]
+        rows = [self.row(seq, 'data', burst(t, 10), when=t)
+                for seq, t in enumerate(stamps, 1)]
+        reply = self.send(*rows, mode='live')
+        self.assertEqual(reply['ack'], 3)
+        feed = live.Feed()
+        state = {}
+        self.handoff.stream(feed, state)
+        published = feed.read(-1, timeout=0)['rows']
+        self.assertEqual(len(published), 3)
+        self.assertEqual([row['t'] for row in published], stamps)
+        self.assertNotIn('wave', published[0])
+        self.assertNotIn('wave', published[1])
+        self.assertIn('ax', published[2]['wave'])
+        self.assertEqual(len(published[2]['wave']['ax']), 100)
+        self.assertEqual([raw for raw, in self.db.execute('SELECT raw FROM packets ORDER BY id')],
+                         [burst(t, 10) for t in stamps])
+        self.assertEqual(state['raw'], 'Pixel stream')

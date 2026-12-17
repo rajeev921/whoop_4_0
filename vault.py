@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import struct
 import subprocess
 import time
 
@@ -18,8 +19,8 @@ import retention
 LIMIT = 20000
 MAX_IMAGE = 160 * 1024**2
 BLOB = re.compile(r'([0-9]{12})-([0-9a-f]{64})[.]slv')
-SMALL = ('meta', 'notes', 'logbook', 'imported', 'external')
-TABLES = ('packets', 'history_aux', 'pixel_packets', 'pixel_sources') + SMALL
+SMALL = ('meta', 'notes', 'logbook', 'imported', 'external', 'pixel_history_sources')
+TABLES = ('packets', 'history_aux', 'pixel_packets', 'pixel_sources', 'pixel_history_batches') + SMALL
 
 
 def check(ok, message='Archive verification failed'):
@@ -74,6 +75,64 @@ def schema(db, name):
                       (name,)).fetchone()[0]
 
 
+def _validate_history(db, since):
+    """Source bindings authorize archived imports, never a new strap grant."""
+    present = tables(db)
+    history = {'pixel_history_sources', 'pixel_history_batches'}
+    if not history & present:
+        # Older generations predate phone history. Never infer enrollment
+        # from a source ID, marker or a separately uploaded tail.
+        check(not db.execute("""SELECT 1 FROM packets
+            WHERE channel IN ('history','history-event','history-end') LIMIT 1""").fetchone())
+        return
+    check((history | {'pixel_sources', 'pixel_packets'}) <= present)
+    for source, start, boundary, wrap, ack in db.execute("""SELECT h.*,s.ack
+            FROM pixel_history_sources h LEFT JOIN pixel_sources s USING(source)"""):
+        check(isinstance(source, str) and re.fullmatch('[a-f0-9]{32}', source)
+              and start == since and type(boundary) is int and 0 < boundary < 131072
+              and type(wrap) is int and 0 <= wrap <= 0xffffffff and ack is not None,
+              'Invalid phone history binding')
+    check(not db.execute("""SELECT 1 FROM packets p
+        LEFT JOIN pixel_packets x ON p.id=x.packet_id
+        LEFT JOIN pixel_history_sources h ON h.source=x.source
+        LEFT JOIN pixel_sources s ON s.source=x.source
+        LEFT JOIN pixel_history_batches b ON b.source=x.source AND b.seq=x.seq
+        WHERE p.channel IN ('history','history-event','history-end') AND
+          (h.source IS NULL OR x.seq NOT BETWEEN 1 AND s.ack OR
+           (p.channel='history-end' AND b.seq IS NULL)) LIMIT 1""").fetchone(),
+          'Unbound phone history packet')
+    # A proof belongs only to the generation containing its original marker.
+    # Its samples may span earlier generations, checked below on full replay.
+    from pixel_sync import _history_values
+    for fields in db.execute("""
+            SELECT b.*,h.boundary,h.wrap,p.channel,p.kind,p.raw,p.received
+            FROM pixel_history_batches b LEFT JOIN pixel_packets x USING(source,seq)
+            LEFT JOIN packets p ON p.id=x.packet_id LEFT JOIN pixel_history_sources h
+            ON h.source=b.source"""):
+        source, seq, start, stop, wrap, samples, boundary, bound_wrap, channel, kind, raw, received = fields
+        check(channel == 'history-end' and kind == 'pixel-history-end'
+              and isinstance(raw, bytes) and len(raw) == 40, 'Missing phone history marker')
+        _history_values(channel, raw, since, received)
+        first, count = struct.unpack_from('<II', raw)
+        end, cycle = struct.unpack_from('<II', raw, 25)
+        check((start, stop, wrap) == (first, end, cycle) and wrap == bound_wrap
+              and boundary < start < stop < 131072 and stop - start <= 14
+              and 1 <= count <= 256 and seq > count and type(samples) is int
+              and 0 <= samples <= min(128, (stop - start) * 10) and 0 <= count - samples <= 128,
+              'Invalid phone history proof')
+        # Check the portion already present here, including the whole batch
+        # when this generation spans the marker and all of its records.
+        n, seen, events = _batch_counts(db, source, seq, count)
+        check(n == seen + events and seen <= samples and events <= count - samples,
+              'Mismatched phone history proof')
+
+
+def _batch_counts(db, source, seq, count):
+    return db.execute("""SELECT count(*),total(p.channel='history'),total(p.channel='history-event')
+        FROM pixel_packets x JOIN packets p ON p.id=x.packet_id
+        WHERE x.source=? AND x.seq>=? AND x.seq<?""", (source, seq-count, seq)).fetchone()
+
+
 def valid(db, identity, prev):
     check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)])
     check(ident(db) == identity)
@@ -96,6 +155,7 @@ def valid(db, identity, prev):
     if 'pixel_packets' in tables(db):
         check(not db.execute("""SELECT 1 FROM pixel_packets x LEFT JOIN packets p
               ON p.id=x.packet_id WHERE p.id IS NULL LIMIT 1""").fetchone())
+    _validate_history(db, since)
     return n, hi, b, stamp
 
 
@@ -131,6 +191,12 @@ def snapshot(base, prev, count=LIMIT):
                 elif name == 'history_aux':
                     db.execute("""INSERT INTO history_aux(rowid,fingerprint,t,received,raw)
                         SELECT rowid,* FROM src.history_aux WHERE rowid>? AND rowid<=?""", (aux, end))
+                elif name == 'pixel_history_batches':
+                    # Drive the join from this bounded packet prefix. A proof
+                    # must not appear before its marker or recur in later deltas.
+                    db.execute("""INSERT INTO pixel_history_batches SELECT b.*
+                        FROM main.pixel_packets x CROSS JOIN src.pixel_history_batches b
+                        WHERE b.source=x.source AND b.seq=x.seq""")
                 elif name == 'pixel_sources':
                     # A prefix cannot claim a later part of the same snapshot.
                     db.execute("""INSERT INTO pixel_sources SELECT source,
@@ -204,6 +270,22 @@ def verify_live(db, remote, prev, hi, aux):
         while page := archived.fetchmany(128):
             check(live.fetchmany(len(page)) == page, 'Drive restore does not match local rows')
         check(live.fetchone() is None)
+    if 'pixel_history_sources' in tables(remote):
+        # A newer source may have registered since the snapshot. All bindings
+        # and proofs in this generation must still match their originals.
+        for source, since, boundary, wrap in remote.execute("SELECT * FROM pixel_history_sources"):
+            check(db.execute("""SELECT since,boundary,wrap FROM pixel_history_sources
+                                WHERE source=?""", (source,)).fetchone() == (since, boundary, wrap),
+                  'Phone history binding changed')
+        for source, seq, start, stop, wrap, samples, raw in remote.execute("""
+                SELECT b.*,p.raw FROM pixel_history_batches b JOIN pixel_packets x USING(source,seq)
+                JOIN packets p ON p.id=x.packet_id"""):
+            check(db.execute("""SELECT start,stop,wrap,samples FROM pixel_history_batches
+                                WHERE source=? AND seq=?""", (source, seq)).fetchone()
+                  == (start, stop, wrap, samples), 'Phone history proof changed')
+            count = struct.unpack_from('<I', raw, 4)[0]
+            actual = _batch_counts(db, source, seq, count)
+            check(actual == (count, samples, count-samples), 'Incomplete phone history proof')
 
 
 def key_check(key, first):
@@ -248,6 +330,86 @@ def match_receipts(files, rows):
           'Drive archive missing or changed')
 
 
+def _schedule(db, rows, limit):
+    """Bootstrap old receipts incrementally. Never infer age from upload time.
+
+    The first pass also revisits pre-upgrade stages which could have been
+    stamped complete while history or part of the generation was on hold.
+    Scheduling hints confer no permission to delete or advance a receipt.
+    """
+    db.execute("""CREATE TABLE IF NOT EXISTS vault_cleanup(
+        n INTEGER PRIMARY KEY, due REAL, held TEXT, checked INTEGER NOT NULL)""")
+    missing = db.execute("""SELECT r.n FROM vault_receipts r LEFT JOIN vault_cleanup c USING(n)
+                            WHERE c.n IS NULL ORDER BY r.n LIMIT ?""", (limit,)).fetchall()
+    for (n,) in missing:
+        _, _, hi, aux, *_ = rows[n-1]
+        lo, start = rows[n-2][2:4] if n > 1 else (0, 0)
+        times = []
+        for table, field, low, top in (('packets', 'id', lo, hi),
+                                       ('history_aux', 'rowid', start, aux)):
+            if top > low:
+                stamp = db.execute(f"""SELECT min(max(received,t)) FROM {table}
+                                        WHERE {field}>? AND {field}<=?""", (low, top)).fetchone()[0]
+                if stamp is not None:
+                    times.append(stamp)
+        due = min(times) + retention.RAW_AGE if times else None
+        with db:
+            db.execute("INSERT OR IGNORE INTO vault_cleanup VALUES(?,?,NULL,0)", (n, due))
+
+
+def _cleanup(base, db, drive, key, rows, max_segments):
+    stats = dict(raw=0, summarized=0, auxiliary=0, checked=0, held=0)
+    if not rows or not max_segments:
+        return stats
+    high = db.execute("SELECT v FROM meta WHERE k='mac_verified_packet_id'").fetchone()
+    check(high and int(high[0]) == rows[-1][2], 'Invalid verified packet range')
+    _schedule(db, rows, 4 * max_segments)
+    now = time.time()
+    plan = db.execute("SELECT v FROM meta WHERE k='history4'").fetchone()
+    state = digest((plan[0] if plan else '').encode())
+    # A stalled handoff gets an immediate retry after cursor movement and a
+    # periodic retry otherwise. Fresh generations do not queue behind it.
+    due = db.execute("""SELECT n FROM vault_cleanup
+                        WHERE due<=? OR (held IS NOT NULL AND held<>?)
+                        ORDER BY checked,n LIMIT ?""", (now, state, max_segments)).fetchall()
+    tick = db.execute("SELECT coalesce(max(checked),0)+1 FROM vault_cleanup").fetchone()[0]
+    for (n,) in due:
+        _, name, hi, aux, stamp, stage = rows[n-1]
+        prev = rows[n-2][:4] if n > 1 else position([])
+        with opened(base, key, drive, name, prev) as (restored, info):
+            check(info == (n, hi, aux, stamp), 'Receipt does not match Drive segment')
+            outcome = retention.compact(db, restored, now=now)
+            check(not outcome['skipped'], 'Retention comparison failed')
+            for k in ('raw', 'summarized', 'auxiliary', 'held'):
+                stats[k] += outcome[k]
+            stats['checked'] += 1
+        next_due, hold = outcome['due'], None
+        if outcome['held']:
+            hold = state
+            retry = now + 3600
+            next_due = min(next_due, retry) if next_due is not None else retry
+        with db:
+            db.execute('UPDATE vault_receipts SET stage=? WHERE n=?', (outcome['stage'], n))
+            db.execute('UPDATE vault_cleanup SET due=?,held=?,checked=? WHERE n=?',
+                       (next_due, hold, tick, n))
+    return stats
+
+
+def cleanup(base, drive, key, *, max_segments=8):
+    """Reclaim only an authenticated, already accepted Mac prefix."""
+    check(type(max_segments) is int and max_segments >= 0)
+    files = inventory(drive)
+    with closing(writer(base)) as db:
+        check(ident(db) == expected(base))
+        rows = receipts(db)
+        match_receipts(files, rows)
+        if rows:
+            saved = db.execute("SELECT v FROM meta WHERE k='vault_key_check'").fetchone()
+            check(saved and hmac.compare_digest(saved[0], key_check(key, files[1])),
+                  'Archive key changed')
+        return _cleanup(base, db, drive, key, rows, max_segments)
+
+
 def cycle(base, drive, key, *, max_new=8, count=LIMIT, reclaim=True):
     """Recover completed uploads, append new frames and independently re-read aged blocks."""
     files = inventory(drive)
@@ -290,21 +452,9 @@ def cycle(base, drive, key, *, max_new=8, count=LIMIT, reclaim=True):
             rows = receipts(db)
         stats['through'] = prev[2]
         if reclaim:
-            due = 0
-            rows = receipts(db)
-            for i, (n, name, hi, aux, stamp, stage) in enumerate(rows):
-                age = time.time() - stamp
-                target = 2 if age > retention.SUMMARY_AGE else int(age > retention.RAW_AGE)
-                if target <= stage or due >= 8:
-                    continue
-                with opened(base, key, drive, name, position(rows[:i])) as (restored, _):
-                    outcome = retention.compact(db, restored)
-                    check(not outcome['skipped'], 'Retention comparison failed')
-                    for k in ('raw', 'summarized', 'auxiliary'):
-                        stats[k] += outcome[k]
-                with db:
-                    db.execute('UPDATE vault_receipts SET stage=? WHERE n=?', (target, n))
-                due += 1
+            reclaimed = _cleanup(base, db, drive, key, receipts(db), 8)
+            for k in ('raw', 'summarized', 'auxiliary'):
+                stats[k] = reclaimed[k]
     return stats
 
 
@@ -370,7 +520,7 @@ def pixel_tail(base, drive, key, db):
     return imported
 
 
-def restore(base, drive, key, destination=None, *, finalize=None):
+def restore(base, drive, key, destination=None, *, finalize=None, include_pixel=True):
     """Replay into an isolated file. Failed restores never receive the final name."""
     files = restore_inventory(base, drive)
     partial = ':memory:'
@@ -406,7 +556,7 @@ def restore(base, drive, key, destination=None, *, finalize=None):
                 prev = info[0], name, info[1], info[2]
                 if finalize is not None:
                     verified.append((*prev, info[3], 0))
-        extra = pixel_tail(base, drive, key, out)
+        extra = pixel_tail(base, drive, key, out) if include_pixel else 0
         if finalize is not None:
             # Disaster recovery alone consumes these authenticated generation
             # boundaries. Ordinary inspection restores remain unchanged.

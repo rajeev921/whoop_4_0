@@ -1,0 +1,309 @@
+package local.straplab.phone;
+
+import java.util.Arrays;
+import java.util.zip.CRC32;
+
+/** Synthetic wire protocol, no Android, radio, database, or personal readings. */
+public final class HistoryReaderTest {
+    private static final long MS = 1_798_000_000_000L;
+    private static final HistoryReader.Grant ACCESS =
+            new HistoryReader.Grant(MS-3600_000,80,100,105,3,0,0);
+    private static final PulseDecoder parser = new PulseDecoder();
+
+    private static void check(boolean pass) {
+        if (!pass) throw new AssertionError();
+    }
+
+    private static void put(byte[] b, int offset, long value) {
+        for (int i=0; i<4; i++) b[offset+i]=(byte)(value >>> (8*i));
+    }
+
+    private static byte[] frame(byte[] b) {
+        b[0]=(byte)0xaa;
+        b[1]=(byte)(b.length-4);
+        b[2]=(byte)((b.length-4) >>> 8);
+        b[3]=(byte)PulseDecoder.headerCrc(b[1]&255,b[2]&255);
+        CRC32 crc=new CRC32();
+        crc.update(b,4,b.length-8);
+        put(b,b.length-4,crc.getValue());
+        return b;
+    }
+
+    private static byte[] reply(int code, int seq, int length) {
+        byte[] b=new byte[length];
+        b[4]=36; b[6]=(byte)code; b[7]=(byte)seq; b[8]=1;
+        return b;
+    }
+
+    private static void expect(HistoryReader h,int seq,int op,long now) {
+        byte[] raw=h.poll(seq,now);
+        check(raw != null && raw[6]==op && (raw[5]&255)==seq && parser.frames(raw).size()==1);
+    }
+
+    private static void begin(HistoryReader h,int position,long now) {
+        begin(h,position,200,now);
+    }
+
+    private static void begin(HistoryReader h,int position,int head,long now) {
+        expect(h,254,11,now);
+        byte[] clock=reply(11,254,24);
+        put(clock,9,MS/1000);
+        h.response(frame(clock),MS,now);
+        expect(h,255,34,now+200);
+        byte[] range=reply(34,255,80);
+        put(range,18,head); put(range,22,position); put(range,26,3); put(range,30,131072);
+        h.response(frame(range),MS,now+250);
+        if (h.paused()) return;
+        expect(h,0,22,now+400);
+        h.response(frame(reply(22,0,13)),MS,now+410);
+        start(h,now+430);
+    }
+
+    private static void start(HistoryReader h,long now) {
+        byte[] b=new byte[48]; b[4]=49; b[6]=1;
+        h.data(frame(b),MS,now);
+    }
+
+    private static byte[] sample(int n) {
+        byte[] b=new byte[104]; b[4]=47; b[5]=24;
+        put(b,7,n); put(b,11,MS/1000-1800+n);
+        b[21]=75; b[22]=1; b[23]=32; b[24]=3; b[55]=1;
+        return frame(b);
+    }
+
+    private static void end(HistoryReader h,int position,long now) {
+        byte[] b=new byte[32]; b[4]=49; b[6]=2;
+        put(b,17,position); put(b,21,3);
+        h.data(frame(b),MS,now);
+    }
+
+    private static void batch(HistoryReader h,int n,int stop,long now) {
+        for (int i=0;i<n;i++) h.data(sample(i),MS,now);
+        end(h,stop,now);
+    }
+
+    private static HistoryReader normal() {
+        HistoryReader h=new HistoryReader(ACCESS);
+        begin(h,100,0);
+        batch(h,50,105,600);
+        return h;
+    }
+
+    private static byte[] commit(HistoryReader h,long now) {
+        HistoryReader.Batch b=h.takeBatch();
+        check(b != null && h.takeBatch()==null && h.poll(2,now)==null);
+        check(b.items.get(b.items.size()-1).channel.equals("history-end"));
+        h.verified(b,true,now);
+        byte[] receipt=h.poll(2,now);
+        check(receipt != null && receipt[6]==23 && receipt[7]==1);
+        check(PulseDecoder.u32(receipt,8)==b.stop && PulseDecoder.u32(receipt,12)==3);
+        check(parser.frames(receipt).size()==1 && h.poll(3,now+1000)==null);
+        return receipt;
+    }
+
+    private static void verifiedOnly() {
+        HistoryReader h=normal();
+        HistoryReader.Batch b=h.takeBatch();
+        check(b.items.size()==51 && b.items.get(0).sensorMs==MS-1800_000
+                && b.items.get(0).bpm==75 && b.items.get(0).rr[0]==800);
+        h.verified(b,false,700);
+        h.verified(b,true,900);
+        check(h.paused() && h.poll(3,1000)==null);
+        h=normal();
+        b=h.takeBatch();
+        h.verified(b,true,20_000);
+        check(h.paused() && h.poll(3,20_001)==null);
+        h=normal();
+        b=h.takeBatch();
+        h.failed();
+        h.verified(b,true,700);
+        check(h.poll(3,750)==null);
+        h=normal();
+        commit(h,700);
+        start(h,1800);
+        check(h.paused()); // START before confirmed receipt
+        h=normal();
+        commit(h,700);
+        byte[] nack=reply(23,0,13); nack[8]=0;
+        h.response(frame(nack),MS,1800);
+        check(h.paused());
+    }
+
+    private static void phaseBudgets() {
+        // A slow but valid transfer leaves the full disk verification budget.
+        HistoryReader h = new HistoryReader(ACCESS);
+        begin(h,100,0);
+        batch(h,50,105,15_000);
+        HistoryReader.Batch b = h.takeBatch();
+        check(b != null && !b.hasRecentPulse(MS));
+        check(h.poll(2,29_000) == null);
+        check(h.verified(b,true,29_990));
+        check(!h.verified(b,true,30_000)); // duplicate callback cannot extend time
+        expect(h,2,23,30_100);
+        check(h.poll(3,30_101) == null);
+        h.response(frame(reply(23,0,13)),MS,44_900);
+        start(h,59_000);
+        batch(h,50,110,73_000);
+        check(h.waitingForSave());
+
+        h = normal();
+        b = h.takeBatch();
+        check(!h.verified(b,true,15_601)); // 15 s after end marker
+        check(h.paused() && h.poll(2,15_602) == null);
+
+        h = normal();
+        b = h.takeBatch();
+        check(!h.verified(normal().takeBatch(),true,700)); // wrong session
+        check(h.verified(b,true,800));
+        check(h.poll(2,15_801) == null && h.paused());
+
+        h = new HistoryReader(ACCESS);
+        begin(h,100,0);
+        h.data(sample(0),MS,15_400);
+        h.data(sample(1),MS,15_431); // records never renew the body deadline
+        check(h.paused() && h.takeBatch() == null && h.poll(2,15_432) == null);
+    }
+
+    private static void pulseEvidence() {
+        for (int valid : new int[]{0,1,2,3}) {
+            HistoryReader h = new HistoryReader(ACCESS);
+            begin(h,100,0);
+            for (int i=0; i<10; i++) {
+                byte[] raw = sample(i);
+                put(raw,11,MS/1000 - 9 + i);
+                if (i >= valid) raw[55] = 0;
+                h.data(frame(raw),MS,500);
+            }
+            end(h,101,550);
+            HistoryReader.Batch b = h.takeBatch();
+            check(b.hasRecentPulse(MS) == (valid >= 3));
+            check(!b.hasRecentPulse(MS + 60_000));
+            check(!b.hasRecentPulse(MS - 60_000));
+        }
+    }
+
+    private static void interruptedAndIrregular() {
+        HistoryReader h=normal();
+        commit(h,700);
+        h.response(frame(reply(23,0,13)),MS,2000);
+        start(h,2010);
+        batch(h,50,110,2100);
+        commit(h,2200);
+        h.response(frame(reply(23,0,13)),MS,3400);
+        start(h,3500);
+        batch(h,27,114,3600);
+        check(h.takeBatch()==null && h.poll(3,5500)==null);
+        begin(h,110,6700);
+        batch(h,27,114,7300);
+        commit(h,7400);
+        HistoryReader.Grant newer=new HistoryReader.Grant(ACCESS.since,80,100,105,3,110,114);
+        for (int cursor : new int[]{110,114}) {
+            h=new HistoryReader(newer);
+            begin(h,cursor,0);
+            batch(h,10,cursor+1,600);
+            commit(h,650);
+        }
+        h=new HistoryReader(newer);
+        begin(h,113,0);
+        check(h.paused());
+        h=new HistoryReader(ACCESS);
+        begin(h,105,0);
+        batch(h,100,115,600);
+        check(h.takeBatch()==null);
+        begin(h,105,3700);
+        batch(h,100,115,4300);
+        commit(h,4500);
+    }
+
+    private static void invalid() {
+        HistoryReader h=new HistoryReader(ACCESS);
+        begin(h,101,0);
+        check(h.paused());
+        h=new HistoryReader(ACCESS);
+        begin(h,100,101,0);
+        batch(h,50,105,600);
+        check(h.paused() && h.takeBatch()==null);
+        h=new HistoryReader(ACCESS);
+        expect(h,0,11,0);
+        byte[] clock=reply(11,0,24);
+        put(clock,9,MS/1000+6);
+        h.response(frame(clock),MS,10);
+        check(h.paused());
+        for (int n=0;n<6;n++) {
+            h=new HistoryReader(ACCESS);
+            begin(h,100,0);
+            byte[] b=sample(0);
+            if (n==0) put(b,11,ACCESS.since/1000-1);
+            if (n==1) put(b,11,MS/1000+6);
+            if (n==2) b[22]=5;
+            if (n==3) b[5]=21;
+            if (n==4) h.data(b,MS,500);
+            h.data(frame(b),MS,510);
+            if (n==5) end(h,115,600);
+            check(h.paused() && h.poll(5,800)==null && h.takeBatch()==null);
+        }
+        h=new HistoryReader(ACCESS);
+        begin(h,100,0);
+        for (int i=0;i<10;i++) if (i!=4) h.data(sample(i),MS,500);
+        end(h,101,600);
+        check(h.paused() && h.takeBatch()==null);
+        h=new HistoryReader(ACCESS);
+        begin(h,100,0);
+        batch(h,9,101,600);
+        check(h.takeBatch()==null);
+        begin(h,100,3800);
+        batch(h,10,101,4400);
+        check(h.takeBatch()==null && h.poll(3,4700)==null);
+        begin(h,100,35000);
+        batch(h,10,101,35600);
+        commit(h,35700);
+        h=new HistoryReader(ACCESS);
+        begin(h,100,0);
+        h.data(sample(0),MS,550);
+        for (int i=2;i<=60;i++) h.data(sample(i),MS,550);
+        end(h,106,600);
+        check(h.paused());
+    }
+
+    private static void mixedAndContact() {
+        HistoryReader h=new HistoryReader(ACCESS);
+        for (int i=0;i<2;i++) {
+            long t=i*4000;
+            begin(h,100,t);
+            byte[] aux=new byte[72]; aux[4]=50; aux[5]=(byte)i;
+            put(aux,8,MS/1000-1000);
+            h.data(frame(aux),MS,t+450);
+            byte[] v25=new byte[84]; v25[4]=47; v25[5]=25;
+            put(v25,11,MS/1000-1000);
+            h.data(frame(v25),MS,t+460);
+            byte[] off=sample(0); off[55]=0;
+            h.data(frame(off),MS,t+470);
+            end(h,102,t+520);
+        }
+        HistoryReader.Batch b=h.takeBatch();
+        check(b.items.size()==4 && b.items.get(0).sensorMs==0);
+        for (HistoryReader.Item item:b.items) check(item.bpm==null && item.rr==null);
+    }
+
+    private static void framing() {
+        PulseDecoder d=new PulseDecoder();
+        byte[] raw=new byte[1928]; raw[4]=43; raw[5]=10;
+        byte[] padded=Arrays.copyOf(frame(raw),1936);
+        for (int i=0;i<7;i++) check(d.frames(Arrays.copyOfRange(padded,i*244,(i+1)*244)).isEmpty());
+        check(d.frames(Arrays.copyOfRange(padded,1708,1936)).size()==1);
+        check(d.complete() && d.faults()==0);
+        byte[] corrupt=sample(0); corrupt[41]++;
+        check(d.frames(corrupt).isEmpty() && d.faults()>0);
+    }
+
+    public static void main(String[] args) {
+        verifiedOnly();
+        phaseBudgets();
+        pulseEvidence();
+        interruptedAndIrregular();
+        invalid();
+        mixedAndContact();
+        framing();
+        System.out.println("HistoryReader tests passed");
+    }
+}

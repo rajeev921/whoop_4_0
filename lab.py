@@ -82,7 +82,7 @@ def optical_wave(db,start,end):
 
 
 def last_wave(db, start, end):
-    row=db.execute("SELECT t,wave,channel,raw FROM packets WHERE kind='motion' AND t BETWEEN ? AND ? ORDER BY t DESC LIMIT 1",(start,end)).fetchone()
+    row=db.execute("SELECT t,wave,channel,raw FROM packets WHERE kind='motion' AND t BETWEEN ? AND ? ORDER BY t DESC,id DESC LIMIT 1",(start,end)).fetchone()
     return dict(t=row[0],wave=unpack_wave(row[1],row[2],row[3])) if row else None
 
 
@@ -117,12 +117,16 @@ def report(path, output, hours):
     print('Saved unencrypted HTML snapshot',output)
 
 
-def api(db, route, params, status):
+def api(db, route, params, status, *, prefetch_coach=False):
     if route == '/api/coach':
         return coach.summary(db)
     if route=='/api/monitor':
         import monitor
-        data = monitor.overview(db, status, int(params.get('span', 3600)))
+        data = monitor.overview(db, status, int(params.get('span', 3600)),
+                                prefetch_coach=prefetch_coach)
+        # Live monitor requests are independent of the slower coaching page.
+        settings = logbook.read(db, 'settings', 'settings').get('settings', {})
+        data['thresholds'] = coach.zone_thresholds(settings.get('value', {}))
         data['check'] = patterns.check(db, data['now'])
         data['motion'] = last_wave(db, data['start'], data['end'])
         data['optical'] = optical_wave(db, data['start'], data['end'])
@@ -188,6 +192,9 @@ def monitor_page():
 
 
 def server(path, status, port, token, *, feed=None, alarm=None):
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
@@ -236,7 +243,10 @@ def server(path, status, port, token, *, feed=None, alarm=None):
                 self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
                 self.send_header('Content-Length',str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             if url.path=='/pocket':
                 return respond(200,PAGE.with_name('pocket.html').read_bytes(),'text/html')
             if url.path=='/patterns':
@@ -316,7 +326,7 @@ def server(path, status, port, token, *, feed=None, alarm=None):
                 respond(400,b'{"error":"invalid query"}')
             except sqlite3.Error:
                 respond(503,b'{"error":"database unavailable"}')
-    return ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    return Server(('127.0.0.1',port),Handler)
 
 
 def export(path, output):

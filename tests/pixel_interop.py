@@ -59,9 +59,24 @@ def run(root, real):
     pairing = bridge.Pairing(root)
     code = f'{secrets.randbelow(10**10):010d}'
     pairing.issue(code, 'unused', time.time()+60)
+    legacy = root / 'legacy'
+    legacy.mkdir()
+    legacy_pairing = bridge.Pairing(legacy)
+    legacy_code = f'{secrets.randbelow(10**10):010d}'
+    legacy_pairing.issue(legacy_code, 'unused', time.time()+60)
+    legacy_requests = []
+    answer = outbound.answer
+
+    def legacy_answer(line, pairing, read):
+        verb, _, span, pin = line.split()
+        legacy_requests.append((verb, int(span), pin != b'-'))
+        if verb != b'REPORT' or span == b'300':
+            return 400, b''
+        return answer(line, pairing, read)
+
     with subprocess.Popen(['java','-cp',root,'PixelInterop',ca], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
-        p.stdin.write(host+'\n'+secrets.token_hex(32)+'\n'+code+'\n')
+        p.stdin.write(host+'\n'+secrets.token_hex(32)+'\n'+code+'\n'+legacy_code+'\n')
         p.stdin.flush()
         port = int(p.stdout.readline())
         start = time.monotonic()
@@ -69,13 +84,20 @@ def run(root, real):
             with socket.create_connection(('127.0.0.1',port),timeout=5) as conn:
                 with patch.object(bridge, 'BASE', root):
                     outbound.session(conn,tls,pairing,report,outbound.Status(root))
+        with patch.object(outbound, 'answer', legacy_answer):
+            for _ in range(2):
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
+                    outbound.session(conn, tls, legacy_pairing, lambda span: b'legacy-hour',
+                                     outbound.Status(legacy))
         actual, _ = p.communicate(timeout=10)
-        assert p.returncode==0 and len(expected)==4 and actual.splitlines()==expected, p.returncode
+        assert p.returncode==0 and len(expected)==5 and actual.splitlines()==expected, p.returncode
+        assert legacy_requests == [(b'REPORT', 3600, True), (b'REPORTZ', 300, False),
+                                   (b'REPORT', 3600, False)]
         assert test_store.db.execute('SELECT raw FROM packets ORDER BY id').fetchall() == [
             (bytes([0, 68]),), (bytes([0, 75]),)]
         test_store.close()
-        print('Java TLS client accepted 2 outbound Mac connections, rejected anonymous access, '
-              '4 SYNCs, one durable import, 4/4 reports byte-identical. Sizes',
+        print('Java TLS client accepted 4 connections, rejected anonymous access, '
+              '5 syncs, one durable import, 5/5 reports byte-identical, legacy PIN used once. Sizes',
               sizes,'elapsed ms',round(1000*(time.monotonic()-start)))
 
 

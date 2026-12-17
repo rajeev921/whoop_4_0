@@ -23,8 +23,10 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.os.Process;
 import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
@@ -34,12 +36,13 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Owned by RecorderService. All GATT operations run serially on the main looper.
+ * Owned by RecorderService. All GATT operations run serially on the BLE looper.
  * A Mac CoreBluetooth identifier cannot be used as an Android Bluetooth address.
- * Only the owner-confirmed Android peer may reconnect. Never issue receipts,
- * change the clock, or copy unsolicited history/firmware packets.
+ * Only the owner-confirmed Android peer may reconnect. History requires a
+ * separate enrollment and verified local commit. Never set the strap clock.
  */
 @SuppressLint("MissingPermission")
 @SuppressWarnings("deprecation") // Legacy BLE callbacks and writes support Android 10–12.
@@ -48,7 +51,9 @@ public final class StrapReader {
         void status(String message);
         void found(String label, Runnable confirm);
         void pulse(int bpm, double[] rrMillis, long millis);
-        void battery(double percentage);
+        default void burst(String json) { }
+        default boolean wantsBursts() { return false; }
+        void battery(double percentage, long millis);
         void data();
         void released();
     }
@@ -68,9 +73,15 @@ public final class StrapReader {
     private final PixelStore store;
     private final long cutoff;
     private final RecordingMode mode;
+    private final RecorderRole role;
     private final Listener listener;
     private final SharedPreferences preferences;
-    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Handler mainUi = new Handler(Looper.getMainLooper());
+    private final HandlerThread bleThread;
+    private final Handler ui;
+    private final AtomicInteger targetGen = new AtomicInteger();
+    private volatile boolean desiredActive, shuttingDown;
+    private Runnable shutdownComplete;
     private boolean active;
     private int generation;
     private String pin;
@@ -81,36 +92,53 @@ public final class StrapReader {
     private BluetoothGattCharacteristic control;
     private PulseDecoder decoder, replies;
     private LiveGuard guard;
+    private HistoryReader history;
+    private long historyAt, historyFaults, historyStarted;
+    private LiveGuard.CompactRecovery compactRecovery;
     private int sequence, writing, fwSequence, batterySequence;
-    private long busySince, nextBattery, nextQuery, queryDeadline, firmwareDeadline;
-    private boolean reading, rawOn, rawReceived, forceStandard, closing, recovering;
+    private long busySince, nextBattery, queryDeadline, firmwareDeadline;
+    private boolean closing;
+    private boolean reading, rawOn, rawReceived, forceStandard, recovering;
     private BluetoothGattCharacteristic standard;
     private final Runnable maintain = () -> safely(this::monitor);
     private final Runnable closeTimeout = this::closed;
     private boolean vendor, enabled, received, discovering, pulsePresent;
     private Runnable deadline;
 
-    StrapReader(Context context, Listener listener, long cutoff, RecordingMode mode) {
+    StrapReader(Context context, Listener listener, long cutoff, RecordingMode mode, RecorderRole role) {
         this.context = context.getApplicationContext();
         this.store = PixelStore.get(context);
         this.cutoff = cutoff;
         this.mode = mode;
+        this.role = role;
         this.listener = listener;
         preferences = context.getSharedPreferences("strap-reader", Context.MODE_PRIVATE);
+        bleThread = new HandlerThread("StrapBLE", Process.THREAD_PRIORITY_MORE_FAVORABLE);
+        bleThread.start();
+        ui = new Handler(bleThread.getLooper());
     }
 
-    public boolean isActive() { return active; }
-    boolean isClosing() { return closing; }
+    private void onMain(Runnable action) { mainUi.post(action); }
+
+    public boolean isActive() { return desiredActive; }
 
     private boolean granted(String permission) {
         return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
     public void start() {
-        if (active || closing) return;
+        if (desiredActive || shuttingDown) return;
+        desiredActive = true;
+        int ticket = targetGen.incrementAndGet();
+        ui.post(() -> startOnBle(ticket));
+    }
+
+    private void startOnBle(int ticket) {
+        if (!desiredActive || shuttingDown || ticket != targetGen.get() || active || closing) return;
         active = true;
         generation++;
         forceStandard = mode == RecordingMode.STANDARD;
+        compactRecovery = new LiveGuard.CompactRecovery();
         selected = null;
         pin = preferences.getString("confirmed", null);
         safely(() -> {
@@ -141,7 +169,8 @@ public final class StrapReader {
                     });
                 }
             };
-            listener.status(pin == null ? "Looking for your WHOOP 4.0…" : "Looking for your saved strap…");
+            String msg = pin == null ? "Looking for your WHOOP 4.0…" : "Looking for your saved strap…";
+            onMain(() -> listener.status(msg));
             scanner.startScan(Arrays.asList(filter(SERVICE), filter(HR_SERVICE)),
                     new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scan);
             timeout(15000, () -> finish("Waiting for your strap nearby."));
@@ -188,9 +217,9 @@ public final class StrapReader {
         timeout(2500, () -> {
             endScan();
             String label = "One WHOOP nearby · address ending " + device.getAddress().substring(12);
-            listener.found(label + ". Confirm only if this is your strap.", () -> {
+            onMain(() -> listener.found(label + ". Confirm only if this is your strap.", () -> ui.post(() -> {
                 if (active && generation == session && link == null && selected == device) safely(this::connect);
-            });
+            })));
         });
     }
 
@@ -223,15 +252,27 @@ public final class StrapReader {
     private static long now() { return SystemClock.elapsedRealtime(); }
 
     private void connect() {
+        // A wait response may keep an existing link alive, but cannot grant
+        // a new one. Recheck after the close delay, not just at initial scan.
+        if (!desiredActive || shuttingDown) return;
+        if (!role.canConnect()) {
+            finish("Waiting for permission to resume recording.");
+            return;
+        }
         if (pin != null && !pin.equals(identity(selected))) {
             finish("The device does not match your saved strap.");
             return;
         }
-        listener.status(forceStandard ? "Trying standard pulse…" : "Connecting to your strap…");
+        String statusMsg = forceStandard ? "Trying standard pulse…" : "Connecting to your strap…";
+        onMain(() -> listener.status(statusMsg));
         decoder = new PulseDecoder();
         replies = new PulseDecoder();
         discovering = received = enabled = reading = rawOn = rawReceived = recovering = false;
         pulsePresent = false;
+        history = null;
+        historyAt = now() + 10_000;
+        store.historyStatus(forceStandard ? "History · standard pulse only"
+                : "History · waiting for live connection",false);
         writing = 0;
         fwSequence = batterySequence = -1;
         standard = control = null;
@@ -250,10 +291,15 @@ public final class StrapReader {
     }
 
     private void fallback() {
+        fallback("Compact pulse unavailable.");
+    }
+
+    private void fallback(String reason) {
         // Never subscribe to vendor and SIG pulse together on this hardware.
         if (vendor && standard != null && !forceStandard) {
             forceStandard = true;
-            listener.status("Compact pulse unavailable. Switching to standard pulse…");
+            compactRecovery.fallback(now(), mode == RecordingMode.CONTROLS);
+            onMain(() -> listener.status(reason + " Switching to standard pulse…"));
             release();
         } else {
             finish("No usable pulse. Check strap contact.");
@@ -333,9 +379,16 @@ public final class StrapReader {
         if (!mode.allowsCommand(operation) || writing != 0 || reading
                 || link == null || control == null) return false;
         boolean enable = operation == 3 || operation == 63;
-        if (enable && !preferences.edit().putBoolean("pending-" + operation,true).commit()) return false;
+        if (enable && pending(operation)) return false;
         int seq = sequence++ & 255;
         byte[] payload = PulseDecoder.command(Math.abs(operation),seq,enable);
+        if (!enable) return send(operation,seq,payload);
+        String key = "pending-" + operation;
+        return LiveGuard.enable(() -> preferences.edit().putBoolean(key,true).commit(),
+                () -> send(operation,seq,payload), () -> preferences.edit().remove(key).apply());
+    }
+
+    private boolean send(int operation, int seq, byte[] payload) {
         int writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
         boolean sent;
         if (Build.VERSION.SDK_INT >= 33) {
@@ -379,7 +432,9 @@ public final class StrapReader {
             else drain();
             return;
         }
-        if (recovering) {
+        if (operation == 11 || operation == 34 || operation == 22 || operation == 23) {
+            if (!ok && history != null) history.failed();
+        } else if (recovering) {
             if (ok) beginStream();
             else {
                 vendor = recovering = false;
@@ -388,31 +443,116 @@ public final class StrapReader {
         } else if (operation == 3) {
             if (ok) streaming();
             else fallback();
-        } else if (operation == 63 && !ok) {
-            pauseRaw();
+        } else if (operation == 63) {
+            if (ok && link != null) {
+                try { link.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH); }
+                catch (SecurityException | IllegalStateException ignored) { }
+            } else if (!ok) {
+                pauseRaw();
+            }
         } else if (operation == -63 && !ok) {
             finish("High-rate stop unconfirmed.");
         }
     }
 
     private void streaming() {
-        if (!received) listener.status("Connected. Waiting for pulse…");
-        timeout(15000, this::fallback);
-        nextQuery = nextBattery = 0;
-        if (vendor) write(7);
+        if (!received) onMain(() -> listener.status("Connected. Waiting for pulse…"));
+        if (vendor) {
+            guard.expectCompact(now());
+            watchCompact();
+        } else timeout(15000, this::fallback);
+        nextBattery = 0;
         monitor();
     }
 
+    private void watchCompact() {
+        int wait = guard.compactWait(now());
+        if (wait == 0) fallback("Compact packets stopped.");
+        else timeout(wait,this::watchCompact);
+    }
+
     private void pauseRaw() {
+        cancelHistory();
         deferRaw();
         rawOn = rawReceived = false;
+        if (link != null) {
+            try { link.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED); }
+            catch (SecurityException | IllegalStateException ignored) { }
+        }
         if (!write(-63)) finish("High-rate stop unconfirmed.");
-        else listener.status("Compact recording · high rate paused");
+        else onMain(() -> listener.status("Compact recording · high rate paused"));
     }
 
     private void deferRaw() {
         if (guard != null) guard.pause(now());
         preferences.edit().putLong("resume-raw",System.currentTimeMillis() + LiveGuard.RETRY).apply();
+    }
+
+    private void cancelHistory() {
+        if (history != null) {
+            history = null;
+            historyAt = now() + 30_000;
+            store.historyStatus("History · paused until next check",false);
+        }
+    }
+
+    private boolean eligibleForHistory(long time) {
+        return vendor && mode == RecordingMode.CONTROLS && guard.supported
+                && control != null && received && guard.allowHistory(time,history == null)
+                && role.canConnect() && active && desiredActive && !closing && !shuttingDown
+                && store.canRecordRaw();
+    }
+
+    // Runs only on the serial BLE looper. Disk work goes to the existing writer.
+    // Never queue a second GATT operation or retry a receipt after interruption.
+    private void pumpHistory() {
+        HistoryReader reader = history;
+        if (reader == null) return;
+        long time = now();
+        if (!eligibleForHistory(time) || !reader.grant.sameArchive(store.historyGrant())
+                || reader.grant.since != since() || time - historyStarted > LiveGuard.HISTORY_SESSION
+                || decoder.faults() + replies.faults() != historyFaults) reader.failed();
+        reader.checkTimeout(time);
+        if (!reader.paused() && writing == 0 && !reading
+                && decoder.complete() && replies.complete()) {
+            // Check the deadline before handing any work to SQLite, even
+            // if we spent time waiting for the last GATT callback.
+            int seq = sequence & 255;
+            byte[] command = reader.poll(seq,time);
+            HistoryReader.Batch batch = reader.takeBatch();
+            if (batch != null) {
+                store.saveHistory(batch, ok -> ui.post(() -> {
+                    if (history != reader || closing || !active) return;
+                    long checked = now();
+                    if (reader.verified(batch,ok,checked)) {
+                        guard.historyVerified(checked,batch.stop,batch.hasRecentPulse(System.currentTimeMillis()));
+                    }
+                    safely(this::pumpHistory);
+                }));
+            }
+            if (command != null) {
+                sequence++;
+                if (!send(command[6],seq,command)) reader.failed();
+            }
+        }
+        if (reader.paused()) {
+            history = null;
+            historyAt = time + reader.retryDelay();
+        }
+        store.historyStatus(reader.status(),!reader.paused() || reader.retryDelay() == 300_000);
+    }
+
+    private void startHistory(long time) {
+        HistoryReader.Grant grant = store.historyGrant();
+        if (grant == null || grant.since != since()) {
+            store.historyStatus("History · sync with enrolled Mac to enable",false);
+            historyAt = time + 5000;
+        } else if (decoder.complete() && replies.complete() && eligibleForHistory(time)) {
+            history = new HistoryReader(grant);
+            historyStarted = time;
+            historyFaults = decoder.faults() + replies.faults();
+            pumpHistory();
+        }
     }
 
     private void monitor() {
@@ -422,8 +562,18 @@ public final class StrapReader {
                 finish("Bluetooth request timed out.");
                 return;
             }
+        } else if (vendor && received && history == null && guard.needsPulseFallback(time)) {
+            fallback(guard.measurementStalled(time) ? "No usable sensor data for 60 seconds."
+                    : "Pulse present in saved readings only.");
+            return;
         } else if (rawOn && !guard.allow(time,true,store.canRecordRaw())) {
             pauseRaw();
+        } else if (history != null) {
+            pumpHistory();
+        } else if (vendor && guard.takeFirmwareQuery(time)) {
+            write(7);
+        } else if (vendor && guard.takeChargeQuery(time)) {
+            write(26);
         } else if (time >= nextBattery) {
             nextBattery = time + 60000;
             BluetoothGattService battery = link.getService(BATTERY_SERVICE);
@@ -432,15 +582,33 @@ public final class StrapReader {
                 reading = link.readCharacteristic(c);
                 busySince = time;
             }
-        } else if (vendor && time >= nextQuery) {
-            nextQuery = time + 60000;
-            write(26);
         } else if (vendor && received && !rawOn && guard.allow(time,false,store.canRecordRaw())) {
             rawOn = write(63);
-            if (rawOn) guard.burst(time);
-            else pauseRaw();
+            if (rawOn) guard.startBursts(time);
+            else {
+                // Nothing was queued. A stop here could tear down a working
+                // compact session on the same busy GATT transport.
+                deferRaw();
+                onMain(() -> listener.status("High rate unavailable · keeping compact stream"));
+            }
+        } else if (vendor && received && guard.supported && time >= historyAt) {
+            startHistory(time);
+        } else if (!vendor && forceStandard && control != null && received && role.canConnect()
+                && compactRecovery.takeRetry(time,mode,guard,store.canRecordRaw(),
+                                             pending(3) || pending(63))) {
+            // A vendor outage used to leave a healthy controls session on
+            // standard pulse forever. Close SIG before attempting compact
+            // again. A failed trial falls back without rearming itself.
+            forceStandard = false;
+            onMain(() -> listener.status("Retrying compact pulse after fallback…"));
+            release();
+            return;
         }
-        if (active && !closing) ui.postDelayed(maintain,2000);
+        if (active && !closing) {
+            long delay = (vendor && !rawOn && (!received || guard == null || !guard.supported
+                    || time < nextBattery - 50000)) ? 400 : 2000;
+            ui.postDelayed(maintain, history != null ? 180 : delay);
+        }
     }
 
     private long since() { return Math.max(cutoff,store.since()); }
@@ -448,10 +616,15 @@ public final class StrapReader {
     private void takeCharge(byte[] raw, double value, boolean precise, long millis) {
         if (millis < since()) return;
         store.record(millis,precise ? "response" : "battery",raw,null,null,value);
-        if (guard.charge(now(),value,precise)) listener.battery(value);
+        long time = now();
+        if (guard.charge(time,value,precise)) {
+            if (!guard.allowHistory(time,false)) store.historyStatus("History · waiting for charge above 25%",false);
+            onMain(() -> listener.battery(value,millis));
+        }
     }
 
     private void response(byte[] raw, long millis) {
+        if (history != null) history.response(raw,millis,now());
         if (now() <= firmwareDeadline && PulseDecoder.supportedFirmware(raw,fwSequence)) {
             guard.supported = true;
             fwSequence = -1;
@@ -468,19 +641,33 @@ public final class StrapReader {
         if (millis < since()) return;
         // Keep a structurally valid compact packet with zero BPM for later
         // analysis, but never invent a pulse or count it as a valid beat.
-        if (sample == null && (!vendor || (raw[13] & 255) > 4)) return;
-        store.record(millis,vendor ? "data" : "hr",raw,sample == null ? null : sample.bpm,
-                sample == null ? null : sample.rrMillis,null);
+        if (sample == null && (vendor ? (raw[13] & 255) > 4 : !PulseDecoder.standardWaiting(raw))) return;
+        if (vendor) {
+            // Zero BPM still proves transport liveness, never a valid beat.
+            long time = now();
+            if (sample != null || raw[12] == 0) guard.expectCompact(time);
+            if (sample != null) {
+                guard.pulse(time);
+                compactRecovery.compact(time);
+            }
+        } else timeout(15000, this::fallback);
+        if (vendor || sample != null) {
+            store.record(millis,vendor ? "data" : "hr",raw,sample == null ? null : sample.bpm,
+                    sample == null ? null : sample.rrMillis,null);
+        }
+        if (sample != null && !pulsePresent) onMain(listener::data);
         if (!received || pulsePresent != (sample != null)) {
             pulsePresent = sample != null;
-            if (!pulsePresent) listener.status("Recording sensors · waiting for pulse");
-            else if (rawReceived) listener.status("Recording pulse + high-rate sensors");
-            else listener.status(vendor ? "Recording compact pulse" : "Recording standard pulse");
+            String msg = !vendor && !pulsePresent ? "Standard connected · check strap contact"
+                    : !pulsePresent ? "Recording sensors · waiting for pulse"
+                    : rawReceived ? "Recording pulse + high-rate sensors"
+                    : vendor ? "Recording compact pulse"
+                    : mode == RecordingMode.STANDARD ? "Standard mode · pulse only"
+                    : "Standard pulse fallback · high rate unavailable";
+            onMain(() -> listener.status(msg));
         }
-        if (!received) listener.data();
         received = true;
-        timeout(15000, this::fallback);
-        if (sample != null) listener.pulse(sample.bpm,sample.rrMillis,millis);
+        if (sample != null) onMain(() -> listener.pulse(sample.bpm, sample.rrMillis, millis));
     }
 
     private void incoming(UUID channel, byte[] value, long millis) {
@@ -488,22 +675,37 @@ public final class StrapReader {
             notifyPulse(PulseDecoder.standard(value),value,millis);
         } else if (vendor && RESPONSE.equals(channel)) {
             for (byte[] raw : replies.frames(value)) response(raw,millis);
+            if (history != null) pumpHistory();
         } else if (vendor && enabled && DATA.equals(channel)) {
             for (byte[] raw : decoder.frames(value)) {
+                if (history != null && raw[4] != 40 && raw[4] != 43) {
+                    history.data(raw,millis,now());
+                    continue;
+                }
                 if (millis < since() || !PulseDecoder.recent(raw,millis,since())) continue;
                 if (raw[4] == 40) {
                     notifyPulse(PulseDecoder.compact(raw),raw,millis);
                 } else if (rawOn && PulseDecoder.burst(raw)) {
-                    guard.burst(now());
                     store.record(millis,"data",raw,null,null,null);
-                    timeout(15000, this::fallback);
-                    if (!rawReceived) {
-                        listener.status(pulsePresent ? "Recording pulse + high-rate sensors"
-                                : "Recording high-rate sensors · waiting for pulse");
+                    int revision = PulseDecoder.activeBurstRevision(raw);
+                    if (revision == 0) continue;
+                    boolean both = guard.burst(now(),revision);
+                    if (listener.wantsBursts()) {
+                        String json = PulseDecoder.burstJson(raw, millis);
+                        if (json != null) onMain(() -> listener.burst(json));
                     }
-                    rawReceived = true;
+                    if (both && !rawReceived) {
+                        // Publish lease progress independently of the visible
+                        // tab. Only a genuine pulse can update the HR display.
+                        if (!pulsePresent) onMain(listener::data);
+                        String msg = pulsePresent ? "Recording pulse + high-rate sensors"
+                                : "Recording high-rate sensors · waiting for pulse";
+                        onMain(() -> listener.status(msg));
+                    }
+                    rawReceived = both;
                 }
             }
+            if (history != null && history.waitingForSave()) pumpHistory();
         }
     }
 
@@ -586,6 +788,8 @@ public final class StrapReader {
     };
 
     private void release() {
+        cancelHistory();
+        store.historyStatus("History · waiting for recording",false);
         if (deadline != null) ui.removeCallbacks(deadline);
         ui.removeCallbacks(maintain);
         if (closing) return;
@@ -614,21 +818,55 @@ public final class StrapReader {
             try { old.disconnect(); } catch (SecurityException | IllegalStateException ignored) { }
             try { old.close(); } catch (SecurityException | IllegalStateException ignored) { }
         }
-        if (active) timeout(1200,this::connect);
-        else listener.released();
+        if (active && desiredActive && !shuttingDown) {
+            timeout(1200, this::connect);
+        } else {
+            desiredActive = false;
+            if (shutdownComplete != null) {
+                onMain(shutdownComplete);
+                shutdownComplete = null;
+                bleThread.quitSafely();
+            } else {
+                // A stop queued during fallback close can complete twice.
+                // Never let its late callback release a replacement claim.
+                int ticket = targetGen.get();
+                onMain(() -> {
+                    if (ticket == targetGen.get()) listener.released();
+                });
+            }
+        }
     }
 
     private void finish(String message) {
-        stop();
-        listener.status(message);
+        desiredActive = false;
+        stopOnBle();
+        onMain(() -> listener.status(message));
     }
 
     public void stop() {
+        desiredActive = false;
+        targetGen.incrementAndGet();
+        ui.post(this::stopOnBle);
+    }
+
+    private void stopOnBle() {
         active = false;
         generation++;
         endScan();
         release();
         selected = null;
         decoder = replies = null;
+    }
+
+    void shutdown(Runnable complete) {
+        shuttingDown = true;
+        desiredActive = false;
+        targetGen.incrementAndGet();
+        // Keep the worker alive for outstanding writes and the close timeout.
+        // Only a close after this task may signal final shutdown.
+        ui.post(() -> {
+            shutdownComplete = complete;
+            stopOnBle();
+        });
     }
 }

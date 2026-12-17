@@ -85,12 +85,14 @@ public final class RecorderTest {
             check(!PulseDecoder.recent(raw,clock+300001,clock));
             check(!PulseDecoder.recent(raw,clock,clock+1));
             for (int step : new int[]{1,17,20,244,514,1936}) {
+                long before = connection.faults();
                 byte[] transport = Arrays.copyOf(raw,1936);
                 List<byte[]> got = new ArrayList<>();
                 for (int i = 0; i < transport.length; i += step) {
                     got.addAll(connection.frames(Arrays.copyOfRange(transport,i,Math.min(i+step,transport.length))));
                 }
                 check(got.size() == 1 && Arrays.equals(got.get(0),raw));
+                if (step == 244 || step == 514 || step == 1936) check(connection.faults() == before);
             }
             for (int byteIndex : new int[]{1,3,7,1282,raw.length-1}) {
                 byte[] damaged = raw.clone();
@@ -102,6 +104,64 @@ public final class RecorderTest {
             wrong[5] = 12;
             check(!PulseDecoder.burst(wrong) && !PulseDecoder.recent(wrong,clock,clock));
         }
+        String mJson = PulseDecoder.burstJson(motion, clock);
+        check(mJson != null && mJson.contains("\"kind\":\"motion\"") && mJson.contains("\"ax\":[") && mJson.contains("\"wz\":["));
+        byte[] optActive = optical.clone();
+        optActive[18] = 50; optActive[19] = 4; optActive[1293] = 50; optActive[1294] = 2; optActive[1295] = (byte)200;
+        String oJson = PulseDecoder.burstJson(optActive, clock);
+        check(oJson != null && oJson.contains("\"kind\":\"optical\"") && oJson.contains("\"A\":[") && oJson.contains("\"D\":["));
+        check(PulseDecoder.activeBurstRevision(motion) == 10);
+        check(PulseDecoder.activeBurstRevision(optActive) == 11);
+        for (int field : new int[]{19,1294,1295}) {
+            byte[] wrongLayout = optActive.clone();
+            wrongLayout[field]++;
+            check(PulseDecoder.burst(wrongLayout) && PulseDecoder.activeBurstRevision(wrongLayout) == 0);
+            check(PulseDecoder.burstJson(wrongLayout,clock) == null);
+        }
+        for (int inactive : new int[]{18,1293}) {
+            byte[] partial = optActive.clone();
+            partial[inactive] = 0;
+            check(PulseDecoder.activeBurstRevision(partial) == 11);
+            check(PulseDecoder.burstJson(partial,clock).contains(inactive == 18 ? "\"A\":[]" : "\"C\":[]"));
+        }
+        byte[] empty = optActive.clone();
+        empty[18] = empty[1293] = 0;
+        check(PulseDecoder.burst(empty) && PulseDecoder.recent(empty,clock,clock));
+        check(PulseDecoder.activeBurstRevision(empty) == 0 && PulseDecoder.burstJson(empty,clock) == null);
+        LiveGuard guard = new LiveGuard(0,0);
+        guard.supported = true;
+        guard.charge(0,80,true);
+        guard.startBursts(2_000);
+        for (int t = 3_000; t <= 28_000; t += 1_000) {
+            check(!guard.burst(t,PulseDecoder.activeBurstRevision(motion)));
+            check(!guard.burst(t,PulseDecoder.activeBurstRevision(empty)));
+        }
+        check(!guard.allow(28_000,true,true)); // empty optical frames cannot renew the lane
+    }
+
+    private static void compactWatchdog() {
+        LiveGuard guard = new LiveGuard(0,0);
+        LiveGuard.CompactRecovery retry = new LiveGuard.CompactRecovery();
+        retry.fallback(0,true);
+        guard.charge(LiveGuard.RETRY,80,true);
+        check(retry.takeRetry(LiveGuard.RETRY,RecordingMode.CONTROLS,guard,true,false));
+        retry.fallback(LiveGuard.RETRY,true);
+        guard.charge(2*LiveGuard.RETRY,80,true);
+        check(!retry.takeRetry(2*LiveGuard.RETRY,RecordingMode.CONTROLS,guard,true,false));
+        guard.supported = true;
+        guard.charge(0,80,true);
+        guard.expectCompact(0);
+        guard.startBursts(2_000);
+        guard.expectCompact(4_000); // last compact packet
+        for (int time = 5_000; time <= 19_000; time += 1_000) {
+            guard.burst(time,10);
+            check(guard.burst(time,11));
+            check(guard.allow(time,true,true));
+            check(guard.compactWait(time) == 19_000 - time);
+        }
+        check(guard.compactWait(19_001) == 0);
+        guard.expectCompact(20_000);
+        check(guard.compactWait(20_000) == 15_000);
     }
 
     private static void highRate() {
@@ -117,11 +177,12 @@ public final class RecorderTest {
         check(!guard.allow(35200,false,true));
         guard.charge(35300,25.1,true);
         check(guard.allow(35400,false,true));
-        guard.burst(35500);
+        guard.startBursts(35500);
         guard.charge(35600,20.1,true);
         check(guard.allow(60500,true,true));
         check(!guard.allow(60501,true,true));
-        guard.burst(60600);
+        guard.burst(60600,10);
+        guard.burst(60600,11);
         guard.charge(60700,20,true);
         check(!guard.allow(60800,true,true));
         check(!guard.charge(61000,100,false));
@@ -138,6 +199,123 @@ public final class RecorderTest {
         resumed.supported = true;
         resumed.charge(900000,80,true);
         check(!resumed.allow(900999,false,true) && resumed.allow(901000,false,true));
+    }
+
+    private static void missingChannel() {
+        for (int surviving : new int[]{10,11}) {
+            LiveGuard guard = new LiveGuard(0,0);
+            guard.supported = true;
+            guard.charge(0,80,true);
+            guard.startBursts(2_000);
+            for (int i = 3; i <= 27; i++) {
+                check(!guard.burst(i*1000,surviving));
+                check(guard.allow(i*1000,true,true));
+            }
+            // A live R10 must not mask a stale R11 and vice versa.
+            check(!guard.allow(27_001,true,true));
+            guard.pause(27_001);
+            guard.charge(927_001,80,true);
+            check(guard.allow(927_001,false,true));
+            guard.startBursts(927_001);
+            check(!guard.burst(928_000,21-surviving));
+            check(guard.burst(928_005,surviving));
+            check(guard.allow(953_000,true,true));
+            check(!guard.allow(953_001,true,true));
+        }
+    }
+
+    private static void firmwareRetries() {
+        LiveGuard guard = new LiveGuard(0,0);
+        guard.charge(0,90,true);
+        check(guard.takeFirmwareQuery(0));
+        check(!guard.takeFirmwareQuery(14_999));
+        check(guard.takeFirmwareQuery(15_000));
+        check(!guard.takeFirmwareQuery(74_999));
+        check(guard.takeFirmwareQuery(75_000));
+        check(!guard.takeFirmwareQuery(180_000));
+        check(!guard.allow(80_000,false,true));
+        guard.supported = true;
+        check(guard.allow(80_000,false,true));
+        LiveGuard supported = new LiveGuard(0,0);
+        check(supported.takeFirmwareQuery(0));
+        supported.supported = true;
+        check(!supported.takeFirmwareQuery(15_000));
+    }
+
+    private static void compactFallback() {
+        LiveGuard idle = new LiveGuard(0, 0);
+        for (int i=0; i<=60; i++) {
+            idle.expectCompact(i * 1000L);
+            idle.charge(i * 1000L, 80, true);
+            check(idle.measurementStalled(i * 1000L) == (i == 60));
+        }
+        idle.pulse(60_000);
+        check(!idle.measurementStalled(119_999));
+        idle.burst(120_000, 11);
+        check(!idle.measurementStalled(179_999));
+        idle.burst(180_000, 0);
+        check(idle.measurementStalled(180_000));
+        RecordingMode controls = RecordingMode.CONTROLS;
+        LiveGuard.CompactRecovery retry = new LiveGuard.CompactRecovery();
+        for (int i=0; i<=60; i++) retry.compact(i*1000L);
+        retry.fallback(75_000);
+        LiveGuard guard = new LiveGuard(76_000,0);
+        guard.charge(965_000,80,false);
+        check(!retry.takeRetry(974_999,controls,guard,true,false));
+        check(!retry.takeRetry(975_000,RecordingMode.STANDARD,guard,true,false));
+        check(!retry.takeRetry(975_000,controls,guard,false,false));
+        check(!retry.takeRetry(975_000,controls,guard,true,true));
+        check(!retry.takeRetry(1_146_000,controls,guard,true,false)); // stale battery
+        guard.charge(1_147_000,25,false);
+        check(!retry.takeRetry(1_147_000,controls,guard,true,false));
+        guard.charge(1_148_000,80,false);
+        check(retry.takeRetry(1_148_000,controls,guard,true,false));
+        check(!retry.takeRetry(1_148_001,controls,guard,true,false));
+        check(!guard.allow(1_148_001,false,true)); // still requires verified firmware
+        // A single packet on the trial link or scattered short bursts cannot
+        // trigger another interruption to a working standard stream.
+        retry.compact(1_150_000);
+        retry.fallback(1_165_000);
+        guard.charge(2_070_000,80,false);
+        check(!retry.takeRetry(2_070_000,controls,guard,true,false));
+        for (int i=0; i<10; i++) {
+            for (int j=0; j<10; j++) retry.compact(2_070_000 + i*20_000 + j*1_000);
+        }
+        retry.fallback(2_280_000);
+        guard.charge(3_180_000,80,false);
+        check(!retry.takeRetry(3_180_000,controls,guard,true,false));
+        for (int i=0; i<=60; i++) retry.compact(3_181_000 + i*1_000);
+        retry.fallback(3_256_000);
+        guard.charge(4_156_000,80,false);
+        check(retry.takeRetry(4_156_000,controls,guard,true,false));
+    }
+
+    private static void handoffDuringFallback() {
+        RecorderRole role = new RecorderRole();
+        check(!role.claim() && !role.canConnect());
+        role.update("offline");
+        check(role.claim() && role.canConnect());
+        // A stale Wi-Fi lease is rediscovered with an existing live session.
+        // No reconnect across a wait, even if a fallback timer just fired.
+        role.update("wait");
+        check(role.keepLive(true) && role.held() && !role.canConnect());
+        role.update("pixel");
+        check(role.canConnect() && !role.claim());
+        role.update("mac");
+        check(!role.canConnect() && role.drain() && role.draining());
+        // A second response can arrive after stop() and before the BLE
+        // looper has even begun its close. No new start until released().
+        role.update("mac");
+        check(!role.drain() && role.draining() && !role.held());
+        role.update("offline");
+        check(!role.claim() && !role.canConnect() && role.draining());
+        check(role.released() && !role.released());
+        check(!role.canConnect() && role.claim() && role.canConnect());
+        // Stopping while a reconnect is scheduled also fences out new GATT.
+        check(role.drain() && !role.canConnect() && !role.claim());
+        check(role.released() && !role.draining());
+        role.update("mac");
+        check(!role.claim() && !role.canConnect());
     }
 
     private static void handoff() {
@@ -164,8 +342,13 @@ public final class RecorderTest {
         consent();
         commands();
         frames();
+        compactWatchdog();
         highRate();
+        missingChannel();
+        firmwareRetries();
+        compactFallback();
         handoff();
-        System.out.println("Recorder consent, command whitelist, firmware, charge, R10/R11, cutoff, CRC, cooldown and handoff passed");
+        handoffDuringFallback();
+        System.out.println("Recorder consent, command whitelist, firmware retries, charge, R10/R11 liveness, cutoff, CRC, cooldown, compact fallback and handoff passed");
     }
 }
