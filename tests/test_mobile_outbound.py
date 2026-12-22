@@ -33,6 +33,37 @@ class Outbound(unittest.TestCase):
     def ask(self, line, read=None):
         return outbound.answer(line, self.pairing, read or self.read)
 
+    def test_pending_report_releases_session_and_never_switches_ranges(self):
+        release = threading.Event()
+        def delayed(span):
+            self.reads.append(span)
+            release.wait(5)
+            return str(span).encode()
+
+        reports = outbound.DeferredReports(delayed, wait=.01)
+        first = b'REPORT '+self.key+b' 3600 '
+        second = b'REPORT '+self.key+b' 300 -\n'
+        self.assertEqual(self.ask(second, reports), (401, b''))
+        self.assertIsNone(reports.ready)
+        try:
+            self.assertEqual(self.ask(first+b'0000001234\n', reports), (202, b''))
+            self.assertEqual(self.ask(second, reports), (202, b''))
+            self.assertTrue(self.pairing.paired(self.key))
+        finally:
+            release.set()
+        self.assertTrue(reports.ready.wait(2))
+        reports.wait = 1
+        self.assertEqual(self.ask(second, reports), (200, b'300'))
+        self.assertEqual(self.reads, [3600, 300])
+
+    def test_finished_report_consumed_once_and_worker_failure_is_retryable(self):
+        reports = outbound.DeferredReports(self.read, wait=1)
+        self.assertEqual(reports(300), b'{"ok":true}')
+        with patch.object(reports, 'read', side_effect=ValueError()):
+            self.assertIsNone(reports(300))
+        self.assertEqual(reports(300), b'{"ok":true}')
+        self.assertEqual(self.reads, [300, 300])
+
     def test_subnet(self):
         config = '192.168.11.2', ipaddress.ip_network('192.168.11.0/24')
         for bad in (None, '', 'not-a-host', '::1', '127.0.0.1', '8.8.8.8',
@@ -162,6 +193,233 @@ class Outbound(unittest.TestCase):
             code, payload = self.exchange(b'SYNC', json.dumps(request).encode(), {})
             self.assertEqual(code, 200)
             self.assertIs(json.loads(payload)['drive']['uploadReport'], True)
+
+    def test_secondary_rests_bound_to_new_format_and_disjoint(self):
+        now = int(time.time())
+        since = (now-86400)*1000
+        row = ['2026-03-01', now-30000, now-4000, 340, 51, True, False, 4, 0,
+               5, 3, [0,0,0,.1,0,0,0,6]]
+        extra = [[now-3500, now-500, 49]]
+        def verify(build, spans):
+            return outbound.checked_nights([build, 1, 0, False, now, [row+[spans]]],
+                                           since, now)['days'][0]
+        result = verify(34, extra)
+        self.assertEqual(result.pop('episodes'), [dict(start=now-3500, end=now-500, restMin=49)])
+        self.assertEqual(result, outbound.checked_nights(
+            [33, 1, 0, False, now, [row]], since, now)['days'][0])
+        for build, spans in [(33, extra), (34, extra*2), (34, None),
+                             (34, [[now-5000, now-500, 50]]),
+                             (34, [[now-3500, now-500, 51]]),
+                             (34, [[now-90000, now-89000, 10]]),
+                             (34, [[now-500, now+60, 2]])]:
+            with self.assertRaises(ValueError):
+                verify(build, spans)
+
+    def test_recovery_verified_before_publication_and_retained_on_reconnect(self):
+        now=int(time.time())
+        since=(now-86400)*1000
+        row=['2026-03-01', now-30000, now-4000, 340, 51, True, False, 4, 0,
+             5, 3, [0,0,0,.1,0,0,0,6]]
+        check=[24,1,0,False,now,[row]]
+        self.assertEqual(self.pairing.pair(b'0000001234',self.key),200)
+        request=dict(v=1,source='a'*32,after=5,mode='live',rows=[])
+        def send(value):
+            reply=dict(v=1, since=since, ack=5, macVerified=0, verified=0)
+            with patch('pixel_sync.sync',return_value=reply):
+                code, payload=self.exchange(b'SYNC',json.dumps(dict(request,phoneCheck=value)).encode(),{})
+                self.assertEqual(code,200)
+                self.assertEqual(json.loads(payload)['ack'],5)
+                self.assertEqual(json.loads(payload)['recoveryModel'],1)
+                self.assertEqual(json.loads(payload)['restModel'],1)
+        send(check)
+        file=self.root/'night-comparison.json'
+        saved=file.read_bytes()
+        self.assertEqual(json.loads(saved)['scores'][row[0]]['recovery'],51)
+        for key,bad in [(4,50),(5,False),(6,True),(7,1),(9,2),(10,9),(11,[0]*7),(11,[float('nan')]*8)]:
+            altered=row.copy()
+            altered[key]=bad
+            send(check[:5]+[[altered]])
+            self.assertEqual(file.read_bytes(),saved)
+        send(check[:4])
+        self.assertEqual(json.loads(file.read_bytes())['days'][0]['recovery'],51)
+        send([34,1,0,False,now,[row+[[[now-3500,now-500,49]]]]])
+        enhanced = json.loads(file.read_bytes())
+        self.assertEqual(enhanced['days'][0]['episodes'][0]['restMin'],49)
+        self.assertNotIn('episodes',enhanced['scores'][row[0]])
+        # Corrections replace a prior decision rather than leaving a stale score.
+        row[4]=None
+        row[5]=False
+        row[9]=4
+        row[11]=[]
+        send(check)
+        self.assertIsNone(json.loads(file.read_bytes())['scores'][row[0]]['recovery'])
+        request['source']='b'*32
+        send(check[:4])
+        self.assertFalse(json.loads(file.read_bytes())['scores'])
+
+    def test_motion_supplement_respects_contact_and_cutoff(self):
+        import archive
+        import ownership
+        now = int(time.time()//300)*300
+        first = now-900
+        pin = 'b'*64
+        (self.root/'selected-whoop.sha256').write_text(pin)
+        (self.root/'collection-start').write_text(str(first+30))
+        store = archive.Archive(self.root/'strap.sqlite',pin,pinned=True)
+        self.addCleanup(store.close)
+        ownership.initialize(store.db, first+30)
+        with store.db:
+            for t in range(first+30, now):
+                reading = dict(contact_raw=1, gx=1., gy=0., gz=0.)
+                if t>=now-300:
+                    reading['contact_raw'] = 0
+                    reading['contact'] = 0
+                elif t==now-500:
+                    reading['gx'] = 1.1
+                store.db.execute("INSERT INTO packets(t, kind, vals) VALUES (?, 'history', ?)",
+                                 (t, json.dumps(reading)))
+        result = outbound.MotionSummary(self.root,(first+30)*1000)
+        result.worker.join(5)
+        self.assertEqual(result.result, [[now-600,299,2]])
+        (self.root/'selected-whoop.sha256').write_text('c'*64)
+        other = outbound.MotionSummary(self.root,(first+30)*1000)
+        other.worker.join(5)
+        self.assertIsNone(other.result)
+
+    def test_gap_does_not_hide_measured_drain_or_dilute_comparison(self):
+        now = 1800000000
+        rows = [[now, 7200000, 3, 104000, 0, 2, 4, 1],
+                [now-7200, 3600000, 1, 20000, 1, 2, 0, 1],
+                [now-10800, 1800000, 0, 9000, 0, 1, 8, 2],
+                [now-12600, 3600000, 1, -1, 3, 2, 7, 3]]
+        def summarize(locks, since=0):
+            return outbound.power_summary([31, 123, [0]*6, locks], now, since)
+        data = summarize(rows)
+        gap, clean, partial, mixed = data['intervals']
+        self.assertEqual((gap['percentPerHour'],gap['mahPerHour']), (1.5,52))
+        self.assertEqual((partial['points'],partial['mahPerHour']), (0,18))
+        self.assertIsNone(mixed['mahPerHour'])
+        self.assertEqual(data['regularSync']['locks'], 1)
+        self.assertEqual(data['regularSync']['mahPerHour'], 20)
+        self.assertEqual(data['noSync']['locks'], 0)
+        self.assertEqual(data['excluded'], 3)
+        self.assertEqual(summarize(rows, (now-7200)*1000)['intervals'], [gap])
+        for bad in ([2,0,1],[1,4,1],[2,4,4],[2,9,1],[2,True,1]):
+            with self.assertRaises(ValueError):
+                summarize([rows[0][:5]+bad])
+
+    def test_power_needs_current_pair_and_never_enters_replication(self):
+        from mobile import power_report
+        self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
+        now = int(time.time())
+        since = (now - 86400)*1000
+        request = dict(v=1, source='a'*32, after=42, mode='live', rows=[])
+        sent = {}
+        def send(value):
+            reply = dict(v=1, since=since, ack=5, macVerified=0, verified=0)
+            body = json.dumps(dict(request, powerCheck=value)).encode()
+            with patch('pixel_sync.sync', return_value=reply) as sync:
+                code, payload = self.exchange(b'SYNCZ', gzip.compress(body), sent)
+                self.assertEqual(code, 200)
+                sync.assert_called_once_with(self.root, request)
+                self.assertEqual(sent['progress'], dict(phoneThrough=42, macThrough=5))
+                return json.loads(gzip.decompress(payload)).get('powerCheck')
+        summary = [28, 43000000, [2,1,1,1,1,0],
+                   [[now,3600000,1,40000,1],[now-3600,3600000,0,0,1],
+                    [now-7200,7200000,3,-1,2],[now-14400,3600000,2,50000,3],
+                    [now-18000,900000,1,-1,0]]]
+        path = self.root/'pixel-power.json'
+        self.assertIsNone(send(summary))
+        self.assertFalse(path.exists())
+        scope = dict(paired=self.pairing.client.stat().st_mtime_ns, since=since,
+                     sourceKey=bridge.digest(request['source'].encode()))
+        grant = self.root/'power-consent.json'
+        bridge.atomic(grant, json.dumps(scope).encode())
+        self.assertEqual(send(None), 1)
+        self.assertFalse(path.exists())
+        self.assertEqual(send(summary), 1)
+        previous = path.read_bytes()
+        data = json.loads(previous)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(data['regularSync']['percentPerHour'], .5)
+        self.assertEqual(data['regularSync']['mahPerHour'], 20)
+        self.assertEqual(data['noSync']['percentPerHour'], 1.5)
+        self.assertIsNone(data['noSync']['mahPerHour'])
+        self.assertEqual(data['excluded'], 2)
+        self.assertNotIn('rows', data)
+        self.assertEqual(len(data['intervals']), 5)
+        self.assertEqual(data['intervals'][-1]['state'], 0)
+        self.assertEqual(data['intervals'][-1]['percentPerHour'], 4)
+        self.assertNotIn('micro', data['intervals'][-1])
+        for bad in ([28,1000,[0,0,0,1,1,0],[]], [28,1000,summary[2],[[now,900000,1,0,1]]],
+                    [28,1000,summary[2],summary[3]*2], [28,1000,summary[2],[[now,3600000,True,0,2]]],
+                    {'extra':'text'}):
+            self.assertEqual(send(bad), 1)
+            self.assertEqual(path.read_bytes(), previous)
+        # Match the deployment's Phone/ subdirectory in a private fixture.
+        phone = self.root/'Phone'
+        phone.mkdir()
+        (self.root/'collection-start').write_text(str(since/1000))
+        self.pairing.client.rename(phone/'paired.sha256')
+        bridge.atomic(phone/'night-comparison.json',json.dumps(dict(scope,build=28)).encode())
+        grant.rename(phone/grant.name)
+        path.rename(phone/path.name)
+        text = power_report.report(phone,now)
+        projected = power_report.view(phone,now)
+        self.assertNotIn('scope', projected)
+        self.assertNotIn('sourceKey', json.dumps(projected))
+        self.assertIn('measurement only', text)
+        self.assertIn('4.00%/h', text)
+        self.assertIn('0.50%/h', text)
+        self.assertIn('1.50%/h', text)
+        self.assertIn('restored 1', text)
+        self.assertIn('last saved', power_report.report(phone,now+600))
+        (phone/'paired.sha256').touch()
+        with self.assertRaises(ValueError):
+            power_report.report(phone,now)
+
+    def test_private_check_is_optional_and_never_part_of_status(self):
+        import lab
+        import sqlite3
+        from contextlib import closing
+        now = int(time.time())
+        since = (now-86400)*1000
+        check = [23, 8, 360, False, now, [['2026-03-01', now-18000, now-3600,
+                                         235, 65, True, False, 4, 117]]]
+        self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
+        request = dict(v=1, source='a'*32, after=42, mode='live', rows=[])
+        sent = {}
+        def send(value):
+            reply = dict(v=1, since=since, ack=5, macVerified=0, verified=0)
+            with patch('pixel_sync.sync', return_value=reply) as sync:
+                code, payload = self.exchange(b'SYNC', json.dumps(dict(request, phoneCheck=value)).encode(), sent)
+                self.assertEqual(code, 200)
+                sync.assert_called_once_with(self.root, request)
+                self.assertEqual(json.loads(payload)['phoneCheck'], 1)
+                self.assertEqual(sent['progress'], dict(phoneThrough=42, macThrough=5))
+        send(check)
+        file = self.root/'night-comparison.json'
+        good = file.read_bytes()
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(good)['days'][0]['recovery'], 65)
+        for bad in ([23, 11, 55, False], [23, 1, 0, 'bad'], check[:5]+[check[5]*9],
+                    check[:5]+[[['invalid']]], [23, 1, 0, False, now-901, []]):
+            send(bad)
+            self.assertEqual(file.read_bytes(), good)
+        (self.root/'selected-whoop.sha256').write_text('selected')
+        (self.root/'Phone').mkdir()
+        pair = self.root/'Phone/paired.sha256'
+        self.pairing.client.replace(pair)
+        file.replace(self.root/'Phone/night-comparison.json')
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE meta(k,v)")
+            db.executemany("INSERT INTO meta VALUES(?,?)", [('device','selected'),('collect_since',since/1000)])
+            path = self.root/'strap.sqlite'
+            self.assertEqual(lab.paired_comparison(db,path)['days'][0]['recovery'], 65)
+            self.assertNotIn('paired', lab.paired_comparison(db,path))
+            import os
+            os.utime(pair,(now-100, now-100))
+            self.assertIsNone(lab.paired_comparison(db,path))
 
     def test_upload_diagnostics_reject_malformed_before_import(self):
         self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)

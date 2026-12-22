@@ -30,6 +30,7 @@ ROTATE_AFTER = 6 * 3600
 MIN_LIFE = LIFETIME - ROTATE_AFTER
 TARGET = 104
 REFILL = 12
+RESERVE = 3
 REFILL_SECONDS = 12
 CACHE = 'pixel-grants.sqlite'
 
@@ -57,12 +58,29 @@ def _cache(base, *, create=False):
     if create:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS paired(source TEXT PRIMARY KEY, derived BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS phone_drive(source TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                                                    autonomous INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS slots(id TEXT PRIMARY KEY, source TEXT,
                                              expires INTEGER, url TEXT UNIQUE);
             CREATE TABLE IF NOT EXISTS files(digest TEXT PRIMARY KEY, source TEXT,
                                              first INTEGER, last INTEGER, imported INTEGER);
         """)
     return db
+
+
+def needs_reserve(base):
+    """Local scheduling hint only. Use the same age limit as offer()."""
+    try:
+        with closing(_cache(base)) as cache:
+            return cache.execute("""SELECT 1 FROM paired p WHERE
+                NOT EXISTS (SELECT 1 FROM phone_drive d WHERE d.source=p.source AND d.autonomous=1)
+                AND
+                (SELECT count(*) FROM slots s WHERE s.source=p.source AND s.expires>=?) < ?
+                LIMIT 1""", (int(time.time()) + MIN_LIFE, RESERVE)).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        # A missing cache is normal before enrollment. Reconciliation still
+        # validates it independently and blocks cleanup on any failure.
+        return False
 
 
 def _check_url(url):
@@ -80,7 +98,7 @@ def _check_url(url):
         raise ValueError('Invalid Drive session parameters')
 
 
-def offer(base, source, used):
+def offer(base, source, used, *, autonomous=None):
     """Local only. Call after authenticated SYNC has registered this source."""
     if (not isinstance(source, str) or not ID.fullmatch(source)
             or not isinstance(used, list) or len(used) > 128
@@ -103,7 +121,14 @@ def offer(base, source, used):
         for token, expires, url in slots:
             _check_url(url)
             results.append([token, expires, url])
-        return dict(key=base64.b64encode(entry[0]).decode('ascii'), slots=results)
+        grant = dict(key=base64.b64encode(entry[0]).decode('ascii'), slots=results)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_drive'").fetchone():
+            row = db.execute("SELECT owner,autonomous FROM phone_drive WHERE source=?", (source,)).fetchone()
+            if row and re.fullmatch('[a-f0-9]{64}', row[0]):
+                grant['ownerStamp'] = row[0]
+                if type(autonomous) is bool and int(autonomous) != row[1]:
+                    db.execute("UPDATE phone_drive SET autonomous=? WHERE source=?", (autonomous,source))
+        return grant
 
 
 def _decode(base, wire, keys, since):
@@ -183,9 +208,8 @@ def _receive(base, drive, db, cache, keys, acks, identity, entries, counts):
             counts['invalid'] += 1
 
 
-def refresh(base, drive, key):
+def refresh(base, drive, key, *, after_checks=None, early_reserve=RESERVE):
     """Vault worker only. Preserve every partial refill on a network outage."""
-    import drive_api
     import vault
     if len(key) != 32:
         raise ValueError('Expected 256-bit recovery key')
@@ -209,6 +233,22 @@ def refresh(base, drive, key):
                     prior = cache.execute("SELECT derived FROM paired WHERE source=?", (source,)).fetchone()
                     if not hmac.compare_digest(prior[0], derived):
                         raise ValueError('Pixel key change needs migration')
+            # Only the vault worker looks up the account. Cache its opaque
+            # fingerprint once per source under the existing private binding.
+            if callable(getattr(drive, 'owner_stamp', None)):
+                missing = [s for s in acks if not cache.execute(
+                    "SELECT 1 FROM phone_drive WHERE source=?", (s,)).fetchone()]
+                if missing:
+                    stamp = drive.owner_stamp()
+                    if not re.fullmatch('[a-f0-9]{64}', stamp):
+                        raise ValueError('Missing phone Drive owner')
+                    with cache:
+                        cache.executemany("INSERT INTO phone_drive(source,owner) VALUES(?,?)",
+                                          [(s, stamp) for s in missing])
+            autonomous = {s for s, in cache.execute("SELECT source FROM phone_drive WHERE autonomous=1")}
+            sources = tuple(s for s in acks if s not in autonomous)
+            if not sources:
+                counts['independent'] = True
             try:
                 entries = drive.files('Pixel')
                 completed = {m[1] for item in entries if (m := FILE.fullmatch(item.get('name', '')))}
@@ -218,39 +258,61 @@ def refresh(base, drive, key):
                         cache.execute("DELETE FROM slots WHERE id=?", (token,))
                 _receive(base, drive, db, cache, keys, acks, identity, entries, counts)
                 totals = dict(cache.execute("SELECT source,count(*) FROM slots GROUP BY source"))
-                needed = min(REFILL, sum(max(0, TARGET-totals.get(s, 0)) for s in keys))
-                if not needed:
-                    return counts
-                started = time.monotonic()
-                tokens = [secrets.token_hex(16) for _ in range(needed)]
-                if (reserved | completed).intersection(tokens):
-                    raise OSError('Pixel upload name already in use')
-                # Only a quota response while provisioning *future* sessions
-                # can defer this step alone. Inventory, file reads and all
-                # independent retention checks still have to succeed.
-                try:
-                    slots = drive.pixel_slots([token+'.slp' for token in tokens])
-                except drive_api.DriveRateLimit:
-                    counts['refillThrottled'] = True
-                    return counts
-                for token in tokens:
-                    # Include the single group preflight in the time budget.
-                    # A slow POST never costs the grants already committed.
-                    if time.monotonic() - started >= REFILL_SECONDS:
-                        break
-                    source = min(keys, key=lambda s: totals.get(s, 0))
-                    expires = int(time.time()) + LIFETIME
-                    try:
-                        url = next(slots)
-                    except drive_api.DriveRateLimit:
-                        counts['refillThrottled'] = True
-                        break
-                    _check_url(url)
-                    with cache:
-                        cache.execute("INSERT INTO slots VALUES(?,?,?,?)", (token, source, expires, url))
-                    counts['issued'] += 1
-                    totals[source] = totals.get(source, 0)+1
+                # First enrollment or a depleted pool must not depend on
+                # successful cleanup of old Mac archives.
+                urgent = sum(max(0, early_reserve-totals.get(s, 0)) for s in sources)
             except OSError:
                 # Do not retry on the same pass or leak an endpoint in logs.
                 counts['unavailable'] = True
+                return counts
+    # Release both databases before the Mac does its independent readbacks.
+    # Only the current job can run this work and no key is captured.
+    if not sources:
+        return counts
+
+    def refill():
+        _refill(base, drive, sources, completed, counts)
+
+    if after_checks is None:
+        refill()
+    else:
+        # A depleted phone needs upload slots even during a Mac outage.
+        # Keep the speculative burst out of the mandatory readback window.
+        if urgent:
+            _refill(base, drive, sources, completed, counts, limit=urgent)
+        if not counts['unavailable'] and not counts.get('refillThrottled') and counts['issued'] < REFILL:
+            after_checks.append(refill)
     return counts
+
+
+def _refill(base, drive, sources, completed, counts, *, limit=REFILL):
+    """Provision future uploads last. Existing grants remain usable."""
+    import drive_api
+    try:
+        with closing(_cache(base)) as cache:
+            totals = dict(cache.execute("SELECT source,count(*) FROM slots GROUP BY source"))
+            needed = min(limit, REFILL-counts['issued'],
+                         sum(max(0, TARGET-totals.get(s, 0)) for s in sources))
+            if not needed:
+                return
+            reserved = {token for token, in cache.execute("SELECT id FROM slots")}
+            started = time.monotonic()
+            tokens = [secrets.token_hex(16) for _ in range(needed)]
+            if (reserved | completed).intersection(tokens):
+                raise OSError('Pixel upload name already in use')
+            slots = drive.pixel_slots([token+'.slp' for token in tokens])
+            for token in tokens:
+                if time.monotonic() - started >= REFILL_SECONDS:
+                    break
+                source = min(sources, key=lambda s: totals.get(s, 0))
+                expires = int(time.time()) + LIFETIME
+                url = next(slots)
+                _check_url(url)
+                with cache:
+                    cache.execute("INSERT INTO slots VALUES(?,?,?,?)", (token, source, expires, url))
+                counts['issued'] += 1
+                totals[source] = totals.get(source, 0)+1
+    except drive_api.DriveRateLimit:
+        counts['refillThrottled'] = True
+    except (OSError, sqlite3.Error, ValueError, StopIteration):
+        counts['unavailable'] = True

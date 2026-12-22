@@ -50,12 +50,23 @@ def night_preview(browser, url):
                      coveragePct=100, motionCoveragePct=87.5,
                      rawCoverage=dict(start=start, total=28800, seconds=25200, longestGap=3600,
                                       gapStart=start + 10800, bins=[100]*18 + [0]*6 + [100]*24))
-        day.update(hrv=44, rhr=56, resp=14.5, recovery=72)
+        day.update(hrv=44, rhr=56, resp=14.5, recovery=67, recoverySource='Pixel',
+                   recoveryDrivers=dict(rest=dict(delta=20,impact=.3)))
         report.update(stress=0.6)
         previous = dict(night, source='planned', covered=0, complete=False, performance=None,
                         stages=[], reason='Short rest detected.', confidence=None,
                         episodes=[dict(kind='nap', start=at+3600, end=at+9000)])
         report['sleepHistory'] = [dict(date=report['days'][-2]['date'], sleep=previous)]
+        split = dict(night, totalAsleep=465, extraAsleep=30, totalPerformance=97,
+                     episodes=[dict(kind='nap', start=at+3600, end=at+6300, covered=44,
+                                    complete=True, asleep=30,
+                                    stages=[[at+3600, at+5400, 'Light'],
+                                            [at+5400, at+6240, 'Awake']])])
+        report['sleepHistory'].insert(0, dict(date=report['days'][-3]['date'], sleep=split))
+        report['pixelCheck'] = dict(build=34, received=at, asOf=at, radio=1, retry=0,
+                                    days=[dict(date=day['date'], start=at-28800, end=at-7200,
+                                               macMotionMin=45, eligible=True, recovery=67,
+                                               episodes=[dict(start=at-5400, end=at-1800, restMin=51)])])
         report['current'].update(hr=74, hrv=41, resp=15)
         day['training'].update(cardio=32, observed=19200)
         for row, hrv in zip(report['days'], [38, 34, 41, 32, 35, 40, 43, 35, None, 41, 37, 48, 38, 44]):
@@ -77,6 +88,13 @@ def night_preview(browser, url):
         'Awake', 'REM', 'Light', 'Deep']
     if len(sys.argv) > 1:
         page.locator('#daily').screenshot(path=sys.argv[1] + '/sleep-preview.png')
+    page.locator('#pairedCheck summary').click()
+    assert 'Pixel build 34' in page.locator('#pairedSummary').inner_text()
+    assert '51m quiet' in page.locator('#pairedRows').inner_text()
+    assert 'Pixel · out of 100' in page.locator('#coachScores').text_content()
+    assert 'Mac sleep' in page.locator('#pairedRows').inner_text()
+    assert '* · 67' in page.locator('#pairedRows').inner_text()
+    page.locator('#pairedCheck summary').click()
     earlier = page.locator('#sleepList button').nth(1)
     assert 'Possible nap' in earlier.inner_text()
     earlier.click()
@@ -87,6 +105,14 @@ def night_preview(browser, url):
         page.evaluate("window.refreshCoach()")
     assert earlier.get_attribute('aria-pressed') == 'true'
     assert '1h 30m' in page.locator('#restSummary').inner_text()
+    split = page.locator('#sleepList button').nth(2)
+    assert '7h 45m' in split.inner_text()
+    split.click()
+    assert '7h 45m estimated sleep' in page.locator('#restSummary').inner_text()
+    assert '14 min awake' in page.locator('.rest-extra').inner_text()
+    assert '1 min unclassified' in page.locator('.rest-extra').inner_text()
+    assert page.locator('#coachNight svg').count() == 2
+    assert page.locator('#coachNight svg').nth(1).locator('rect').count() == 2
     page.locator('#coachNav button').first.click()
     page.locator('#nightBand .night-link').click()
     assert page.locator('#sleepList button').first.get_attribute('aria-pressed') == 'true'
@@ -275,7 +301,7 @@ def verify(browser, folder):
         prefs=logbook.read(store.db)['settings']['value']
         assert prefs['alarm']=='08:15' and prefs['maxHR']==186
         assert not alarm.view()['pending']
-        page.locator('#sleepPane summary').click()
+        page.locator('#sleepPane summary', has_text='Silent strap alarm').click()
         page.locator('#wakeTime').fill(datetime.fromtimestamp(now+3600).strftime('%Y-%m-%dT%H:%M'))
         page.once('dialog',lambda dialog:dialog.accept())
         with page.expect_response('**/api/alarm') as _:

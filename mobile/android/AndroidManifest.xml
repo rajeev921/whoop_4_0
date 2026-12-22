@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="local.straplab.phone" android:versionCode="17" android:versionName="1.16">
+    package="local.straplab.phone" android:versionCode="42" android:versionName="1.40">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
@@ -12,10 +12,19 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false"/>
-    <application android:allowBackup="false" android:debuggable="false"
+    <queries>
+        <package android:name="net.dinglisch.android.taskerm"/>
+        <package android:name="com.llamalab.automate"/>
+    </queries>
+    <application android:allowBackup="false"
         android:usesCleartextTraffic="false" android:networkSecurityConfig="@xml/trust"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:label="Strap Lab" android:icon="@drawable/strap">
+        <provider android:name=".TaskerProvider" android:exported="true"
+            android:authorities="local.straplab.phone.tasker" android:grantUriPermissions="false"/>
+        <provider android:name=".AutomateProvider" android:exported="false"
+            android:authorities="local.straplab.phone.automate" android:grantUriPermissions="true"/>
+        <receiver android:name=".AutomateResult" android:exported="true"/>
         <service android:name=".RecorderService" android:exported="false"
             android:foregroundServiceType="connectedDevice"/>
         <activity android:name=".MainActivity" android:exported="true"

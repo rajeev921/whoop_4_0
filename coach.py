@@ -3,12 +3,17 @@ from bisect import bisect_right
 from collections import defaultdict, Counter, OrderedDict
 from datetime import datetime, timedelta, time as wall_time
 from functools import lru_cache
+import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import sqlite3
 import statistics as stats
 import struct
 import threading
 import time
+import zlib
 from zoneinfo import ZoneInfo
 
 import archive
@@ -169,6 +174,7 @@ def block(t0, rows):
     seen_history = set()
     rr = defaultdict(list)
     motion = defaultdict(dict)
+    contact_gravity, secondary_gravity = {}, {}
     gyro = {}
     rank = {'realtime': 3, 'standard': 4, 'history': 2, 'motion': 1}
     for t, kind, v in rows:
@@ -200,8 +206,34 @@ def block(t0, rows):
                 gyro[sec] = math.hypot(v['wx'], v['wy'], v['wz'])
         elif kind == 'history' and 'gx' in v and 'gy' in v and 'gz' in v:
             motion[kind][sec] = v['gx'], v['gy'], v['gz']
-    change_pairs = max(([(t, 1000*math.dist(x, vector[t-1])) for t, x in vector.items()
-                         if t-1 in vector] for vector in motion.values()), key=len, default=[])
+            if v.get('contact_raw', 0):
+                contact_gravity[sec] = motion[kind][sec]
+            elif 'contact_raw' not in v:
+                secondary_gravity[sec] = motion[kind][sec]
+    pairs_by_source = {kind: [(t, 1000*math.dist(x, vector[t-1])) for t, x in vector.items()
+                              if t-1 in vector] for kind, vector in motion.items()}
+    change_pairs = max(pairs_by_source.values(), key=len, default=[])
+    # Match the phone's contact and vector gates. Never compare two different
+    # encodings, treat a zero vector as still or combine partial stream counts.
+    live = motion.get('motion', {})
+    phone_changes = [delta > 15 or gyro.get(sec, 0) > 5
+                     for sec, delta in pairs_by_source.get('motion', ())
+                     if .1 < math.hypot(*live[sec]) <= 16 and .1 < math.hypot(*live[sec-1]) <= 16]
+    if len(contact_gravity) > len(phone_changes):
+        historical = []
+        for sec, vector in contact_gravity.items():
+            previous = contact_gravity.get(sec-1)
+            if previous is None:
+                continue
+            if not (.1 < math.hypot(*vector) <= 16 and .1 < math.hypot(*previous) <= 16):
+                vector = secondary_gravity.get(sec)
+                previous = secondary_gravity.get(sec-1)
+                if (not vector or not previous or not .1 < math.hypot(*vector) <= 16
+                        or not .1 < math.hypot(*previous) <= 16):
+                    continue
+            historical.append(math.dist(vector, previous) > .015)
+        if len(historical) > len(phone_changes):
+            phone_changes = historical
     changes = [d for _, d in change_pairs]
     mv = median(changes) if len(changes) >= 45 else None
     gyro_p90 = gyro_active = None
@@ -253,6 +285,8 @@ def block(t0, rows):
                 movingFraction=sum(x > 40 for x in changes)/len(changes) if changes else None,
                 gyroP90=gyro_p90, gyroActiveFraction=gyro_active, gyroSeconds=len(gyro),
                 motion30=tuple(motion30),
+                phoneMotion=len(phone_changes),
+                phoneMoving=sum(phone_changes),
                 pairs=pairs, counts=counts, lastRR=last_rr,
                 samples=[(t, median(a)) for t,a in by_five.items()])
 
@@ -273,6 +307,97 @@ def cached_block(key, rows):
     return cached
 
 
+def _disk_path(db, signature):
+    """Only enable for the enrolled app, with per-slot rewrite tracking."""
+    if not signature or not isinstance(signature[1], tuple) or not hasattr(db, 'identity'):
+        return None
+    root = Path.home() / 'Library/Application Support/Strap Lab'
+    if db.identity[0] != str(root/'strap.sqlite') or root.stat().st_mode & 0o077:
+        return None
+    return root/'coach-cache.sqlite'
+
+
+def _cache_digest(key, data):
+    # Includes the archive inode, tracking scope, exact counts, maximum ID,
+    # time bounds and per-slot revision. Bump for a block format change.
+    return hashlib.sha256(b'blocks-v3' + repr(key).encode() + data).digest()
+
+
+def _disk_blocks(path, keys, found, write=False):
+    """Disposable derived data. A miss or damaged file always falls back to packets."""
+    if not path or not keys:
+        return
+    db = None
+    try:
+        if not path.exists():
+            if not write:
+                return
+            try:
+                path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+            return
+        db = sqlite3.connect(path, timeout=.05)
+        if write:
+            with db:
+                db.execute('''CREATE TABLE IF NOT EXISTS bins(
+                    slot INTEGER PRIMARY KEY, t INTEGER, digest BLOB, payload BLOB)''')
+                def encoded():
+                    for t, key in keys.items():
+                        data = zlib.compress(json.dumps(found[t], separators=(',', ':'),
+                                                        allow_nan=False).encode(), 1)
+                        yield t//300 % (15*288), t, _cache_digest(key, data), data
+                db.executemany('INSERT OR REPLACE INTO bins VALUES(?,?,?,?)', encoded())
+            return
+        for t, digest, data in db.execute('SELECT t,digest,payload FROM bins WHERE t BETWEEN ? AND ?',
+                                          (min(keys), max(keys))):
+            key = keys.get(t)
+            if key is None or digest != _cache_digest(key, data):
+                continue
+            r = json.loads(zlib.decompress(data))
+            r['counts'] = Counter({json.loads(k): n for k, n in r['counts'].items()})
+            r['samples'] = list(map(tuple, r['samples']))
+            r['motion30'] = tuple(map(tuple, r['motion30']))
+            found[t] = r
+            with _lock:
+                _cache[key] = r
+                if len(_cache) > 6500:
+                    _cache.popitem(last=False)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, zlib.error):
+        pass
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _read_blocks(db, keys, found, cacheable):
+    """Stream ordered rows from the pinned snapshot, retaining one bin at a time."""
+    cursor = db.execute("""SELECT id,t,kind,vals FROM packets
+        WHERE t>=? AND t<? AND +kind IN ('standard','motion','history','realtime')
+        ORDER BY t,id""", (keys[0][-2], keys[-1][-1]))
+    row = next(cursor, None)
+    decode = json.JSONDecoder().decode
+    for key in keys:
+        _, t, last, _, _, lo, hi = key
+        records = []
+        while row is not None and row[1] < hi:
+            pid, ts, kind, v = row
+            if pid <= last and ts >= lo:
+                records.append((ts, kind, v or '{}'))
+            row = next(cursor, None)
+
+        def read():
+            # Decode one JSON array per block instead of invoking the Python
+            # decoder separately for each second and each stream.
+            values = decode('[' + ','.join(r[2] for r in records) + ']')
+            if len(values) != len(records):
+                raise ValueError('Invalid packet payload count')
+            return ((r[0], r[1], v) for r, v in zip(records, values))
+
+        found[t] = cached_block(key, read) if cacheable else block(t, read())
+
+
 def blocks(db, lo, hi):
     """Invalidate late backfill by packet id. Cache only compact summaries."""
     if lo >= hi:
@@ -291,24 +416,44 @@ def blocks(db, lo, hi):
             bounds = db.execute("""SELECT CAST(t/300 AS INT)*300, max(id), count(*), NULL
                 FROM packets WHERE t>=? AND t<? AND kind IN ('standard','motion','history','realtime')
                 GROUP BY 1 ORDER BY 1""", (lo, hi)).fetchall()
+        # Resolve hits before opening a payload cursor. Each miss group is
+        # contiguous and bounded to a day, even for an uncached long report.
+        found = {}
+        misses = []
+        with _lock:
+            for t, last, n, revision in bounds:
+                key = (signature[0] if signature else None, t, last, n, revision,
+                       max(lo, t), min(hi, t + 300))
+                cached = _cache.get(key) if signature else None
+                if cached is not None:
+                    _cache.move_to_end(key)
+                    found[t] = cached
+                else:
+                    misses.append(key)
+        # Never persist an open bin. A normal warm refresh performs no disk
+        # cache work and never writes an incremental live sample here.
+        end = int(min(hi, time.time()) // 300) * 300
+        path = _disk_path(db, signature) if misses else None
+        closed = {k[1]: k for k in misses if path and k[-2] == k[1]
+                  and k[-1] == k[1]+300 and end-15*86400 <= k[1] < end}
+        _disk_blocks(path, closed, found)
+        pending = []
+        save = {}
+        for key in misses:
+            t = key[1]
+            if t in found:
+                continue
+            if not pending or len(pending[-1]) >= 288 or pending[-1][-1][1] + 300 != t:
+                pending.append([])
+            pending[-1].append(key)
+            if t in closed:
+                save[t] = key
+        for group in pending:
+            _read_blocks(db, group, found, bool(signature))
+        _disk_blocks(path, save, found, write=True)
         result = []
-        for t, last, n, revision in bounds:
-            b_lo = max(lo, t)
-            b_hi = min(t + 300, hi)
-            def read():
-                # The time index delivers the required order, avoiding a
-                # temporary sort of full JSON values by sensor family.
-                rows = db.execute("""SELECT t,kind,vals FROM packets
-                    WHERE t>=? AND t<? AND id<=? AND +kind IN ('standard','motion','history','realtime')
-                    ORDER BY t,id""", (b_lo, b_hi, last))
-                decode = json.JSONDecoder().decode
-                return ((ts, k, decode(v) if v and v != '{}' else {}) for ts, k, v in rows)
-
-            if signature:
-                key = (signature[0], t, last, n, revision, b_lo, b_hi)
-                cached = cached_block(key, read)
-            else:
-                cached = block(t, read())
+        for bound in bounds:
+            cached = found[bound[0]]
             if cached['seconds'] or cached['pairs'] or cached['movement'] is not None or include_empty:
                 result.append(cached)
         return result
@@ -328,7 +473,8 @@ def _copy_daily(base):
         sl,
         minutes=dict(sl['minutes']),
         stages=[list(s) for s in sl['stages']],
-        episodes=[dict(e) for e in sl.get('episodes', ())],
+        episodes=[dict(e, stages=[list(s) for s in e.get('stages', ())])
+                  for e in sl.get('episodes', ())],
     )
     daily['quietSignals'] = list(base.get('quietSignals', ()))
     tr = base['training']
@@ -538,7 +684,7 @@ def _can_merge(left, right, by_time, quiet):
             return True
         # Allow an already-anchored sleep cluster (>= 20 min) to absorb a 1-bin
         # continuation across a single non-waking roll-over or pulse-only bin.
-        return (max(len(left), len(right)) >= 4
+        return (len(left) >= 2 and max(len(left), len(right)) >= 4
                 and r0['hr'] <= hr_ceil
                 and (r0.get('movement') is None or r0['movement'] <= max(quiet, 15)))
     # Longer gaps (10–30 min) require consistent sleeping HR across the gap.
@@ -591,15 +737,21 @@ def _can_merge(left, right, by_time, quiet):
 
 
 def _merge_runs(runs, by_time, quiet):
-    if not runs:
-        return []
-    merged = [list(runs[0])]
-    for nxt in runs[1:]:
-        if _can_merge(merged[-1], nxt, by_time, quiet):
-            merged[-1].extend(nxt)
-        else:
+    # Consolidate turns on BOTH sides before measuring the support for a
+    # longer interruption. Only observed still bins enter the merged run.
+    for short in (True, False):
+        merged = []
+        for nxt in runs:
+            if merged:
+                prev = merged[-1]
+                brief = nxt[0]['t'] - prev[-1]['t'] <= 600
+                # Retry a short trailing turn after its left anchor grew.
+                if (brief or not short) and _can_merge(prev, nxt, by_time, quiet):
+                    prev.extend(nxt)
+                    continue
             merged.append(list(nxt))
-    return merged
+        runs = merged
+    return runs
 
 
 def _pulse_core(run):
@@ -645,27 +797,87 @@ def _pulse_core(run):
     return trimmed
 
 
-def _extend_pulse_edge(edge, direction, by_time, pulse, quiet):
+def _settling_onset(run, core, by_time, pulse, quiet):
+    """Keep a measured onset followed by a gradual descent into a long rest."""
+    head = run[:run.index(core[0])]
+    if not 2 <= len(head) <= 18 or len(core) < 36:
+        return False
+    if core[0]['t'] - head[0]['t'] != len(head) * 300:
+        return False
+    # Require the initial pulse drop BEFORE the mild rebound. An elevated
+    # plateau of sedentary waking at the head must still be trimmed.
+    if max(r['hr'] for r in head[:2]) >= pulse + max(8, .13 * pulse):
+        return False
+    if max(r['hr'] for r in head) > pulse + max(12, .20 * pulse):
+        return False
+    fractions = [r.get('movingFraction') for r in head]
+    return (None not in fractions and stats.median(fractions) <= .03
+            and _transition(by_time, head[0]['t'], -1, pulse, quiet) == 'joint')
+
+
+def _pulse_gap(by_time, partial, first, direction, wake_lo, quiet):
+    """Bound a transport hole without crediting weak bins as full readings."""
+    step = direction * 300
+    absent = 0
+    weak = 0
+    for i in range(5):
+        t = first + i * step
+        if t in by_time:
+            if i <= 2:
+                return i
+            # At most two missing bins framed by two measured low partials.
+            # Bound actual missing seconds, including the two partials.
+            if (weak < 2 or first not in partial or t-step not in partial or absent > 960
+                    or by_time[t]['hr'] >= wake_lo or _active_wake(by_time[t], quiet)
+                    or _rotating(by_time[t])):
+                return 0
+            return i
+        r = partial.get(t)
+        if r is None:
+            absent += 300
+            continue
+        if (r['seconds'] < 90 or r.get('hr') is None or r['hr'] >= wake_lo
+                or _rotating(r) or _active_wake(r, quiet)
+                or (r.get('movement') or 0) > min(10, quiet)
+                or (r.get('movingFraction') or 0) > .12):
+            return 0
+        absent += 300 - r['seconds']
+        weak += 1
+    return 0
+
+
+def _extend_pulse_edge(edge, direction, by_time, pulse, quiet, partial=None):
     """Follow contiguous quiet pulse up to 4 h when motion drops out before wake."""
     wake_hi = pulse + max(10, .15 * pulse)
     wake_lo = pulse + max(6, .10 * pulse)
-    consec_missing = 0
+    skip = 0
     total_missing = 0
     elevated_run = 0
     saw_pulse_only = False
     for offset in range(0, _PULSE_EXTEND + 1, 300):
+        if skip:
+            skip -= 1
+            continue
         t = edge + offset if direction == 1 else edge - 300 - offset
         r = by_time.get(t)
         if r is None:
-            consec_missing += 1
-            total_missing += 1
-            if consec_missing > 2 or total_missing > 6:
+            gap = _pulse_gap(by_time, partial or {}, t, direction, wake_lo, quiet)
+            if partial and t in partial:
+                saw_pulse_only = True
+            total_missing += gap
+            if not gap or total_missing > 6:
                 return None, None
+            skip = gap - 1
             continue
-        consec_missing = 0
         if r['hr'] >= wake_lo:
+            # A single marginal pulse-only rise just before active motion
+            # cannot move that joint transition back one block.
+            if (direction == 1 and not _rest_signal(r) and r['hr'] < wake_hi
+                    and _active_wake(by_time.get(t + 300), quiet)):
+                saw_pulse_only = True
+                continue
             if offset == 0 or saw_pulse_only:
-                highs = 0
+                highs = lows = 0
                 look_missing = 0
                 confirmed = False
                 for j in range(9):
@@ -679,11 +891,16 @@ def _extend_pulse_edge(edge, direction, by_time, pulse, quiet):
                     look_missing = 0
                     if fr['hr'] >= wake_hi:
                         highs += 1
+                        lows = 0
                         if highs >= 3:
                             confirmed = True
                             break
-                    elif fr['hr'] <= pulse + 3:
-                        break
+                    elif fr['hr'] < wake_lo:
+                        lows += 1
+                        if not highs or lows >= 2:
+                            break
+                    else:
+                        lows = 0
                 if confirmed:
                     edge_t = t if direction == 1 else t + 300
                     if saw_pulse_only and _rest_signal(r) and not _still(r, quiet):
@@ -698,6 +915,7 @@ def _extend_pulse_edge(edge, direction, by_time, pulse, quiet):
                     if kind in ('joint', 'movement'):
                         return edge_t, ('joint' if kind == 'joint' else 'pulse')
                 return None, None
+            saw_pulse_only = True
             elevated_run += 1
             if elevated_run >= 4:
                 return None, None
@@ -887,6 +1105,7 @@ def _rest_episodes(day, rows, now, quiet):
     """Find bounded rest across the whole day, attributed by local end date."""
     by_time = {r['t']: r for r in rows if r['t'] + 300 <= now
                and r.get('seconds', 0) >= 210 and r.get('hr') is not None}
+    partial = {r['t']: r for r in rows if r['t'] + 300 <= now and r['t'] not in by_time}
     valid_rows = [(t, r['hr'], r.get('movement') is not None) for t, r in by_time.items()]
     still_ts = set()
     contiguous = []
@@ -901,23 +1120,29 @@ def _rest_episodes(day, rows, now, quiet):
     runs = _merge_runs(contiguous, by_time, quiet)
     long_rest_ts = {r['t'] for run in runs if len(run) >= 6 for r in run}
     episodes = []
-    for run in runs:
-        run = _pulse_core(run)
+    for original in runs:
+        run = _pulse_core(original)
         if len(run) < 6:
             continue
+        pulse = stats.median(r['hr'] for r in run)
+        if run[0] is not original[0] and _settling_onset(original, run, by_time, pulse, quiet):
+            run = original[:original.index(run[-1]) + 1]
         a_core, b_core = run[0]['t'], run[-1]['t'] + 300
         a, b = a_core, b_core
-        pulse = stats.median(r['hr'] for r in run)
         left = _transition(by_time, a, -1, pulse, quiet)
         right = _transition(by_time, b, 1, pulse, quiet)
+        first = by_time.get(b)
+        if (right == 'joint' and first and not _rest_signal(first)
+                and first['hr'] < pulse + max(10, .15 * pulse)):
+            right = None
         if left in (None, 'pulse'):
-            a_ext, l_ext = _extend_pulse_edge(a, -1, by_time, pulse, quiet)
+            a_ext, l_ext = _extend_pulse_edge(a, -1, by_time, pulse, quiet, partial)
             if a_ext is not None:
                 a, left = a_ext, l_ext
             elif left == 'pulse':
                 left = None
         if right in (None, 'pulse'):
-            b_ext, r_ext = _extend_pulse_edge(b, 1, by_time, pulse, quiet)
+            b_ext, r_ext = _extend_pulse_edge(b, 1, by_time, pulse, quiet, partial)
             if b_ext is not None:
                 b, right = b_ext, r_ext
             elif right == 'pulse':
@@ -1009,7 +1234,8 @@ def _night_signals(daily, overnight, current, quiet):
                    # Legacy intervals may omit the stage field entirely.
                    # An explicitly empty timeline has no sleep evidence.
                    and ('stages' not in night or r['t'] in sleep_bins)
-                   and r['t'] not in awake_bins and _still(r, quiet)]
+                   and r['t'] not in awake_bins and _still(r, quiet)
+                   and not staging.has_heavy_motion(r.get('motion30'))]
     else:
         samples = [r for r in current if _still(r, quiet)]
     daily['quietSignals'] = []
@@ -1041,6 +1267,19 @@ def _stages(start, end, relevant):
     return stages
 
 
+def _stage_rest(start, end, rows, now):
+    """Classify one observed interval in isolation, never the gap between rests."""
+    cutoff_end = min(now, end)
+    relevant = [row for row in rows if row['t'] + 300 > start and row['t'] < cutoff_end]
+    stages = _stages(start, cutoff_end, relevant) if cutoff_end > start and relevant else []
+    minutes = {k: 0. for k in staging.LABELS}
+    for a, b, k in stages:
+        minutes[k] += (b-a)/60
+    covered = sum(minutes.values())
+    complete = end > start and now >= end and covered >= .8 * ((end - start) / 60)
+    return stages, minutes, covered, complete, relevant
+
+
 def sleep_summary(day, rows, entry, preferences, now):
     wake = entry.get('wake', preferences.get('alarm', '07:00'))
     goal = int(preferences.get('restGoal', 480))
@@ -1070,21 +1309,27 @@ def sleep_summary(day, rows, entry, preferences, now):
             reason = 'Waiting for sustained rest with a clear start and wake-up.'
     extras = [dict(e, kind='nap' if e['end'] - e['start'] < _MAIN else 'rest')
               for e in episodes if source == 'planned' or e['end'] <= start or e['start'] >= end]
+    # Keep main-only stages and performance for overnight vitals and recovery.
+    # A missing main or a logged plan never supplies a minute of daily sleep.
+    for e in extras:
+        seg, mins, seen, enough, _ = _stage_rest(e['start'], e['end'], rows, now)
+        e.update(stages=seg, covered=seen, complete=enough,
+                 asleep=seen - mins['Awake'] if enough else None)
+    additional = sum(e['asleep'] for e in extras if e['complete'])
     cutoff_end = min(now, end)
-    relevant = [] if source == 'planned' else [
-        row for row in rows if row['t'] + 300 > start and row['t'] < cutoff_end]
-    stages = _stages(start, cutoff_end, relevant) if cutoff_end > start and relevant else []
-    minutes = {k: 0. for k in staging.LABELS}
-    for a,b,k in stages:
-        minutes[k] += (b-a)/60
-    covered = sum(minutes.values())
+    stages, minutes, covered, complete, relevant = _stage_rest(
+        start, end, rows if source != 'planned' else (), now)
     asleep = covered - minutes['Awake']
     duration = max(0, end - start)
     joint = sum(max(0, min(cutoff_end, r['t'] + 300) - max(start, r['t']))
                 for r in relevant if _rest_signal(r))
-    complete = duration > 0 and now >= end and covered >= .8 * (duration / 60)
     performance = min(100, round(100*asleep/goal)) if complete else None
+    total = asleep + additional if complete else None
+    if source == 'planned' and any(e['complete'] for e in extras):
+        total = additional
     return dict(minutes=minutes, stages=stages, covered=covered, asleep=asleep,
+                totalAsleep=total, extraAsleep=additional,
+                totalPerformance=min(100, round(100*total/goal)) if complete else None,
                 performance=performance, complete=complete, start=start, end=end,
                 goal=goal, wake=wake, planned=source == 'planned', source=source,
                 confidence=confidence, reason=reason, episodes=extras,
@@ -1228,7 +1473,7 @@ def weekly(days):
                 onsets.append(t.hour * 60 + t.minute)
         observed = [d['training'] for d in group if d['training']['observed'] >= 8*3600]
         strength = [d['training']['minutes'] for d in group if d['training']['minutes']]
-        return [onsets, [s['asleep'] for s in nights], measured('steps'),
+        return [onsets, [s.get('totalAsleep', s['asleep']) for s in nights], measured('steps'),
                 [sum(d['zones'][1:4]) for d in observed],
                 [sum(d['zones'][4:]) for d in observed],
                 measured('vo2'), measured('rhr'), strength, measured('lean')]
@@ -1270,7 +1515,7 @@ def week_progress(days):
     recent = days[-7:]
     pulse = [d['training']['observed'] for d in recent if d['training']['observed']]
     active = [d['activity']['activeMin'] for d in recent if d['activity']['activeMin'] is not None]
-    sleep = [d['sleep']['asleep'] for d in recent if d['sleep']['complete']]
+    sleep = [s.get('totalAsleep', s['asleep']) for s in (d['sleep'] for d in recent) if s['complete']]
     resting = [d['rhr'] for d in recent if d['rhr'] is not None]
     return dict(pulseSeconds=sum(pulse), pulseDays=len(pulse),
                 activeMin=round(sum(active), 1) if active else None, motionDays=len(active),
@@ -1299,8 +1544,10 @@ def _compact_day(d, *, include_activity=True):
         date=d['date'], rhr=d['rhr'], hrv=d['hrv'], resp=d['resp'],
         recoveryReason=d.get('recoveryReason'),
         recovery=d['recovery'], cardio=d['training']['cardio'],
-        asleep=d['sleep']['asleep'] if d['sleep']['complete'] else None,
+        asleep=d['sleep'].get('totalAsleep', d['sleep']['asleep'] if d['sleep']['complete'] else None),
     )
+    if 'recoverySource' in d:
+        out['recoverySource'] = d['recoverySource']
     if include_activity:
         out['activeMin'] = d.get('activity', {}).get('activeMin')
     return out
@@ -1478,7 +1725,7 @@ def _coach_insights(day, days, long_days, baselines, stress, current, need, bedt
                           detail=day.get('recoveryReason') or 'Collecting overnight HR, HRV, breathing and sleep coverage.'))
 
     if night.get('complete'):
-        asleep = night['asleep']
+        asleep = night.get('totalAsleep', night['asleep'])
         goal = night['goal']
         gap = asleep - goal
         tone = 'good' if gap >= -15 else 'steady' if gap >= -60 else 'caution'
@@ -1487,7 +1734,7 @@ def _coach_insights(day, days, long_days, baselines, stress, current, need, bedt
                      else f'{abs(round(gap))} min below your {goal} min goal.')
         cards.append(dict(hub='sleep', tone=tone, kicker='Sleep',
                           title=f'{h_s}h {m_s:02d}m estimated sleep',
-                          value=f"{night['performance']}%",
+                          value=f"{night.get('totalPerformance', night['performance'])}%",
                           detail=f"{delta_txt} Tonight's target need is {need} min."))
     else:
         cards.append(dict(hub='sleep', tone='steady', kicker='Sleep',
@@ -1534,7 +1781,83 @@ def _coach_insights(day, days, long_days, baselines, stress, current, need, bedt
     return dict(headline=headline, targetCardio=target_cardio, cards=cards[:4])
 
 
-def summary(db, now=None):
+def _paired_nights(db, path):
+    """Only the currently enrolled archive can use the paired recovery summaries."""
+    try:
+        base = Path(path).parent
+        root = base / 'Phone'
+        file = root / 'night-comparison.json'
+        if file.is_symlink() or not file.is_file() or file.stat().st_size > 65536 or file.stat().st_mode & 0o077:
+            return None
+        check = json.loads(file.read_bytes())
+        since = db.execute("SELECT v FROM meta WHERE k='collect_since'").fetchone()
+        pin = db.execute("SELECT v FROM meta WHERE k='device'").fetchone()
+        if (not since or not pin or pin[0] == 'demo'
+                or (base/'selected-whoop.sha256').read_text().strip() != pin[0]
+                or check['since'] != math.ceil(float(since[0])*1000)
+                or check['paired'] != (root/'paired.sha256').stat().st_mtime_ns
+                or type(check['received']) is not int or not isinstance(check.get('days'), list)
+                or not isinstance(check.get('scores', {}), dict)):
+            return None
+        return check
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return None
+
+
+def _comparison_view(check, now):
+    if not check or not 0 <= now-check['received'] < 86400:
+        return None
+    return {key: check[key] for key in ('build','received','radio','retry','asOf','days') if key in check}
+
+
+def _apply_phone_scores(days, long_days, check, first, now):
+    """Project one device decision across all date-indexed views, after Mac scoring.
+
+    Never mutate the underlying cached night, reuse a score from another wake
+    date, or make the independent staging pass depend on phone connectivity.
+    """
+    if not check or check.get('asOf', 0) > now+120:
+        return
+    decisions = dict(check.get('scores', {}))
+    for row in check.get('days', []):
+        if row.get('start') and row.get('end') and row['end'] <= now+120:
+            decisions[row['date']] = row
+        else:
+            decisions.pop(row['date'], None)
+    for day in [*days, *long_days]:
+        key = day['date']
+        phone = decisions.get(key)
+        if not phone or key < first or phone['end'] > now+120:
+            day['recoverySource'] = 'Mac'
+            continue
+        prior = phone['baselineNights']
+        eligible = phone['eligible']
+        score = phone['recovery']
+        following = phone.get('nextBaselineNights', min(7, prior + int(eligible)))
+        if score is not None:
+            reason = ''
+        elif phone.get('provisional'):
+            reason = 'Pixel is waiting for sustained waking activity.'
+        elif eligible:
+            reason = f'Pixel baseline · {prior} of 3 earlier qualifying nights.'
+        elif phone['restMin'] < 180:
+            reason = f"Pixel recorded {phone['restMin']} of 180 required quiet minutes."
+        else:
+            reason = 'Pixel lacks enough quiet windows for all three overnight signals.'
+        day.update(recovery=score, recoverySource='Pixel', recoveryReason=reason)
+        if 'sleep' not in day:
+            continue
+        drivers = {}
+        x = phone.get('inputs')
+        if score is not None and x and len(x) == 8:
+            for i, name in enumerate(('hrv','rhr','resp','rest')):
+                drivers[name] = dict(z=round(x[i], 2), delta=round(x[i+4], 1),
+                                     impact=round(-x[i] if i in (1, 2) else x[i], 2))
+        day.update(recoveryPriorNights=prior, recoveryEligible=eligible, recoveryNextNights=following,
+                   recoveryDrivers=drivers, recoveryBaseline=dict.fromkeys(RECOVERY_VITALS, prior))
+
+
+def summary(db, now=None, *, dashboard=False):
     now = time.time() if now is None else now
     today = datetime.fromtimestamp(now, ZONE).date()
     own_tx = not db.in_transaction
@@ -1622,7 +1945,7 @@ def summary(db, now=None):
             _daily_recovery(daily, days, now)
             days.append(daily)
         day = days[-1]
-        deficit = sum(max(0, s['goal']-s['asleep']) for s in
+        deficit = sum(max(0, s['goal']-s.get('totalAsleep', s['asleep'])) for s in
                       (d['sleep'] for d in days[-3:]) if s['complete'])
         need = day['sleep']['goal'] + min(60, round(deficit/3))
         wake = pref.get('alarm', '07:00')
@@ -1651,16 +1974,19 @@ def summary(db, now=None):
             latest = round(max(0, min(3, score)), 2)
         today_rows = [r for r in rows if r['t'] >= lo]
         active_bins = [r['t'] for r in today_rows if r['movement'] is not None and r['movement'] > quiet]
-        series = [_compact_day(d, include_activity=False) for d in days[-14:]]
         long_days = _long_days(db, today, now, days, dates[0], pref, thresholds, quiet, pref.get('first', '0000'))
+        identity = getattr(db, 'identity', None)
+        check = _paired_nights(db, identity[0]) if isinstance(identity, tuple) else None
+        _apply_phone_scores(days, long_days, check, pref.get('first','0000'), now)
+        series = [_compact_day(d, include_activity=False) for d in days[-14:]]
         baselines = _personal_baselines(long_days)
         insights = _coach_insights(day, days, long_days, baselines, latest, current, need, wake_at - need * 60, wake_at)
-        return dict(today=day, thresholds=thresholds, current={k:current[k] for k in
+        report = dict(today=day, thresholds=thresholds, current={k:current[k] for k in
                     ('hr','hrv','resp','seconds','movement','pairs','lastRR','hrvReason',
                      'stressReason')}, stress=latest,
                     trace=trace, stressActive=active_bins, stressDay=[lo, hi],
                     week=weekly(days[:-1]), weekProgress=week_progress(days), recentCoverage=recent_coverage,
-                    sleepHistory=[dict(date=d['date'], sleep=d['sleep']) for d in days[-7:-1]
+                    sleepHistory=[dict(date=d['date'], sleep=d['sleep']) for d in days[-8:-1]
                                   if d['training']['observed'] or d['sleep'].get('source') == 'logged'
                                   or d['sleep'].get('episodes')],
                     days=series, longDays=long_days,
@@ -1669,6 +1995,9 @@ def summary(db, now=None):
                     trend=[[d['date'],d['recovery'],d['training']['cardio']] for d in days[-7:]],
                     sessions=sessions, oxygen=entry.get('oxy'), referenceBreaths=entry.get('breaths'),
                     opticalRhythm=optical, measuredMax=pref.get('maxHR'), now=now)
+        if dashboard and (view := _comparison_view(check, now)):
+            report['pixelCheck'] = view
+        return report
     finally:
         if own_tx and db.in_transaction:
             db.execute('ROLLBACK')

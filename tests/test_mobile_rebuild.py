@@ -12,6 +12,16 @@ from mobile import rebuild
 
 
 class Rebuild(unittest.TestCase):
+    def test_comparison_build_matches_manifest(self):
+        root = Path(rebuild.__file__).parent / 'android'
+        source = (root/'src/local/straplab/phone/PixelStore.java').read_text()
+        manifest = root/'AndroidManifest.xml'
+        rebuild.build.check_report_build(manifest, source)
+        for stale in (source.replace('REPORT_BUILD = ', 'REPORT_BUILD = 99'),
+                      source.replace('put(REPORT_BUILD)', 'put(25)')):
+            with self.assertRaisesRegex(ValueError, 'comparison build'):
+                rebuild.build.check_report_build(manifest, stale)
+
     def test_distribution_uses_manifest_version(self):
         manifest = Path(rebuild.__file__).parent / 'android/AndroidManifest.xml'
         version = ElementTree.parse(manifest).getroot().get(

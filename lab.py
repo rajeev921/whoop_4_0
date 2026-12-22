@@ -117,9 +117,13 @@ def report(path, output, hours):
     print('Saved unencrypted HTML snapshot',output)
 
 
+def paired_comparison(db, path):
+    return coach._comparison_view(coach._paired_nights(db, path), time.time())
+
+
 def api(db, route, params, status, *, prefetch_coach=False):
     if route == '/api/coach':
-        return coach.summary(db)
+        return coach.summary(db, dashboard=True)
     if route=='/api/monitor':
         import monitor
         data = monitor.overview(db, status, int(params.get('span', 3600)),
@@ -259,6 +263,17 @@ def server(path, status, port, token, *, feed=None, alarm=None):
                 return respond(401,b'{"error":"token required"}')
             try:
                 params={k:v[0] for k,v in parse_qs(url.query,max_num_fields=10).items()}
+                if url.path == '/api/pixel-power':
+                    # Keep opt-in phone diagnostics off portable snapshots, the
+                    # ordinary monitor response and all recording exports.
+                    if not status.get('station'):
+                        return respond(404, b'{}')
+                    try:
+                        from mobile import power_report
+                        summary = power_report.view(Path(path).parent/'Phone', time.time())
+                        return respond(200, json.dumps(summary, allow_nan=False).encode())
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                        return respond(200, b'{}')
                 if url.path == '/api/alarm':
                     return respond(200, json.dumps(alarm.view() if alarm else {}).encode())
                 if url.path == '/api/live':

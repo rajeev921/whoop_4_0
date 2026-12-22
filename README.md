@@ -68,7 +68,7 @@ Open the full dashboard URL printed in Terminal. Wait for a current heart rate r
 
 ## Build the Pixel app
 
-The Android source is under [mobile/android](mobile/android). The tested phone is a Pixel 10. Building on a Mac requires Python 3.11 or later, a JDK with `java`, `javac` and `keytool`, OpenSSL 3, and private Wi-Fi on `en0`. Review the [Android SDK requirements](ANDROID-REBUILD.md#trusted-android-tooling). The builder downloads and checks the pinned Android 36 tools unless you supply the SDK archives.
+The Android source is under [mobile/android](mobile/android). The tested model is a Pixel 10. Building on a Mac requires Python 3.11 or later, JDK 21, Gradle 8.14.3, OpenSSL 3 and private Wi-Fi on `en0` for fresh provisioning. Review the [Android build requirements](ANDROID-REBUILD.md#trusted-android-tooling).
 
 **For a new, independent phone installation only**, the example below sets the earliest accepted reading to the current time and creates a new signing identity and TLS certificates. Use new directories outside the checkout. If you already have a working app or recordings, follow the [update and recovery guide](ANDROID-REBUILD.md) instead.
 
@@ -81,7 +81,7 @@ mkdir -m 700 "$base" &&
   python3 -B mobile/rebuild.py --fresh --base "$base" --output "$output"
 ```
 
-Transfer the signed `Strap-Lab.apk` to the phone, or extract it from `Strap-Lab-Pixel-1.16.zip`. Open the APK and choose **Update** if already installed. Tap **Record** and choose **Standard** for Bluetooth heart rate or **Allow controls** for firmware and charge queries and high-rate stream controls. This choice covers the current session and its reconnects. Allow Nearby devices and notifications, then confirm your strap. Restart recording after a phone reboot or force stop.
+Transfer the signed `Strap-Lab.apk` to the phone, or extract it from `Strap-Lab-Pixel-<version>.zip`. Open the APK and choose **Update** if already installed. Tap **Record** and choose **Standard** for Bluetooth heart rate or **Allow controls** for firmware and charge queries and high-rate stream controls. This choice covers the current session and its reconnects. Allow Nearby devices and notifications, then confirm your strap. Restart recording after a phone reboot or force stop.
 
 **Save both directories privately.** Future updates need the original signer, certificates, collection start and APK or ZIP. The [update builder](ANDROID-REBUILD.md#if-the-app-must-be-reinstalled-or-updated) expects `collection-start` under `--base` and the contents of `Private/` plus the original APK or ZIP together in a `Phone/` subdirectory of that base. Never send `Private/` to the phone or commit it to Git.
 
@@ -91,7 +91,7 @@ The Pixel dashboard opens on **Health**. Select **Sensor** for battery, coverage
 
 ## Full system requirements
 
-On an enrolled system, the Pixel records first. The Mac can take over when awake and in range, calculate the detailed daily report and exchange readings with the phone over trusted Wi-Fi. Both devices can upload encrypted readings to the same private Drive archive. The phone needs periodic contact with the Mac to replenish its limited upload permissions.
+The Pixel records first. The Mac can take over when awake and in range, calculate detailed reports and exchange readings over trusted Wi-Fi. Both devices can upload to the same personal Drive. [Independent Pixel backup](BACKUPS.md#independent-pixel-backup) requires one paired enrollment and a private [Automate flow](AUTOMATE.md) or Tasker profile with Drive access. Confirm the first phone download verification before relying on Mac-off cleanup. The older one-use links still need periodic renewal by the Mac.
 
 **Before pairing**, review what leaves each device. Enrolled devices exchange readings automatically. Mac backups can include journal entries. Pixel uploads may use mobile data. Downloaded HTML and CSV files are unencrypted. Anyone who obtains an export can read it. Never post recordings, diagnostic captures, credentials or dashboard links in an issue. Use the synthetic demo for bug reports.
 

@@ -2,12 +2,15 @@
 from collections import Counter, OrderedDict
 from itertools import chain
 from datetime import datetime
+import hashlib
 import json
 import math
 from pathlib import Path
+import sqlite3
 import statistics
 import threading
 import time
+import zlib
 from zoneinfo import ZoneInfo
 
 import archive
@@ -303,7 +306,7 @@ def _scan_slice(db, lo, hi, inclusive_end=False, max_id=None, coach_key=None):
                     therm_lo = temp
                 if therm_hi is None or temp > therm_hi:
                     therm_hi = temp
-                thermal_pts.append([t, temp])
+                thermal_pts.append((t, temp))
                 r_val = vals.get('red')
                 ir_val = vals.get('ir')
                 if r_val and ir_val and r_val > 0 and ir_val > 0:
@@ -323,7 +326,7 @@ def _scan_slice(db, lo, hi, inclusive_end=False, max_id=None, coach_key=None):
             if sec not in rr or priority > rr[sec][0]:
                 rr[sec] = (priority, [])
             if priority == rr[sec][0]:
-                rr[sec][1].extend([t, v] for v in rr_vals)
+                rr[sec][1].extend((t, v) for v in rr_vals)
     if coach_key:
         coach.cached_block(coach_key, lambda: coaching)
     pulse_pts = []
@@ -332,7 +335,7 @@ def _scan_slice(db, lo, hi, inclusive_end=False, max_id=None, coach_key=None):
     hr_gaps = 0
     prev_t = None
     for _, pt, bpm in hr.values():
-        pulse_pts.append([pt, bpm])
+        pulse_pts.append((pt, bpm))
         if hr_hist is not None:
             if type(bpm) is int and 0 <= bpm < 256:
                 hr_hist[bpm] += 1
@@ -416,6 +419,101 @@ def _chart_index(key, points, first, last, gap, need_stats):
     return cached
 
 
+_WEEK = 7 * 86400
+
+
+def _chart_digest(key, payload):
+    # Bind the derived values to this archive, slot revision, max ID and
+    # packet count. Change the version if the chart selection rules change.
+    return hashlib.sha256(b'chart-v1' + repr(key).encode() + payload).digest()
+
+
+def _chart_disk(path, keys, found, cutoff, *, write=False):
+    """Best-effort local cache of complete chart slices. No packet bytes or receipts."""
+    if not keys:
+        return
+    disk = None
+    try:
+        if not path.exists():
+            if not write:
+                return
+            try:
+                path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+            return
+        disk = sqlite3.connect(path, timeout=.05)
+        if write:
+            def rows():
+                for t, key in keys.items():
+                    item = found[t]
+                    if not all(isinstance(kind, str) for kind in item[0]):
+                        continue
+                    data = json.dumps(item, separators=(',', ':'), allow_nan=False).encode()
+                    if len(data) <= 256 * 1024:
+                        payload = zlib.compress(data, 1)
+                        yield t, _chart_digest(key, payload), payload
+            with disk:
+                disk.execute('''CREATE TABLE IF NOT EXISTS charts(
+                    t INTEGER PRIMARY KEY, digest BLOB, payload BLOB)''')
+                disk.execute('DELETE FROM charts WHERE t<? OR t>=?', (cutoff, cutoff + _WEEK))
+                disk.executemany('INSERT OR REPLACE INTO charts VALUES(?,?,?)', rows())
+            return
+        for t, digest, payload in disk.execute(
+                'SELECT t,digest,payload FROM charts WHERE t BETWEEN ? AND ?', (min(keys), max(keys))):
+            key = keys.get(t)
+            if key is not None and isinstance(payload, bytes) and digest == _chart_digest(key, payload):
+                item = json.loads(zlib.decompress(payload))
+                # Restore the compact immutable pulse, RR and thermal pairs.
+                for column in (1, 2, 7):
+                    item[column] = list(map(tuple, item[column]))
+                found[t] = tuple(item)
+    except (OSError, sqlite3.Error, ValueError, TypeError, zlib.error):
+        # A lost, damaged or busy cache never makes the archive unavailable.
+        pass
+    finally:
+        if disk is not None:
+            disk.close()
+
+
+def _complete_slices(db, sig, bounds, prefetch_coach):
+    """Resolve the interior from the pinned snapshot. Partial edges always use SQL."""
+    found, missing = {}, {}
+    with _LOCK:
+        for t, last, count, revision in bounds:
+            key = sig[0], t, last, count, revision
+            item = _BUCKET_CACHE.get(key)
+            if item is None:
+                missing[t] = key
+            else:
+                _BUCKET_CACHE.move_to_end(key)
+                found[t] = item
+    if missing:
+        # Reuse the enrollment and revision checks of the private coaching cache.
+        private_cache = coach._disk_path(db, sig)
+        end = int(time.time() // 300) * 300
+        cutoff = end - _WEEK
+        disk_keys = {t: k for t, k in missing.items() if private_cache and cutoff <= t < end}
+        if disk_keys:
+            path = private_cache.with_name('chart-cache.sqlite')
+            _chart_disk(path, disk_keys, found, cutoff)
+        save = {}
+        for t, key in missing.items():
+            if t not in found:
+                coach_key = (*key, t, t + 300) if prefetch_coach else None
+                found[t] = _scan_slice(db, t, t + 300, max_id=key[2], coach_key=coach_key)
+                if t in disk_keys:
+                    save[t] = key
+            with _LOCK:
+                _BUCKET_CACHE[key] = found[t]
+                if len(_BUCKET_CACHE) > 4096:
+                    _BUCKET_CACHE.popitem(last=False)
+        if save:
+            _chart_disk(path, save, found, cutoff, write=True)
+    return [found[b[0]] for b in bounds]
+
+
 def overview(db,status,span=3600,now=None, *, prefetch_coach=False):
     if span not in (300,3600,21600,86400,604800):
         raise ValueError('unsupported span')
@@ -439,20 +537,7 @@ def overview(db,status,span=3600,now=None, *, prefetch_coach=False):
                 slices.append(_scan_slice(db, start, first_b, inclusive_end=False))
             bounds = archive.packet_bounds(db, sig, first_b, last_b)
             chart_key = sig[0], tuple(bounds)
-            for bucket, max_id, cnt, revision in bounds:
-                key = (sig[0], bucket, max_id, cnt, revision)
-                with _LOCK:
-                    item = _BUCKET_CACHE.get(key)
-                    if item is not None:
-                        _BUCKET_CACHE.move_to_end(key)
-                if item is None:
-                    coach_key = (*key, bucket, bucket + 300) if prefetch_coach else None
-                    item = _scan_slice(db, bucket, bucket + 300, max_id=max_id, coach_key=coach_key)
-                    with _LOCK:
-                        _BUCKET_CACHE[key] = item
-                        if len(_BUCKET_CACHE) > 4096:
-                            _BUCKET_CACHE.popitem(last=False)
-                slices.append(item)
+            slices.extend(_complete_slices(db, sig, bounds, prefetch_coach))
             slices.append(_scan_slice(db, last_b, end, inclusive_end=True))
         else:
             slices.append(_scan_slice(db, start, end, inclusive_end=True))
@@ -522,7 +607,7 @@ def overview(db,status,span=3600,now=None, *, prefetch_coach=False):
     def compact(points, gap, cap, index, offset):
         n_pts = len(points)
         if n_pts <= cap:
-            return points
+            return [list(point) for point in points]
         # Keep extrema per bucket in original order.
         out = []
         buckets = max(50, cap // 2 - 50)

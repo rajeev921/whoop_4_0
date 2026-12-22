@@ -6,6 +6,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -50,12 +51,17 @@ def run(root, real):
     with test_store.db:
         test_store.add(protocol.HR, bytes([0, 68]), cutoff + 60)
 
+    concurrent = threading.Event()
+
     def report(span):
+        if not real and span == 300 and not concurrent.wait(5):
+            raise AssertionError('Background frame sync blocked by the report')
         data = bridge.snapshot(archive_path,span) if real else b'{"coach":{},"test":"'+b'x'*100000+b'"}'
         expected.append(bridge.digest(data))
         sizes.append(len(data))
         return data
 
+    reports = outbound.DeferredReports(report)
     pairing = bridge.Pairing(root)
     code = f'{secrets.randbelow(10**10):010d}'
     pairing.issue(code, 'unused', time.time()+60)
@@ -74,22 +80,36 @@ def run(root, real):
             return 400, b''
         return answer(line, pairing, read)
 
-    with subprocess.Popen(['java','-cp',root,'PixelInterop',ca], stdin=subprocess.PIPE,
+    class TestStatus(outbound.Status):
+        def __call__(self, phase):
+            if not real and phase == 'Preparing report' and len(expected) == 1 and not concurrent.is_set():
+                p.stdin.write('pending\n')
+                p.stdin.flush()
+            if not real and phase == 'Synced' and self.phase == 'Preparing report':
+                concurrent.set()
+            super().__call__(phase)
+
+    with subprocess.Popen(['java','-cp',root,'PixelInterop',ca] + ([] if real else ['concurrent']), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
         p.stdin.write(host+'\n'+secrets.token_hex(32)+'\n'+code+'\n'+legacy_code+'\n')
         p.stdin.flush()
         port = int(p.stdout.readline())
         start = time.monotonic()
-        for _ in range(2):
+        for attempt in range(2):
             with socket.create_connection(('127.0.0.1',port),timeout=5) as conn:
                 with patch.object(bridge, 'BASE', root):
-                    outbound.session(conn,tls,pairing,report,outbound.Status(root))
+                    outbound.session(conn,tls,pairing,reports,TestStatus(root))
+                    if attempt == 0:
+                        assert b'"build":23' in (root/'night-comparison.json').read_bytes()
         with patch.object(outbound, 'answer', legacy_answer):
             for _ in range(2):
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
                     outbound.session(conn, tls, legacy_pairing, lambda span: b'legacy-hour',
                                      outbound.Status(legacy))
         actual, _ = p.communicate(timeout=10)
+        assert real or concurrent.is_set()
+        comparison = (root/'night-comparison.json').read_bytes()
+        assert b'"build":24' in comparison and b'"periods":1' in comparison
         assert p.returncode==0 and len(expected)==5 and actual.splitlines()==expected, p.returncode
         assert legacy_requests == [(b'REPORT', 3600, True), (b'REPORTZ', 300, False),
                                    (b'REPORT', 3600, False)]
@@ -97,7 +117,8 @@ def run(root, real):
             (bytes([0, 68]),), (bytes([0, 75]),)]
         test_store.close()
         print('Java TLS client accepted 4 connections, rejected anonymous access, '
-              '5 syncs, one durable import, 5/5 reports byte-identical, legacy PIN used once. Sizes',
+              '5 legacy and 5 comparison syncs' + ('' if real else ' plus sync during blocked report') +
+              ', one durable import, 5/5 reports byte-identical, legacy PIN used once. Sizes',
               sizes,'elapsed ms',round(1000*(time.monotonic()-start)))
 
 

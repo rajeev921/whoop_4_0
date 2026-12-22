@@ -11,11 +11,13 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from xml.etree import ElementTree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import bridge
 import shell
+import android_project
 
 
 def run(*cmd, quiet=False):
@@ -70,15 +72,25 @@ def make_material(dest, host, ip):
         bridge.atomic(spec, ''.join(f'https://{h}:{bridge.TLS_PORT}\n' for h in (ip, host)).encode())
 
 
+def check_report_build(manifest, source):
+    """Keep the paired report on the same release as the Android installer."""
+    version = ElementTree.parse(manifest).getroot().get(
+        '{http://schemas.android.com/apk/res/android}versionCode')
+    reported = re.findall(r'\bstatic final int REPORT_BUILD = ([0-9]+);', source)
+    if reported != [version] or 'new JSONArray().put(REPORT_BUILD)' not in source:
+        raise ValueError('Pixel comparison build differs from the Android manifest')
+
+
 def build(sdk, dest):
-    platform = next(sdk.glob('**/android-36/android.jar'))
     tools = next((sdk/'build-tools').glob('*/aapt2')).parent
     android = HERE / 'android'
+    check_report_build(android/'AndroidManifest.xml',
+                       (android/'src/local/straplab/phone/PixelStore.java').read_text())
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
-        res, assets, classes, dex = (work/p for p in ('res','assets','classes','dex'))
+        res, assets = work/'res', work/'assets'
         shutil.copytree(android/'res', res)
-        for d in (assets,classes,dex,res/'raw'):
+        for d in (assets,res/'raw'):
             d.mkdir()
         shutil.copyfile(dest/'strap-ca.pem',res/'raw/strap_ca.pem')
         # Only the certificate's DNS identity is needed with outbound dialing.
@@ -93,29 +105,23 @@ def build(sdk, dest):
         (assets/'cutoff.txt').write_text(str(math.ceil(since * 1000)), encoding='ascii')
         (assets/'index.html').write_text(shell.page(),encoding='utf-8')
         shutil.copyfile(HERE.parent/'NOTICE.md', assets/'NOTICE.md')
-        run(tools/'aapt2','compile','--dir',res,'-o',work/'resources.zip')
-        unsigned = work/'base.apk'
-        run(tools/'aapt2','link','-I',platform,'--manifest',android/'AndroidManifest.xml',
-            '-A',assets,'-o',unsigned,work/'resources.zip')
-        run('javac','--release','11','-encoding','UTF-8','-classpath',platform,
-            '-d',classes,*sorted((android/'src').rglob('*.java')))
-        if not (classes/'local/straplab/phone/MainActivity.class').is_file():
-            raise SystemExit('Missing Android launcher')
-        run(tools/'d8','--min-api','29','--lib',platform,'--output',dex,
-            *sorted(classes.rglob('*.class')))
-        with zipfile.ZipFile(unsigned,'a',compression=zipfile.ZIP_DEFLATED) as z:
-            z.write(dex/'classes.dex','classes.dex')
+        unsigned = android_project.assemble(android, work, sdk)
         run(tools/'zipalign','4',unsigned,work/'aligned.apk')
         apk = work/bridge.APK
         run(tools/'apksigner','sign','--ks',dest/'signing.p12','--ks-key-alias','strap',
             '--ks-pass','file:'+str(dest/'signing.pass'),'--out',apk,work/'aligned.apk')
         run(tools/'apksigner','verify','--verbose',apk)
         run(tools/'zipalign','-c','4',apk)
+        if b'application-debuggable' in run(tools/'aapt2','dump','badging',apk,quiet=True).stdout:
+            raise RuntimeError('Refusing a debuggable release')
         with zipfile.ZipFile(apk) as z:
             names = set(z.namelist())
-            if not {'classes.dex','AndroidManifest.xml','assets/index.html','assets/NOTICE.md',
-                    'assets/hosts.txt','assets/cutoff.txt','res/raw/strap_ca.pem'} <= names:
-                raise RuntimeError('Missing app assets')
+            required = {'classes.dex','AndroidManifest.xml','assets/index.html','assets/NOTICE.md',
+                        'assets/hosts.txt','assets/cutoff.txt','res/raw/strap_ca.pem'}
+            if required - names:
+                raise RuntimeError('Missing app assets ' + ', '.join(sorted(required - names)))
+            if z.read('res/raw/strap_ca.pem') != (dest/'strap-ca.pem').read_bytes():
+                raise RuntimeError('Incorrect trust anchor')
             if any(name.endswith(('.p12','.pass','.key','.sqlite','.json')) for name in names):
                 raise RuntimeError('Unexpected private material')
         bridge.atomic(dest/bridge.APK, apk.read_bytes())

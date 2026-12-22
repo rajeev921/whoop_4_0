@@ -27,6 +27,15 @@ header{padding:14px 2px 10px;gap:8px;border:0}header .logo{font-size:21px;letter
 #healthPanel[data-hub=sleep] #pixelBrief{display:none!important}
 #healthPanel:not([data-hub=sleep]) #pixelRest{display:none!important}
 #pixelRest{padding:16px}
+#baselineReview{padding:14px 16px;line-height:1.45;font-size:14px}
+#baselineLabel{cursor:pointer;font-weight:650;color:var(--m3-good-ink)}
+#baselineList>div{border-top:1px solid var(--m3-outline-soft);padding:9px 0}
+#baselineList small{display:block;color:var(--m3-dim);margin-top:3px}
+#baselineList b{color:var(--m3-good-ink);font-weight:620}
+#chargeHold{font-size:13px;color:#ffe1a3;line-height:1.45}
+#radioNotice,#sensorWindow{font-size:13px;line-height:1.45;margin:10px 0 0;color:#cde8dc;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#radioNotice{color:#ffe1a3;font-weight:600}
+#sensorWindow{white-space:pre-line}
 #pixelRestList article{border-top:1px solid var(--m3-outline-soft);margin-top:12px;padding-top:12px}
 #pixelRestList h3{margin:0 0 6px;font-size:13px;font-weight:600;color:var(--m3-dim)}
 #pixelRestList .rest-row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:3px 12px;margin:6px 0;font-size:14px;font-variant-numeric:tabular-nums}
@@ -61,8 +70,8 @@ h2{font-size:18px;font-weight:640}
 .baseline .filled{background:#7bf0c9}
 #nightContext,#rateSource{white-space:pre-line;font-size:13px;color:#cde8dc;margin:14px 0 0;padding-top:11px;border-top:1px solid rgba(217,255,189,.22);overflow-wrap:anywhere}
 .pixel-brief{background:var(--m3-brief-bg);border-color:var(--m3-brief-border);padding:15px 18px}
-.pixel-brief .pb-kicker{display:inline-flex;align-items:center;gap:6px;font:700 11px/1.2 'Google Sans',system-ui;letter-spacing:1px;text-transform:uppercase;color:var(--m3-primary);margin-bottom:5px}
-.pixel-brief p{font-size:14px;line-height:1.45;color:var(--m3-text);font-weight:540}
+.pixel-brief summary{font-size:14px;line-height:1.4;font-weight:650;color:var(--m3-primary);cursor:pointer}
+.pixel-brief p{margin:8px 0 0;font-size:14px;line-height:1.45;color:var(--m3-text);font-weight:540}
 .hub-empty{display:grid;gap:10px;background:var(--m3-surface);border:1px solid var(--m3-outline)}
 .hub-empty p{font-size:14px;line-height:1.5;color:var(--m3-dim)}
 .hub-empty .hub-stale{padding:11px 14px;border-radius:16px;background:var(--m3-surf2);font-size:13px;color:var(--m3-text)}
@@ -131,6 +140,23 @@ h2{font-size:18px;font-weight:640}
 .direct-spark svg{height:40px}
 #directBursts>div+div{margin-top:9px}
 #directBursts>div:last-child .mini-trace{margin-bottom:0}
+#pixelPower{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#pixelPower .row,.powerReading{display:flex;align-items:baseline;gap:6px 12px;flex-wrap:wrap}
+#pixelPower small,#powerHint,#powerHistory{display:block;color:var(--m3-dim);line-height:1.45;font-size:13px}
+#pixelPower [hidden]{display:none}
+#powerResult{margin:12px 0;padding:14px;border-radius:16px;background:var(--m3-surf2)}
+.powerReading{margin:5px 0;color:var(--m3-primary)}
+#powerRate{font-size:clamp(23px,6.6vw,32px);line-height:1.2;letter-spacing:-.6px}
+#powerCounter,#powerLevels{font-size:14px;font-weight:600}
+#powerHint{margin:10px 0}
+#powerHistory,#recorderStats{margin:10px 0;border-top:1px solid var(--m3-outline-soft)}
+#powerHistory summary,#recorderStats summary{cursor:pointer;padding:12px 0;color:var(--m3-primary);font-weight:620}
+#statsRange{width:100%;min-width:0;padding:10px 12px;border:1px solid var(--m3-outline);border-radius:12px;background:var(--m3-surf2);color:inherit;font:inherit;font-size:14px}
+#statsRows{font-size:13px;line-height:1.45;margin-bottom:12px}
+#statsRows h3{margin:17px 0 4px;font-size:15px}
+#statsRows div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:3px 12px;padding:6px 0;border-bottom:1px solid var(--m3-outline-soft);color:var(--m3-dim)}
+#statsRows b{color:var(--m3-primary);font-weight:600}
+#powerQuality{margin-top:5px}
 #syncCards{margin-top:12px}
 .drive-card{border:1px solid var(--m3-outline);border-radius:18px;padding:14px;background:var(--m3-surf2);margin:6px 0 10px}
 .drive-card progress{display:block;accent-color:var(--m3-primary);width:100%;height:12px;margin:7px 0;border-radius:999px}

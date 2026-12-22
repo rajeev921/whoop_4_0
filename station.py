@@ -81,6 +81,8 @@ def install():
         shutil.copytree(origin,site,dirs_exist_ok=True,ignore=shutil.ignore_patterns('pip','pip-*','__pycache__'))
     subprocess.run([str(PYTHON),'-I','-c','from bleak import BleakClient,BleakScanner'],check=True)
     APP.mkdir(exist_ok=True)
+    (APP/'mobile').mkdir(exist_ok=True)
+    atomic(APP/'mobile/power_report.py', (SRC/'mobile/power_report.py').read_bytes())
     for name in ('station.py','continuous.py','pixel_sync.py','pixel_drive.py','vault.py','vault_service.py','drive_api.py','retention.py',
                  'live.py','monitor.py','monitor.html','archive.py','lab.py','ble_recorder.py','ownership.py','history4.py','evidence.py','sleep_worker.py',
                  'collector.py','patterns.py','patterns.html','insights.js','protocol.py','logbook.py','phone.py',

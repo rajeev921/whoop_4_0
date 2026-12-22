@@ -145,6 +145,13 @@ public final class PixelWellnessTest {
         check(summary.current(901, BERLIN, limits, 1) == null, "late coverage invalidates report");
         summary.publish(epoch, 901, BERLIN, limits, 1, "stale");
         check(summary.current(902, BERLIN, limits, 1) == null, "reject concurrent old analysis");
+        check("before motion flush".equals(summary.saved(902, BERLIN, limits, 1)),
+                "last successful display survives concurrent analysis");
+        check(summary.saved(899, BERLIN, limits, 1)==null &&
+                summary.saved(902, BERLIN, limits, 2)==null &&
+                summary.saved(902, BERLIN, limits.clone(), 1)==null &&
+                summary.saved(902, ZoneId.of("UTC"), limits, 1)==null &&
+                summary.saved(23*3600, BERLIN, limits, 1)==null, "scope and date of saved display");
         summary.publish(summary.generation(), 902, BERLIN, limits, 1, "updated");
         check("updated".equals(summary.current(903, BERLIN, limits, 1)), "recomputed report");
         summary.pulseChanged();
@@ -364,6 +371,100 @@ public final class PixelWellnessTest {
                 "a nap alone does not count towards recovery");
     }
 
+    private static void splitRest() {
+        long midnight = DATE.atStartOfDay(BERLIN).toEpochSecond();
+        for (int hour : new int[]{7, 15, 21}) {
+            long start = midnight + hour * 3600;
+            List<PixelWellness.Bin> bins = new ArrayList<>();
+            span(bins, midnight - 4*3600, 60, true);
+            span(bins, midnight - 3*3600, 480, false);
+            span(bins, midnight + 5*3600, 60, true);
+            // Only two conventional entry votes. A sustained active period
+            // with a pulse contrast ends just before settling.
+            int flank = bins.size();
+            int[] pulse = {64, 65, 65, 70, 60, 62};
+            int[] moving = {60, 73, 110, 125, 5, 65};
+            for (int i = 0; i < 6; ++i) {
+                PixelWellness.Bin b = bin(start + (i-6)*300, pulse[i]);
+                b.moving = moving[i];
+                bins.add(b);
+            }
+            span(bins, start, 70, false);
+            span(bins, start+4200, 60, true);
+            long now = start + 7800;
+            PixelWellness.Day d = new PixelWellness(bins, BERLIN, now, b -> 12.).days.get(6);
+            check(d.restMin == 480 && d.hrvWindows == 96 && d.eligible(), "main stays independent");
+            check(d.episodes.size() == 1 && d.episodes.get(0).start == start &&
+                    d.episodes.get(0).restMin == 70, "second rest without a clock plan");
+            check(new PixelWellness(bins, BERLIN, start+4800, b -> 12.).days.get(6)
+                    .episodes.isEmpty(), "wait for wake confirmation");
+            PixelWellness.Bin edge = bins.get(flank + 2);
+            edge.motion = edge.moving = 0;
+            check(new PixelWellness(bins, BERLIN, now, b -> 12.).days.get(6)
+                    .episodes.isEmpty(), "no interrupted movement evidence");
+            edge.motion = 270;
+            edge.moving = 110;
+            for (int j = 0; j < 6; j++) bins.get(flank+j).sum = 60 * 300;
+            check(new PixelWellness(bins, BERLIN, now, b -> 12.).days.get(6)
+                    .episodes.isEmpty(), "movement alone cannot confirm sleep");
+        }
+    }
+
+    private static void turnsNearOnset() {
+        long midnight = DATE.atStartOfDay(BERLIN).toEpochSecond();
+        for (int offset : new int[]{-25, 410}) {
+            long start = midnight + offset*60L;
+            long end = start + 285*60;
+            List<PixelWellness.Bin> bins = new ArrayList<>();
+            span(bins, start - 3600, 60, true);
+            span(bins, start, 285, false);
+            span(bins, end, 30, true);
+            // Two isolated turns with ten quiet minutes between them.
+            // The first hour used to be lost before the 30-minute filter.
+            for (int i : new int[]{8, 11}) {
+                PixelWellness.Bin turn = bins.get(12+i);
+                turn.moving = 36;
+                turn.sum = 67*300;
+                turn.hrv = 200.;
+            }
+            bins.get(24).sum = 66*300;
+            bins.get(25).sum = 69*300;
+            // A spike seven above both flanks must still split this run.
+            check(new PixelWellness(bins, BERLIN, end+1800, b -> 12.).days.get(6).start > start,
+                    "a sharp pulse spike cannot use the mild turn exception");
+            // Here the pulse stays in the same band on either side of the turn.
+            bins.get(21).sum = 64*300;
+            bins.get(22).sum = 64*300;
+            PixelWellness.Day d = new PixelWellness(bins, BERLIN, end+1800, b -> {
+                check(b.hrv == 35., "turns never contribute overnight vitals");
+                return 12.;
+            }).days.get(6);
+            check(d.start == start && d.end == end && d.restMin == 275 && d.breakMin == 10 &&
+                    d.eligible() && d.hrvWindows == 55 && d.episodes.isEmpty(),
+                    "isolated turns must preserve the initial rest across clock boundaries");
+            // Two bouts of high movement inside a sustained, measured wake,
+            // with little change in pulse. Neither bout alone is sufficient.
+            int wake = 12 + 57;
+            int[] movement = {105, 65, 123, 61, 25, 44};
+            for (int i = 0; i < movement.length; ++i) {
+                PixelWellness.Bin b = bins.get(wake+i);
+                b.sum = 60*300;
+                b.moving = movement[i];
+            }
+            d = new PixelWellness(bins, BERLIN, end+1800, b -> 12.).days.get(6);
+            check(d.eligible() && d.end == end, "sustained motion confirms waking without a pulse jump");
+            check(new PixelWellness(bins, BERLIN, end+1799, b -> 12.).days.get(6).provisional,
+                    "motion evidence cannot skip the confirmation delay");
+            bins.get(wake+1).moving = 0;
+            check(new PixelWellness(bins, BERLIN, end+1800, b -> 12.).days.get(6).provisional,
+                    "two isolated movements cannot confirm waking");
+            bins.get(wake+1).moving = 26;
+            bins.get(wake+1).motion = 100;
+            check(new PixelWellness(bins, BERLIN, end+1800, b -> 12.).days.get(6).provisional,
+                    "low coverage cannot corroborate a motion-only wake");
+        }
+    }
+
     private static void fragmentedNights() {
         List<PixelWellness.Bin> bins = nights(DATE, 4);
         for (int n = 0; n < 4; n++) {
@@ -457,6 +558,198 @@ public final class PixelWellnessTest {
         check(d.provisional && !d.eligible(), "motion ending is not a wake transition");
     }
 
+    private static void phoneOnlyRecovery() {
+        List<PixelWellness.Bin> bins = nights(DATE, 4);
+        for (int night = 0; night < 4; night++) {
+            int base = night * 102;
+            for (int i : new int[]{10, 70, 71, 90, 91}) {
+                PixelWellness.Bin b = bins.get(base+i);
+                b.moving = i == 10 ? 145 : i == 71 ? 130 : 70;
+                b.sum = 66*300;
+                b.hrv = 200.;
+            }
+            bins.get(base+67).moving = 40;
+        }
+        PixelWellness.Day d = new PixelWellness(bins, BERLIN, now(DATE), b -> {
+            check(b.hrv == 35., "turns cannot enter the estimator");
+            return 12.;
+        }).days.get(6);
+        check(d.baselineNights == 3 && d.recovery != null && d.breakMin == 30 &&
+                d.restMin == 450 && d.end == bins.get(3*102+96).t, "complete measured flanks");
+        check(d.dayMotionMin == 351, "calendar-day movement is separate from main rest");
+        bins = nights(DATE, 1);
+        for (int i = 0; i < 65; i++) bins.get(i).sum = 62*300;
+        for (int i = 65; i < bins.size(); i++) bins.get(i).motion = 0;
+        for (int i : new int[]{65, 80, 83}) {
+            PixelWellness.Bin b = bins.get(i);
+            b.seconds = 160;
+            b.sum = 60*b.seconds;
+        }
+        // Above the low tail band, below the wake gate for the full rest.
+        bins.get(96).sum = 66*300;
+        bins.get(99).seconds = 160;
+        bins.get(99).sum = 96*160;
+        bins.subList(100, 102).clear();
+        bins.subList(81, 83).clear();
+        d = today(bins, DATE);
+        check(d.eligible() && d.restMin == 455 && d.breakMin == 25 &&
+                d.hrvWindows == 65 && d.respWindows == 65,
+                "observed quiet flanks resume a capped pulse tail, with gaps excluded");
+        bins.get(97).sum = 60*160;
+        check(today(bins, DATE).provisional, "two rises with no corroboration cannot confirm waking");
+        bins.get(80).sum = 98*160;
+        check(today(bins, DATE).end == bins.get(80).t, "active edge prevents bridging");
+        bins.get(80).sum = 60*160;
+        bins.remove(81);
+        check(today(bins, DATE).end == bins.get(80).t, "a missing second edge prevents bridging");
+        bins = nights(DATE, 1);
+        for (int i = 0; i < 96; i++) {
+            bins.get(i).seconds = 285;
+            bins.get(i).sum = 285*60;
+        }
+        d = today(bins, DATE);
+        check(d.restMin == 456 && d.restMin+d.breakMin == (d.end-d.start)/60,
+                "within-block dropouts must reconcile with elapsed time");
+    }
+
+    private static void joinedPulseTail() {
+        List<PixelWellness.Bin> bins = nights(DATE, 1);
+        // The second anchor alone is shorter than three hours. After the
+        // two are joined, a gap has low partials and a verified wake.
+        for (int i = 42; i < 45; i++) {
+            bins.get(i).moving = 250;
+            bins.get(i).sum = 90*300;
+        }
+        for (int i = 74; i < bins.size(); i++) bins.get(i).motion = 0;
+        PixelWellness.Bin a = bins.get(84), b = bins.get(87);
+        a.seconds = 175;
+        b.seconds = 100;
+        a.sum = a.seconds*60;
+        b.sum = b.seconds*60;
+        bins.subList(85, 87).clear();
+        PixelWellness.Day d = today(bins, DATE);
+        check(d.eligible() && d.end == now(DATE)-1800 && d.breakMin == 35 &&
+                d.hrvWindows == 71 && d.respWindows == 71, "retry tail after joining anchors");
+        b.motion = 40;
+        b.moving = 30;
+        check(today(bins, DATE).provisional, "partial activity blocks the retry");
+        b.motion = b.moving = 0;
+        a.seconds = 90;
+        a.sum = 90*60;
+        check(today(bins, DATE).provisional, "bound total missing seconds across flanks");
+        a.seconds = 175;
+        a.sum = 175*60;
+        bins.subList(bins.size()-6, bins.size()).clear();
+        check(today(bins, DATE).provisional, "a transport gap never proves wake");
+    }
+
+    private static void measuredExtensions() {
+        List<PixelWellness.Bin> bins = nights(DATE, 1);
+        long start = bins.get(0).t;
+        List<PixelWellness.Bin> lead = new ArrayList<>();
+        span(lead, start-90*60, 30, true);
+        span(lead, start-60*60, 60, false);
+        for (int i = 6; i < lead.size(); i++) lead.get(i).sum = (i < 8 ? 66 : 71)*300;
+        bins.addAll(0, lead);
+        check(today(bins, DATE).start == start-3600, "observed drop and mild rebound");
+        for (int i = 6; i < 8; i++) lead.get(i).sum = 82*300;
+        check(today(bins, DATE).start == start, "no earlier start across sustained elevated pulse");
+        bins = nights(DATE, 1);
+        for (int i = 84; i < 96; i++) {
+            if (i%3 != 2) bins.get(i).moving = 67;
+        }
+        for (int i = 96; i < bins.size(); i++) bins.get(i).moving = 200;
+        PixelWellness.Day d = today(bins, DATE);
+        check(d.eligible() && d.end == now(DATE)-1800 && d.breakMin == 40 &&
+                d.restMin == 440, "restless tail ends at observed wake and excludes turns");
+        for (int i = 84; i < 89; i++) bins.get(i).moving = 250;
+        check(today(bins, DATE).end <= bins.get(84).t, "sustained activity splits the rest");
+    }
+
+    private static void interruptedNights() {
+        // Three shorter flanks separated by recurrent turns. Single quiet
+        // windows inside the interruptions cannot supply any vital or rest time.
+        List<PixelWellness.Bin> bins = nights(DATE,4);
+        int base=bins.size()-102;
+        for (int start : new int[]{22,56}) {
+            for (int i=start; i<start+12; ++i) {
+                PixelWellness.Bin b=bins.get(base+i);
+                b.moving=((i-start)%3==1 ? 0 : 80);
+                b.hrv=240.;
+            }
+        }
+        PixelWellness.Day d=today(bins,DATE);
+        check(d.periods==3 && d.eligible() && d.restMin==360 && d.breakMin==120
+                && d.hrvWindows==72 && d.recovery!=null && d.baselineNights==3,
+                "three measured anchors without crediting interruptions");
+        PixelWellness.Bin b=bins.get(base+25);
+        b.motion=0;
+        check(!today(bins,DATE).eligible(), "missing motion cannot bridge separate rests");
+        b.motion=270; b.seconds=0;
+        check(!today(bins,DATE).eligible(), "missing pulse cannot bridge separate rests");
+        b.seconds=300; b.sum=300*95;
+        check(!today(bins,DATE).eligible(), "elevated pulse splits an extended interruption");
+        b.sum=300*60;
+        for(int i=24;i<28;i++) bins.get(base+i).moving=190;
+        check(!today(bins,DATE).eligible(), "sustained active wake splits rest");
+        PixelWellness w=new PixelWellness(nights(DATE,15),BERLIN,now(DATE),row->12.);
+        check(w.priorDays.get(6).baselineNights==7, "oldest compared night gets seven prior dates");
+    }
+
+    private static void restlessWake() {
+        List<PixelWellness.Bin> bins = nights(DATE, 1);
+        int[] turns = {44, 99, 8, 52, 69};
+        for (int j=0; j<5; j++) bins.get(91+j).moving = turns[j];
+        for (int j=96; j<100; j++) bins.get(j).moving = 215;
+        PixelWellness.Day d = today(bins, DATE);
+        check(d.end == bins.get(96).t && d.eligible() && d.breakMin == 20,
+                "only still samples credited through corroborated restless wake");
+        bins.get(99).motion = 0;
+        check(today(bins, DATE).end < bins.get(96).t, "no extension across missing evidence");
+        PixelWellness.Bin b = bin(0, 60);
+        b.supplement(275, 97);
+        check(!b.macMotion && b.still(), "local evidence wins");
+        b.motion = 15; b.moving = 8;
+        b.supplement(99, 0);
+        check(!b.macMotion, "insufficient supplement");
+        b.supplement(275, 2);
+        check(b.macMotion && !b.still(), "partial movement cannot be erased");
+    }
+
+    private static void gradualWake() {
+        List<PixelWellness.Bin> bins = nights(DATE, 4);
+        int edge = bins.size()-6;
+        long end = bins.get(edge).t;
+        bins.subList(edge,bins.size()).clear();
+        int[] moving = {48,78,109,66,79,48,70,113,80,54,143,156,135,125};
+        for (int i=0; i<moving.length; i++) {
+            PixelWellness.Bin b = bin(end+i*300, 63);
+            b.moving = moving[i];
+            bins.add(b);
+        }
+        PixelWellness.Day early = today(bins.subList(0,edge+6),DATE);
+        check(early.provisional && early.recovery==null,"insufficient early activity");
+        long later = end + 7200;
+        PixelWellness.Day d = new PixelWellness(bins,BERLIN,later,b->12.).days.get(6);
+        check(d.end==end && d.restMin==480 && d.baselineNights==3 && d.recovery!=null,
+                "gradual wake closes an observed night without extending sleep");
+        check(d.hrvWindows==96 && d.respWindows==96, "no waking bins used for vitals");
+        PixelWellness.Bin middle=bins.get(edge+4);
+        for (int fault=0;fault<4;fault++) {
+            middle.motion=fault==0?0:270;
+            middle.moving=fault==1?0:79;
+            middle.seconds=fault==2?180:300;
+            if(fault==3)bins.get(edge+11).moving=80;
+            d=new PixelWellness(bins,BERLIN,later,b->12.).days.get(6);
+            check(d.provisional && d.recovery==null, "reject unsupported wake "+fault);
+        }
+        middle.seconds=300;
+        bins.get(edge+11).moving=156;
+        bins.remove(edge+4);
+        check(new PixelWellness(bins,BERLIN,later,b->12.).days.get(6).provisional,
+                "no wake across missing timestamps");
+    }
+
     private static void stressWindows() {
         long now = now(DATE);
         List<PixelWellness.Bin> bins = new ArrayList<>();
@@ -505,8 +798,16 @@ public final class PixelWellnessTest {
         for (int mode = 1; mode <= 4; ++mode) check(breathing(mode) == null, "quality gate " + mode);
         nights();
         daytime();
+        splitRest();
+        turnsNearOnset();
         fragmentedNights();
         breaksAndDropouts();
+        phoneOnlyRecovery();
+        joinedPulseTail();
+        measuredExtensions();
+        restlessWake();
+        gradualWake();
+        interruptedNights();
         sparseNights();
         stressWindows();
         System.out.println("Pixel coverage checkpoints, freshness, incremental zones, backfill race, " +

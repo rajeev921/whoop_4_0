@@ -7,7 +7,8 @@
 | Location | Contents |
 | --- | --- |
 | Software repository | Source, pinned dependencies, build tools, tests and setup instructions. |
-| Private recovery repository | `github.share`, a header plus 32 random bytes, with a short README and Git attributes. |
+| Private recovery repository | Only `github.share`, a header plus 32 random bytes. |
+| Private Drive → Strap Lab Installers | Separately signed, versioned APKs for updating the installer after recovery. |
 | Drive → Strap Lab Encrypted Archive → Mac | Encrypted measurement segments and `recovery-<sha256 of github.share>.slk`. This object contains the second random share and the AES-GCM encrypted recovery package. |
 | Drive → Strap Lab Encrypted Archive → Pixel | Encrypted phone uploads, including available readings that may still be missing from the Mac segments. |
 
@@ -69,6 +70,8 @@ Stop on any error. `prepare` requires a new `~/Library/Application Support/Strap
 
 `restore` needs a prepared, offline installation. It authenticates and replays the Mac segments and available contiguous Pixel uploads, checks identity and timestamps, rebuilds verification markers and quarantines the old history cursor and pending commands. It discards stale connection leases. `check` validates the offline files and rebuilt database. These steps start no services.
 
+The original APK may be older than the phone. Follow [Android installer recovery](ANDROID-REBUILD.md#if-the-app-must-be-reinstalled-or-updated) to refresh the local distributor with `python3 -B recover.py installer` using the checkout for the desired release. Include the same `--base` on a rehearsal. Keep a working phone installation intact.
+
 If the surviving Pixel saw Mac readings beyond the last recoverable segment, new Mac readings continue above the phone's previous sequence number. The phone keeps Mac detail beyond that gap because its cleanup permission covers only a continuous verified range. Verification of phone recordings proceeds independently.
 
 An expired phone certificate allows offline restoration. Both `check` and `register` require a valid one. If it has expired, follow [Android certificate renewal](ANDROID-REBUILD.md#exceptional-identity-recovery) with the recovered signer before repeating `check`.
@@ -123,8 +126,8 @@ Bring the original Pixel onto the same trusted Wi-Fi. Open Strap Lab and tap **R
 
 ## Maintain recovery on the original Mac
 
-Only for initial enrollment on a working Mac, `python3 -B recover.py create` creates the matching recovery material. The default private file is `~/Library/Application Support/Strap Lab Recovery/github.share`, outside the installation. All three `recover.py` commands accept `--share PATH` to select a private file elsewhere.
+Only for initial enrollment on a working Mac, `python3 -B recover.py create` creates the matching recovery material. The default private file is `~/Library/Application Support/Strap Lab Recovery/github.share`, outside the installation. The create, verify and restore commands accept `--share PATH` to select a private file elsewhere.
 
 Preserve the exact binary file in the separate private recovery repository. Verify it from a fresh private clone with `python3 -B recover.py verify --share "$share"`, setting `share` to the retrieved copy. An independent offline copy also protects against loss of GitHub access. Never rerun enrollment to replace a missing share on a replacement Mac.
 
-The recovery package is a fixed snapshot. Running `create` again checks the same material. Changing the signing identity, phone enrollment, certificates, installer, archive key or folder binding requires coordinated renewal of the two shares. Preserve the previous working pair until a replacement has passed a full rehearsal. Continuous [measurement backups](BACKUPS.md) do not rotate these files.
+The recovery package is a fixed snapshot. Running `create` again verifies the original identity. Updating only the installer leaves both shares intact. Changing the signing identity, phone enrollment, certificates, archive key or folder binding requires coordinated renewal of the two shares. Preserve the previous working pair until a replacement has passed a full rehearsal. Continuous [measurement backups](BACKUPS.md) do not rotate these files.

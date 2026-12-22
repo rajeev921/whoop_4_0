@@ -39,6 +39,79 @@ class PacketCache(unittest.TestCase):
         rows = coach.blocks(db, START, END)
         self.assertEqual(sum(r['seconds'] for r in rows), expected)
 
+    def test_contiguous_misses_and_sparse_refresh_match_individual_blocks(self):
+        lo, hi = START + 15.5, END - 19.5
+        with self.writer:
+            self.writer.execute("INSERT INTO packets(t,kind,vals) VALUES(?,'standard','{\"hr\":75}')",
+                                (START+199,))
+            self.writer.execute("UPDATE packets SET kind='marker' WHERE t>=? AND t<?",
+                                (START+600, START+900))
+        def replay(expected):
+            calls = []
+            self.reader.set_trace_callback(calls.append)
+            actual = coach.blocks(self.reader, lo, hi)
+            self.reader.set_trace_callback(None)
+            scans = [q for q in calls if 'kind,vals FROM packets' in q]
+            self.assertEqual(len(scans), expected)
+            singles = []
+            for start in range(START, END, 300):
+                singles.extend(coach.blocks(self.writer, max(start, lo), min(start+300, hi)))
+            self.assertEqual(actual, singles)
+
+        replay(1)
+        replay(0)
+        with self.writer:
+            self.writer.execute("UPDATE packets SET vals='{\"hr\":63}' WHERE t IN (?,?)",
+                                (START+400, START+1700))
+        replay(2)
+        replay(0)
+
+    def test_info_uses_exact_first_last_filters(self):
+        with self.writer:
+            self.writer.execute("UPDATE packets SET vals='{}' WHERE t<?", (START+50,))
+            self.writer.execute("UPDATE packets SET kind='event' WHERE t>=?", (END,))
+        info = archive.info(self.reader)
+        self.assertEqual((info['first'], info['last']), (START+50, END-1))
+        self.assertEqual(sum(info['counts'].values()), 6000)
+        with self.writer:
+            self.writer.execute("UPDATE packets SET kind='marker'")
+        info = archive.info(self.reader)
+        self.assertIsNone(info['first'])
+        self.assertIsNone(info['last'])
+
+    def test_private_rollups_reopen_repair_and_fail_closed(self):
+        cache = Path(self.reader.identity[0]).with_name('derived.sqlite')
+        with patch.object(coach, '_disk_path', return_value=cache):
+            expected = coach.blocks(self.reader, START, END)
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+            coach._cache.clear()
+            with patch.object(coach, '_read_blocks', side_effect=AssertionError('unexpected miss')):
+                self.assertEqual(coach.blocks(self.reader, START, END), expected)
+            with closing(sqlite3.connect(cache)) as disk, disk:
+                disk.execute("UPDATE bins SET payload=x'00' WHERE t=?", (START,))
+            coach._cache.clear()
+            with patch.object(coach, '_read_blocks', wraps=coach._read_blocks) as read:
+                self.assertEqual(coach.blocks(self.reader, START, END), expected)
+                self.assertEqual(len(read.call_args.args[1]), 1)
+            with self.writer:
+                self.writer.execute("UPDATE packets SET vals='{}' WHERE t=?", (START+550,))
+            coach._cache.clear()
+            rows = coach.blocks(self.reader, START, END)
+            self.assertEqual(rows[1]['seconds'], 299)
+            self.assertEqual(rows[:1]+rows[2:], expected[:1]+expected[2:])
+            cache.chmod(0o644)
+            coach._cache.clear()
+            with patch.object(coach, '_read_blocks', wraps=coach._read_blocks) as read:
+                self.assertEqual(coach.blocks(self.reader, START, END), rows)
+                self.assertTrue(read.called)
+
+    def test_inventory_matches_nullable_grouping(self):
+        with self.writer:
+            self.writer.executemany("INSERT INTO packets(kind) VALUES(?)",
+                                    [(None,), (None,), ('',), ('z',), ('é',)])
+        self.assertEqual(archive.info(self.reader)['counts'],
+                         dict(self.reader.execute("SELECT kind,count(*) FROM packets GROUP BY kind")))
+
     def test_pinned_snapshot_before_first_read(self):
         self.reader.execute('BEGIN')
         self.reader.execute('SELECT max(t) FROM packets').fetchone()
@@ -168,6 +241,96 @@ class PacketCache(unittest.TestCase):
             actual = monitor.overview(self.reader, {}, 21600, now, prefetch_coach=True)
             self.assertEqual(direct, actual)
             self.assertEqual(coach.blocks(self.reader, START, now), coach.blocks(self.writer, START, now))
+
+    def test_long_bounds_match_grouping_across_sparse_days_and_exact_edges(self):
+        lo = START - 7 * 86400
+        hi = START + 6000
+        with self.writer:
+            for t in (lo - .125, lo, lo + 299.999, lo + 300, START - .5, hi):
+                self.store.add(protocol.HR, bytes([0, 77]), t)
+        expected = list(self.writer.execute(
+            """SELECT CAST(t/300 AS INT)*300,max(id),count(*) FROM packets
+               WHERE t>=? AND t<? GROUP BY 1 ORDER BY 1""", (lo, hi)))
+        calls = []
+        self.reader.set_trace_callback(calls.append)
+        self.reader.execute('BEGIN')
+        try:
+            sig = archive.packet_cache_key(self.reader)
+            result = archive.packet_bounds(self.reader, sig, lo, hi)
+        finally:
+            self.reader.rollback()
+            self.reader.set_trace_callback(None)
+        self.assertEqual([r[:3] for r in result], expected)
+        self.assertFalse(any('GROUP BY' in q for q in calls))
+        self.assertLess(len(calls), 60)  # Seek past the six-day hole.
+
+    def test_week_chart_reopen_corrections_and_snapshot_isolation(self):
+        path = self.store.path.with_name('coach-cache.sqlite')
+        now = START + 6000.125
+        with self.writer:
+            self.writer.execute("""UPDATE packets SET kind='history',
+                vals=json_object('hr',60+id%27,'rr',json_array(730+(id%23),745.125),
+                                 'red',2,'ir',3,'temp',300+(id%10))""")
+            self.writer.execute("DELETE FROM packets WHERE id BETWEEN 310 AND 759")
+            self.store.add(protocol.HR, bytes([0, 81]), START + 6000)
+        def replay(db, expected, misses):
+            monitor._BUCKET_CACHE.clear()
+            monitor._CHART_CACHE.clear()
+            with patch.object(monitor, '_scan_slice', wraps=monitor._scan_slice) as scan:
+                report = monitor.overview(db, {}, 604800, now, prefetch_coach=True)
+            self.assertEqual(expected, report)
+            self.assertEqual([call.args[1] for call in scan.call_args_list
+                              if call.kwargs.get('max_id') is not None], misses)
+        with patch.object(coach, '_disk_path', return_value=path), patch('time.time', return_value=now):
+            before = monitor.overview(self.writer, {}, 604800, now)
+            self.assertEqual(monitor.overview(self.reader, {}, 604800, now), before)
+            self.reader.execute('BEGIN')
+            replay(self.reader, before, [])
+            with self.writer:
+                self.writer.execute("UPDATE packets SET vals='{}' WHERE id=2600")
+                self.store.add(protocol.HR, bytes([0, 75]), START + 337.5)
+                self.store.add(protocol.HR, bytes([0, 99]), START + 6000.125)
+            after = monitor.overview(self.writer, {}, 604800, now)
+            self.assertNotEqual(before, after)
+            with closing(archive.readonly(self.store.path)) as second:
+                replay(second, after, [START + 300, START + 2400])
+                replay(self.reader, before, [START + 300, START + 2400])
+                replay(second, after, [START + 300, START + 2400])
+                replay(second, after, [])
+            self.reader.rollback()
+
+    def test_chart_cache_is_private_bounded_and_disposable(self):
+        path = self.store.path.with_name('chart-cache.sqlite')
+        now = START + 6000
+        first = now - 604800
+        with self.writer:
+            self.store.add(protocol.HR, bytes([0, 81]), first)
+            self.store.add(protocol.HR, bytes([0, 84]), now)
+        def replay(at):
+            monitor._BUCKET_CACHE.clear()
+            with patch.object(coach, '_disk_path', return_value=path), patch('time.time', return_value=at):
+                expected = monitor.overview(self.writer, {}, 604800, at)
+                self.assertEqual(monitor.overview(self.reader, {}, 604800, at), expected)
+        replay(now)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with closing(sqlite3.connect(path)) as disk, disk:
+            self.assertEqual(disk.execute('SELECT min(t),max(t) FROM charts').fetchone(),
+                             (first, now - 300))
+            disk.execute("UPDATE charts SET payload=x'00' WHERE t=?", (START,))
+        with patch.object(monitor, '_scan_slice', wraps=monitor._scan_slice) as scan:
+            replay(now)
+            self.assertEqual([c.args[1] for c in scan.call_args_list if c.kwargs.get('max_id')], [START])
+        replay(now + 300)
+        with closing(sqlite3.connect(path)) as disk:
+            self.assertEqual(disk.execute('SELECT min(t),max(t) FROM charts').fetchone(), (START, now))
+        path.chmod(0o644)
+        with patch.object(monitor, '_scan_slice', wraps=monitor._scan_slice) as scan:
+            replay(now)
+            self.assertGreater(scan.call_count, 20)
+        path.chmod(0o600)
+        path.write_bytes(b'broken cache')
+        replay(now)
+        self.assertEqual(path.read_bytes(), b'broken cache')
 
     def test_update_replace_and_hole_fill(self):
         self.check_counts(3600)

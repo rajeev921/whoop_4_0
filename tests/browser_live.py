@@ -1,5 +1,6 @@
 """Headless desktop and offline phone snapshot smoke tests with synthetic packets."""
 from pathlib import Path
+import json
 import sys
 import tempfile
 import threading
@@ -13,6 +14,7 @@ import lab
 import live
 import protocol
 import strap_sim
+from mobile import bridge, outbound
 from test_live import power
 
 
@@ -27,6 +29,19 @@ def check(folder, browser):
     for optical in (False, True):
         store.add(protocol.DATA, strap_sim.burst(1, optical), t+119, publish=feed.publish)
     store.db.commit()
+    phone = folder/'Phone'
+    phone.mkdir()
+    paired = phone/'paired.sha256'
+    paired.touch()
+    since = t-86400
+    (folder/'collection-start').write_text(str(since))
+    scope = dict(paired=paired.stat().st_mtime_ns, since=since*1000, sourceKey='test-only')
+    bridge.atomic(phone/'power-consent.json', json.dumps(scope).encode())
+    bridge.atomic(phone/'night-comparison.json', json.dumps(dict(scope,build=31)).encode())
+    locks = [[t, 1800000, 1, 60000, 0, 2, 1, 1],
+             [t-2400, 7200000, 5, 270000, 0, 2, 4, 1]]
+    summary = outbound.power_summary([31, 123, [0]*6, locks], int(time.time()))
+    bridge.atomic(phone/'pixel-power.json', json.dumps(dict(scope=scope, **summary)).encode())
     server = lab.server(store.path, {'station': True, 'state': 'Connected'}, 0, 'private-key', feed=feed)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -36,6 +51,19 @@ def check(folder, browser):
         page.goto(f'http://127.0.0.1:{server.server_port}/monitor#private-key')
         page.locator('#light svg').wait_for()
         page.locator('#matrix').wait_for()
+        page.locator('#pixelDrain').wait_for()
+        assert page.request.get(f'http://127.0.0.1:{server.server_port}/api/pixel-power').status == 401
+        assert 'test-only' not in page.evaluate("""async () => (await fetch('/api/pixel-power',
+            {headers:{Authorization:'Bearer private-key'}})).text()""")
+        panel = page.locator('#pixelIntervals')
+        assert 'Sensor gap or write error' in panel.inner_text()
+        assert 'Under 1 hour' in panel.inner_text()
+        panel.locator('input').nth(1).check()
+        await_refresh = 'async () => {await loadPixelPower()}'
+        page.evaluate(await_refresh)
+        assert '2.4%/h · 132.0 mAh/h' in panel.locator('.drainTotal').inner_text()
+        assert '330.0 mAh' in panel.locator('.drainTotal').inner_text()
+        assert 'No qualifying locks' in page.locator('#pixelComparison').text_content()
         assert page.locator('.lane i.present').count() >= 5
         page.locator('.lane i').first.click()
         assert page.locator('#position').input_value() == '0'
@@ -68,6 +96,7 @@ def check(folder, browser):
         file = folder/'report.html'
         downloaded.value.save_as(file)
         assert 'private-key' not in file.read_text()
+        assert '"mahPerHour":' not in file.read_text() and 'test-only' not in file.read_text()
         page.close()
         mobile = browser.new_page(viewport={'width': 375, 'height': 812}, is_mobile=True)
         mobile.on('pageerror', lambda e: errors.append(str(e)))
@@ -77,6 +106,7 @@ def check(folder, browser):
         mobile.goto(file.as_uri(), wait_until='networkidle')
         mobile.locator('#imu svg').wait_for()
         assert mobile.locator('#status').inner_text() == 'Snapshot'
+        assert mobile.locator('#pixelDrain').is_hidden()
         assert mobile.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert len(requests) == 1
         if len(sys.argv) > 1:

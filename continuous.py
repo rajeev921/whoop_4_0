@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import tempfile
 import time
 import archive
 from alarm4 import Alarm
@@ -104,9 +105,24 @@ class Recorder:
         self.stop_pending={int(k[8:]) for (k,) in self.store.db.execute("SELECT k FROM meta WHERE k IN ('pending_3','pending_63')")}
         self.raw_resume = 0
         self.raw_failures = 0
+        self.hold_path = store.path.with_name(store.path.name + '.raw-hold')
+        if self.raw and self.hold_path.is_file() and not self.hold_path.is_symlink():
+            try:
+                until, failures = json.loads(self.hold_path.read_bytes())
+                if type(until) in (float, int) and type(failures) is int and 1 <= failures <= 3:
+                    remaining = until - time.time()
+                    if 0 < remaining <= 3600:
+                        self.raw_resume = time.monotonic() + remaining
+                        self.raw_failures = failures
+            except (OSError, ValueError, TypeError, OverflowError):
+                pass  # The independent pending-stop guard still applies.
         if 63 in self.stop_pending:
-            self.defer_raw()
-        elif self.raw and not self.store.db.execute(
+            if self.raw_resume < time.monotonic()+900:
+                # An unresolved high-rate stop always gets at least the
+                # original 15-minute restart hold, even near an old expiry.
+                self.raw_failures = 0
+                self.defer_raw()
+        elif self.raw and not self.raw_resume and not self.store.db.execute(
                 "SELECT 1 FROM meta WHERE k='history4'").fetchone():
             # Avoid restarting a high-rate stream immediately after a service
             # restart. A recent burst may belong to a link in cooldown.
@@ -119,8 +135,17 @@ class Recorder:
     def defer_raw(self):
         """A lost high-rate link must not repeatedly interrupt standard HR."""
         self.raw_failures = min(3, self.raw_failures + 1)
-        self.raw_resume = time.monotonic() + 900 * 2 ** (self.raw_failures - 1)
+        delay = 900 * 2 ** (self.raw_failures - 1)
+        self.raw_resume = time.monotonic() + delay
         self.state['rawInterruptions'] = self.state.get('rawInterruptions', 0) + 1
+        # Preserve protection across software reloads, independently of
+        # pending_63, which clears on the first successful stream stop.
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', dir=self.hold_path.parent, delete=False) as out:
+                json.dump([time.time()+delay, self.raw_failures], out)
+            Path(out.name).replace(self.hold_path)
+        except OSError:
+            self.state['rawHoldError'] = True
 
     def mark(self,code,active):
         key='pending_'+str(code)
@@ -464,13 +489,18 @@ class Recorder:
                                 lookup(p.WRITE), alarm, response=True), 5)
                         except Exception:
                             self.alarm.disconnected()
-                    if sync and sync.retry_at and now >= sync.retry_at and queue.empty() and not self.alarm.busy:
+                    if (sync and not blocked and queue.empty() and not self.alarm.busy
+                            and sync.retry_due(now)):
                         # A timeout never resends an ACK. Re-read range and clock
                         # and require a new, complete transfer of any pending page.
                         self.recovery_retries += 1
                         self.state['recoveryRetries'] = self.recovery_retries
                         self.recovery = sync = history4.Recovery(self.store, self.state, sync.replay)
                         loss_base = (self.state['drops'], self.state['invalid'])
+                    if (sync and sync.plan and blocked == 'Bluetooth pulse fallback'
+                            and (sync.active or sync.retry_at) and not self.history_in_flight(sync)):
+                        if self.state.get('historyStatus') != 'Waiting for direct pulse':
+                            sync.report('Waiting for direct pulse')
                     # Firmware can ignore stream controls during offload.
                     # Establish the live channel before requesting history.
                     if sync and sync.active and now-start >= 8:
@@ -497,7 +527,11 @@ class Recorder:
                         self.retry_raw = now+900
                         self.state['raw']=blocked or 'Missing ' + missing + ' · retry in 15 min'
                     elif not raw_active:
-                        if blocked:
+                        # Both streams can already be live without a request
+                        # from this client. Do not start or later stop them.
+                        if self.receiving_bursts(now):
+                            self.state['raw'] = 'Receiving'
+                        elif blocked:
                             self.state['raw']=blocked
                         elif now < self.raw_resume:
                             minutes = int((self.raw_resume - now) / 60) + 1
@@ -525,7 +559,6 @@ class Recorder:
                     if (self.should_retry_direct(now, direct, subscribed)
                             and not self.alarm.busy and not self.history_in_flight(sync)):
                         self.fallback_retry_at = now + 900
-                        self.retry_raw = 0
                         self.state['pulseTransport'] = 'Retrying WHOOP realtime'
                         return
                     silent = now - self.last_signal
@@ -588,6 +621,10 @@ class Recorder:
         return (now >= first_deadline and
                 (self.compact_at is None or now - self.compact_at >= 25))
 
+    def receiving_bursts(self, now):
+        return all(0 <= now - self.burst_times.get(kind, -float('inf')) <= 4
+                   for kind in ('motion', 'optical'))
+
     def missing_burst(self, now, started):
         for kind in ('motion', 'optical'):
             if now - self.burst_times.get(kind, started) > 25:
@@ -637,6 +674,7 @@ class Recorder:
         delay=2
         device=None
         fails=0
+        last_standby = None
         while True:
             began=time.monotonic()
             try:
@@ -647,6 +685,7 @@ class Recorder:
                     await asyncio.sleep(2)
                     continue
                 if self.handoff and self.handoff.released():
+                    last_standby = time.time()
                     self.state.update(state='Pixel primary · Mac standby', error=None,
                                       channels=[], pulseTransport='Pixel sync')
                     self.handoff.stream(self.feed, self.state)
@@ -654,6 +693,13 @@ class Recorder:
                     device = None
                     fails = 0
                     await asyncio.sleep(.25)
+                    continue
+                prior, last_standby = last_standby, None
+                if prior is not None and self.handoff.waking_from_standby(prior):
+                    # Once per actual suspension. Never renew a stale lease or
+                    # delay a normal fallback after missed Wi-Fi heartbeats.
+                    self.state.update(state='Waiting for Pixel after wake', channels=[])
+                    await self.retry_wait(15)
                     continue
                 if device is None:
                     self.state.update(state='Scanning',error=None)

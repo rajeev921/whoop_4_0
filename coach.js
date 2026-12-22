@@ -106,7 +106,8 @@ el('activity').placeholder='Search '+activities.length+' activities or type your
    compare?(delta>0?'+':'')+number(delta)+changeUnit+' vs median of '+prior.length+' previous days.':
    'Needs 3 previous readings in 7 days for comparison.';
   const source=view==='phone'&&Number.isFinite(v)&&rows[i].macKeys ?
-   (rows[i].macKeys.includes(key)?'Mac report · ':'Pixel · '):'';
+   (rows[i].macKeys.includes(key)?'Mac report · ':'Pixel · '):
+   key==='recovery'&&rows[i].recoverySource?rows[i].recoverySource+' · ':'';
   host.querySelector('.lens-info').textContent=source+message+' Stripes mark gaps.';
   Array.from(bars.children).forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
  }
@@ -339,23 +340,62 @@ function stressSeries(c){
 const wakeDate=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Berlin',weekday:'short',day:'numeric',month:'short'});
 const sleepSpan=x=>local(x.start)+'–'+local(x.end);
 const sleepTime=minutes=>Math.floor(Math.round(minutes)/60)+'h '+Math.round(minutes)%60+'m';
+const sleepTotal=n=>n.totalAsleep??(n.complete&&n.source!=='planned'?n.asleep:null);
 let reviewedNight=null;
+function pairedNights(c,history){
+ const host=el('pairedCheck'), check=c.pixelCheck;
+ if(!host)return;
+ host.hidden=!check;
+ if(!check)return;
+ const at=stamp=>new Date(stamp*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+ const state=['Stream status unavailable','Motion and optical live','Standard pulse only','Storage limit',
+  'Checking firmware support','Waiting for charge reading','Conserving strap charge','Waiting for both high-rate streams',
+  'Retry in '+check.retry+' s','Restoring readings','Starting high-rate streams'][check.radio];
+ const status=Date.now()/1000-check.received>90?'Last contact '+at(check.received):state;
+ el('pairedSummary').textContent='Pixel build '+check.build+' · '+status+' · '+
+  (check.asOf?'Estimates from '+at(check.asOf):'Waiting for phone estimates');
+ const rows=el('pairedRows');
+ rows.replaceChildren();
+ function row(...fields){
+  const line=document.createElement('div');
+  line.style.cssText='display:grid;grid-template-columns:52px 1fr 1fr;gap:6px;padding:7px 0;border-bottom:1px solid #87978b42';
+  fields.forEach(x=>{const cell=document.createElement('span');cell.textContent=x;line.appendChild(cell)});
+  rows.appendChild(line);
+ }
+ row('Date','Pixel · recovery','Mac sleep');
+ for(const p of (check.days||[]).slice().reverse()){
+  const m=history.find(x=>x.date===p.date)?.sleep;
+  const reason=p.provisional?'unconfirmed':p.eligible?p.baselineNights+'/3 baseline':'insufficient data';
+  row(p.date.slice(5),p.start?sleepSpan(p)+(p.macMotionMin?'*':'')+' · '+(p.recovery??reason):'—',
+      m&&m.source!=='planned'?sleepSpan(m):'—');
+  if(Array.isArray(p.episodes)){
+   const phone=p.episodes.map(x=>sleepSpan(x)+' · '+x.restMin+'m quiet');
+   const mac=(m?.episodes||[]).map(x=>sleepSpan(x)+(Number.isFinite(x.asleep)?' · '+x.asleep+'m sleep':''));
+   if(phone.length||mac.length)row('Extra',phone.join(' · ')||'—',mac.join(' · ')||'—');
+  }
+ }
+}
 function renderNights(c,diagnostics){
  const history=[c.today,...(c.sleepHistory||[]).slice().reverse()];
+ pairedNights(c,history);
  const list=el('sleepList');
  if(!history.some(d=>d.date===reviewedNight))reviewedNight=null;
  function show(){
   const target=reviewedNight||c.today.date;
   for(const btn of list.children)btn.setAttribute('aria-pressed',String(btn.dataset.date===target));
   const day=history.find(d=>d.date===target);
-  renderNight(day.sleep,wakeDate.format(new Date(day.date+'T12:00Z')),diagnostics);
+  renderNight(day.sleep,wakeDate.format(new Date(day.date+'T12:00Z')),diagnostics,
+      diagnostics?.pixelRests?.get(target)||[],c.now);
  }
  const entries=history.map(({date,sleep:n})=>{
   const extra=(n.episodes||[]).map(x=>'<small>'+(x.kind==='nap'?'Possible nap':'Separate rest')+' · '+sleepSpan(x)+'</small>').join('');
+  const phone=diagnostics?.pixelRests?.get(date)||[];
+  const phoneText=phone.length?'<small>Pixel · '+sleepTime(phone.reduce((sum,p)=>sum+p.restMin,0))+
+   ' quiet'+(phone.length>1?' · '+phone.length+' rests':'')+'</small>':'';
   return '<button type="button" data-date="'+esc(date)+'" aria-controls="restSummary coachNight"><span>'+
-   esc(wakeDate.format(new Date(date+'T12:00Z')))+
-   '<small>'+(n.source==='planned'?'No main sleep':sleepSpan(n))+'</small>'+extra+
-   '</span><b>'+(n.complete&&n.source!=='planned'?sleepTime(n.asleep):'—')+'</b></button>';
+   esc(wakeDate.format(new Date(date+'T12:00Z')))+phoneText+
+   '<small>'+(phoneText?'Mac · ':'')+(n.source==='planned'?'No main sleep':sleepSpan(n))+'</small>'+extra+
+   '</span><b>'+(Number.isFinite(sleepTotal(n))?sleepTime(sleepTotal(n)):'—')+'</b></button>';
  }).join('');
  if(entries!==list.lastEntries){
   list.innerHTML=entries;
@@ -370,33 +410,53 @@ function renderNights(c,diagnostics){
  };
  show();
 }
-function renderNight(night,dateLabel,diagnostics){
+function renderNight(night,dateLabel,diagnostics,phone=[],reportAt){
  const observed=night.source!=='planned';
  const label=night.source==='logged'?'Logged rest':'Detected rest';
- const extra=(night.episodes||[]).map(x=>'<div class="rest-extra"><b>'+
-  (x.kind==='nap'?'Possible nap':'Separate rest')+' · '+sleepSpan(x)+'</b>'+
-  sleepTime((x.end-x.start)/60)+' of quiet rest · no stages assigned</div>').join('');
- el('restSummary').innerHTML='<div class="sleep-summary"><small>'+esc(dateLabel)+' · '+
-  (observed?label:'Automatic detection')+'</small><strong>'+
+ const episodes=night.episodes||[], total=sleepTotal(night);
+ const extra=episodes.map(x=>{
+  const classified=x.complete&&Number.isFinite(x.asleep);
+  const detail=classified?sleepTime(x.asleep)+' estimated sleep · '+number(x.covered-x.asleep)+' min awake'+
+   ((x.end-x.start)/60>x.covered?' · '+number((x.end-x.start)/60-x.covered)+' min unclassified':''):
+   'Insufficient coverage for a sleep estimate';
+  return '<div class="rest-extra"><b>'+(x.kind==='nap'?'Possible nap':'Separate rest')+' · '+sleepSpan(x)+'</b>'+
+   sleepTime((x.end-x.start)/60)+' rest window<small>'+detail+'</small></div>';
+ }).join('');
+ const localRest=phone.length?'<div class="sleep-summary"><small>'+esc(dateLabel)+' · Pixel</small><strong>'+
+  sleepTime(phone.reduce((sum,p)=>sum+p.restMin,0))+' quiet rest</strong>'+
+  phone.map(p=>'<small>'+sleepSpan(p)+' · '+p.restMin+' min quiet'+(p.provisional?' · provisional':'')+'</small>').join('')+
+  (phone.some(p=>p.end>reportAt)?'<b>The saved Mac report predates this rest. Sync on the same Wi-Fi for newer stages.</b>':'')+'</div>':'';
+ el('restSummary').innerHTML=localRest+'<div class="sleep-summary"><small>'+
+  (diagnostics?'Mac report · '+local(reportAt)+' · ':'')+esc(dateLabel)+' · '+
+  (observed?label:'Automatic detection')+'</small>'+
+  (extra&&Number.isFinite(total)?'<strong>'+sleepTime(total)+' estimated sleep</strong><small>'+
+    (observed?'Day total · Main rest below':'Recorded rests only · No recovery credit')+'</small>':'')+'<strong>'+
   (observed?sleepSpan(night):'No main sleep confirmed')+'</strong>'+
   (observed?'<b>'+(night.complete?sleepTime(night.asleep)+' estimated sleep':'Partial coverage')+
    ' · '+text(night.coveragePct,'%')+' classified</b>':'')+
   '<small>'+esc(night.reason||'')+(night.confidence?' · '+esc(night.confidence)+' support':'')+'</small>'+extra+'</div>';
  const shades={Awake:'#d69a4c',Light:'#7cccb4',Deep:'#0c6557',REM:'#8073b7'};
  const levels=['Awake','REM','Light','Deep'];
- const duration=night.end-night.start;
- const segments=!observed?'':night.stages.map(([a,b,label])=>{
-  if(!(duration>0&&Number.isFinite(a)&&Number.isFinite(b)&&b>a&&levels.includes(label)))return '';
-  return '<rect x="'+100*(a-night.start)/duration+'%" y="'+(levels.indexOf(label)*31+4)+'" height="23" width="'+100*(b-a)/duration+'%" fill="'+shades[label]+'"><title>'+label+' · '+local(a)+'–'+local(b)+'</title></rect>';
- }).join('');
  const grid=[31,62,93].map(y=>'<line x1="0" y1="'+y+'" x2="100%" y2="'+y+'" stroke="#dce6de"/>').join('');
- const ticks=!observed?'':Array.from({length:5},(_,i)=>'<small>'+local(night.start+i*duration/4)+'</small>').join('');
- el('coachNight').innerHTML=(segments?'<div class="sleep-plot"><div class="sleep-key">'+levels.map(k=>'<span>'+k+'</span>').join('')+
-  '</div><svg role="img" aria-label="Estimated sleep timeline">'+grid+segments+'</svg></div>'+
-  '<div class="sleep-ticks">'+ticks+'</div>':note(observed?'Waiting for enough pulse data to draw the night.':'No stages or sleep score until a main rest is identified.'))+
+ function timeline(x,caption){
+  const duration=x.end-x.start;
+  const bars=(x.stages||[]).map(([a,b,label])=>{
+   if(!(duration>0&&Number.isFinite(a)&&Number.isFinite(b)&&b>a&&levels.includes(label)))return '';
+   return '<rect x="'+100*(a-x.start)/duration+'%" y="'+(levels.indexOf(label)*31+4)+'" height="23" width="'+100*(b-a)/duration+'%" fill="'+shades[label]+'"><title>'+label+' · '+local(a)+'–'+local(b)+'</title></rect>';
+  }).join('');
+  if(!bars)return '';
+  const ticks=Array.from({length:5},(_,i)=>'<small>'+local(x.start+i*duration/4)+'</small>').join('');
+  return (caption?'<h4>'+caption+' · '+sleepSpan(x)+'</h4>':'')+
+   '<div class="sleep-plot"><div class="sleep-key">'+levels.map(k=>'<span>'+k+'</span>').join('')+
+   '</div><svg role="img" aria-label="Estimated sleep timeline">'+grid+bars+'</svg></div>'+
+   '<div class="sleep-ticks">'+ticks+'</div>';
+ }
+ const segments=observed?timeline(night,extra?'Main rest':''):'';
+ const more=episodes.map(x=>timeline(x,x.kind==='nap'?'Possible nap':'Separate rest')).join('');
+ el('coachNight').innerHTML=(segments||(more?'':note(observed?'Waiting for enough pulse data to draw the night.':'Waiting for a rest with enough coverage.')))+
   (segments?
   Object.entries(shades).map(([k,col])=>'<div class="row detail"><span>'+dot(col)+k+'</span><b>'+text(night.covered?night.minutes[k]:null,' min')+(night.covered?' · '+Math.round(100*night.minutes[k]/night.covered)+'%':'')+'</b></div>').join(''):'')+
-  note((segments?(night.motionCoveragePct?'Wrist pulse & motion smoothing · ':'Wrist pulse smoothing · ')+number(night.covered)+' min classified. Gray areas lack data. ':'')+
+  more+note((segments?(night.motionCoveragePct?'Wrist pulse & motion smoothing · ':'Wrist pulse smoothing · ')+number(night.covered)+' min classified in main rest. Gray areas have missing or conflicting signals. ':'')+
    (diagnostics?'':'Paired coverage counts seconds with matching high-rate frames. Pulse can support stage estimates when waveforms are missing. ')+
    'This experimental model used training data from a different device. Accuracy on this strap is unknown. The beat interval model runs independently.');
 }
@@ -414,8 +474,9 @@ function render(c, diagnostics=null){
  const pending=progress>=3?'Baseline ready':d.recoveryEligible?'Building baseline':'Pending';
  const recovery=d.recovery==null?pending:text(d.recovery);
  const reason=d.recoveryReason||(!night.complete?'Needs sleep coverage':'Needs three earlier nights with all vitals.');
- el('coachScores').innerHTML=tile('Recovery estimate',recovery,d.recovery==null?reason:'Out of 100',d.recovery,recCol,'recovery')+
-  tile('Sleep goal',text(night.performance,'%'),night.complete?number(night.asleep)+' min estimated':'Awaiting coverage',night.performance,'#7c5ce0','asleep')+
+ const sleepGoal=night.totalPerformance??night.performance;
+ el('coachScores').innerHTML=tile('Recovery estimate',recovery,d.recovery==null?reason:d.recoverySource==='Pixel'?'Pixel · out of 100':d.recoverySource==='Mac'?'Mac fallback · out of 100':'Out of 100',d.recovery,recCol,'recovery')+
+  tile('Sleep goal',text(sleepGoal,'%'),Number.isFinite(sleepTotal(night))?number(sleepTotal(night))+' min estimated':'Awaiting coverage',sleepGoal,'#7c5ce0','asleep')+
   tile('Cardio strain',text(tr.cardio),number(tr.observed/60)+' min observed',tr.cardio,'#d4922a','cardio')+
   tile('Stress estimate',text(c.stress),c.stress==null?(v.stressReason||'Needs quiet periods'):'Quiet periods · out of 3',c.stress==null?null:c.stress*100/3,strCol,'stress');
  for(const node of el('coachScores').querySelectorAll('[data-open-metric]')){
@@ -476,7 +537,7 @@ function render(c, diagnostics=null){
  const src=observed?(night.source==='logged'?'Logged rest':'Detected rest')+' · '+local(night.start)+'–'+local(night.end):'Main sleep pending';
  const band=el('nightBand'), raw=observed?night.rawCoverage:c.recentCoverage;
  band.hidden=!night.source;
- const rawLabel=raw&&raw.total>0?number(raw.seconds*100/raw.total)+'% paired':'Awaiting samples';
+ const rawLabel=raw&&raw.total>0?number(raw.seconds*100/raw.total)+(diagnostics?'% covered':'% paired'):'Awaiting samples';
  const gapTime=Number.isFinite(raw?.gapStart)&&raw.longestGap>=60?
     ' ('+local(raw.gapStart)+'–'+local(raw.gapStart+raw.longestGap)+')':'';
  const gapLabel=raw?.longestGap<60?raw.longestGap+' s':raw?number(raw.longestGap/60)+' min':'';
@@ -493,9 +554,13 @@ function render(c, diagnostics=null){
    '<button class="night-link" type="button">View sleep timeline →</button></div>'+(diagnostics?'':paired);
  if(diagnostics){
   diagnostics.night.hidden=band.hidden;
-  diagnostics.night.innerHTML='<h2>Sensor coverage</h2><small>Mac · '+esc(d.date)+' · '+
-   (observed?local(night.start)+'–'+local(night.end)+' Berlin':'Recent readings')+
-   '</small>'+paired+(observed?coverage+support:'');
+  const interval=raw && Number.isFinite(raw.start) && raw.total>0 ?
+   local(raw.start)+'–'+local(raw.start+raw.total)+' Berlin' :
+   (observed?local(night.start)+'–'+local(night.end)+' Berlin':'Recent hour');
+  diagnostics.night.innerHTML='<h2>Sensor coverage · Mac report</h2><small>'+esc(d.date)+' · '+
+   interval+' · '+(observed?'Main rest':'Recent hour')+
+   '</small>'+paired+'<small>Coverage counts seconds with matching motion and optical packets. See Strap status for live Pixel readings.</small>'+
+   (observed?coverage+support:'');
  }
  band.querySelector('button').onclick=()=>openToday(1);
  const ev=data?.evidence,thermal=ev?.thermal;
@@ -503,6 +568,7 @@ function render(c, diagnostics=null){
  let driverHtml='';
  if(drv&&Object.keys(drv).length){
   const items=[['HRV',drv.hrv,' ms'],['Resting HR',drv.rhr,' bpm'],['Respiration',drv.resp,' / min'],
+   ['Quiet rest',drv.rest,' min'],
    ['Sleep goal',drv.sleep!=null?{delta:drv.sleep,impact:(drv.sleep-75)/25}:null,'%']];
   const rowsHtml=items.filter(([,val])=>val!=null).map(([label,val,kind])=>{
    const impact=typeof val==='object'?val.impact:val;
@@ -517,7 +583,7 @@ function render(c, diagnostics=null){
     legacyZ!=null?(legacyZ>0?'+':'')+legacyZ.toFixed(1)+'σ ':'';
    return '<div class="drv-row"><span>'+esc(label)+'</span><div class="drv-track"><div class="drv-fill" style="left:'+left.toFixed(1)+'%;width:'+pct.toFixed(1)+'%;background:'+col+'"></div></div><b style="text-align:right;color:'+col+'">'+esc(lbl+arrow)+'</b></div>';
   }).join('');
-  if(rowsHtml)driverHtml='<div class="drivers"><b>Recovery drivers</b>'+rowsHtml+'<small>Vitals show changes from the median of qualifying nights in the previous 7 days. Sleep shows the percentage of your goal reached. Arrows show how each contributes to the score.</small></div>';
+  if(rowsHtml)driverHtml='<div class="drivers"><b>Recovery drivers</b>'+rowsHtml+'<small>'+(drv.rest?'Pixel changes from the median of qualifying nights in the previous 7 days. Quiet rest excludes interruptions.':'Vitals show changes from the median of qualifying nights in the previous 7 days. Sleep shows the percentage of your goal reached.')+' Arrows show how each contributes to the score.</small></div>';
  }
  const rhythm=c.opticalRhythm==null?'':detail('Optical rhythm · candidate',text(c.opticalRhythm,' / min'));
  const temperature=detail('Thermal signal · uncalibrated',thermal?.samples?thermal.lo+'–'+thermal.hi+' counts':'No counts');
@@ -537,7 +603,7 @@ function render(c, diagnostics=null){
  dayLens(el('coachHistory'),mergeHistoryDays(c));
  const trendRows=c.trend.map(([date,...scores])=>[date.slice(-2),...scores]);
  el('coachTrend').innerHTML=chart(trendRows,100,['Recovery estimate','Cardio strain'],['#176f5e','#d39e47'])+
-  note('Recovery compares each night with at least three earlier nights in seven days. Each needs sufficient sleep coverage, resting pulse, HRV and breathing. The score also accounts for your sleep goal.');
+  note('Recovery needs three earlier qualifying nights in seven days. '+(d.recoverySource==='Pixel'?'Pixel compares quiet rest, resting pulse, HRV and breathing against your own typical values.':'The Mac estimate includes sleep goal performance, resting pulse, HRV and breathing.'));
  bindBarScrub('coachTrend',trendRows,['Recovery','Cardio strain']);
  renderNights(c,diagnostics);
  el('coachPlan').innerHTML=detail('Suggested bedtime',local(c.bedtime))+detail('Target wake time',local(c.wake))+

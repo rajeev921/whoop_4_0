@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import archive
 import drive_api
@@ -121,6 +122,96 @@ class Recovery(unittest.TestCase):
                 recover.restore(self.dest, self.share)
             self.assertFalse((self.dest/'Vault/recovery.key').exists())
         self.assertEqual(self.share.read_bytes(), share)
+
+    def test_existing_enrollment_is_immutable_after_an_installer_update(self):
+        name = self.enroll()
+        original = self.drive.items[name]
+        (self.src/recover.FILES[-1]).unlink()
+        (self.src/recover.APK).write_bytes(b'updated')
+        self.assertEqual(self.enroll(), name)
+        self.assertEqual(self.drive.items[name], original)
+        inputs, anchor = recover.fetch(self.dest, self.share)
+        inputs['Phone/Strap-Lab-Pixel-1.2.zip'] = inputs.pop(recover.FILES[-1])
+        self.drive.items[name] = recover.pack(self.src/'Vault', self.share.read_bytes(), inputs, anchor)
+        recover.restore(self.dest, self.share)
+        self.assertEqual((self.dest/'Phone/Strap-Lab-Pixel-1.2.zip').read_bytes(),
+                         inputs['Phone/Strap-Lab-Pixel-1.2.zip'])
+        self.assertNotEqual((self.dest/recover.APK).read_bytes(), b'updated')
+
+    def test_only_one_safe_installer_name_is_accepted(self):
+        for unsafe in ('Phone/../other.zip', 'Phone/Strap-Lab-Pixel-x.zip',
+                       'Phone/Strap-Lab-Pixel-1.2.zip/other', 'Vault/new.key'):
+            with self.assertRaises(ValueError):
+                recover.check_files((*recover.FILES[:-1], unsafe))
+        with self.assertRaises(ValueError):
+            recover.check_files((*recover.FILES, 'Phone/Strap-Lab-Pixel-9.9.zip'))
+        with self.assertRaises(ValueError):
+            recover.check_files(recover.FILES[1:])
+
+    def test_private_installer_requires_matching_digest(self):
+        from unittest.mock import Mock
+        drive = Mock()
+        drive._read.return_value = drive._folder.return_value = {'id': 'root'}
+        drive._list.return_value = [dict(id='apk', size='3', mimeType=drive_api.BINARY,
+                                         sha256Checksum=vault.digest(b'apk'))]
+        drive._request.return_value = (b'apk', None)
+        self.assertEqual(recover.release_apk(drive, '1.24'), b'apk')
+        drive._request.return_value = (b'bad', None)
+        with self.assertRaisesRegex(ValueError, 'download mismatch'):
+            recover.release_apk(drive, '1.24')
+        drive._list.return_value = []
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            recover.release_apk(drive, '1.24')
+
+    def test_installer_promotion_and_rollback(self):
+        from mobile import rebuild
+        phone = self.src/'Phone'
+        page = phone/'pair_page.py'
+        recover.write_new(page, b'old page')
+        before = {p.name: p.read_bytes() for p in phone.iterdir()}
+        path = self.dest/'new.apk'
+        with zipfile.ZipFile(path, 'w') as app:
+            app.writestr('res/raw/strap_ca.pem', (phone/'strap-ca.pem').read_bytes())
+            app.writestr('assets/hosts.txt', 'https://test.local:28443\n')
+            app.writestr('assets/cutoff.txt', '1700000000000')
+            app.writestr('classes.dex', 'test')
+        candidate = path.read_bytes()
+        write = rebuild.bridge.atomic
+        manifest = recover.ElementTree.parse(rebuild.build.HERE/'android/AndroidManifest.xml').getroot()
+        code = int(manifest.get('{http://schemas.android.com/apk/res/android}versionCode'))
+
+        def promote(previous, host='test.local', fail=False):
+            def save(dest, data):
+                if fail and dest == phone/'Strap-Lab.apk':
+                    raise OSError('injected failure')
+                write(dest, data)
+            label = f"versionName='{rebuild.setup_phone.VERSION}'"
+            with patch.object(rebuild, 'check_tls', return_value=host), \
+                    patch.object(rebuild, 'identity', side_effect=[('signed', code), previous]), \
+                    patch.object(rebuild.bridge, 'atomic', side_effect=save), \
+                    patch.object(subprocess, 'check_output', return_value=label):
+                recover.promote(self.src, candidate, self.dest)
+
+        for previous in (('wrong', 1), ('signed', code+1), ('signed', code)):
+            with self.assertRaisesRegex(ValueError, 'signer'):
+                promote(previous)
+        with self.assertRaisesRegex(ValueError, 'host mismatch'):
+            promote(('signed', 1), 'unrelated.local')
+        with self.assertRaisesRegex(OSError, 'injected'):
+            promote(('signed', 1), fail=True)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in phone.iterdir()})
+        promote(('signed', 1))
+        with zipfile.ZipFile(phone/rebuild.setup_phone.RELEASE) as bundle:
+            self.assertEqual(bundle.read('Strap-Lab.apk'), candidate)
+        self.assertEqual((phone/'Strap-Lab.apk').read_bytes(), candidate)
+        self.assertEqual((phone/'signing.p12').read_bytes(), before['signing.p12'])
+        saved = set((self.src/'restore-points').iterdir())
+        promote(('signed', code), fail=True)
+        self.assertEqual(saved, set((self.src/'restore-points').iterdir()))
+        (phone/rebuild.setup_phone.RELEASE).write_bytes(b'damaged')
+        promote(('signed', code))
+        with zipfile.ZipFile(phone/rebuild.setup_phone.RELEASE) as repaired:
+            self.assertEqual(repaired.read('Strap-Lab.apk'), candidate)
 
     def test_wrong_account_and_truncated_chain(self):
         self.enroll()

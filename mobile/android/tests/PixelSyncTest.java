@@ -24,7 +24,11 @@ public final class PixelSyncTest {
         reports.accept(old, both, false);
         reports.accept(old, null, false); // unchanged grant omitted
         check(reports.fields(old) == 9);
+        reports.comparison = reports.audit = reports.rests = reports.power = reports.powerDetails = true;
+        reports.nextCheck = reports.nextPower = 5000;
         check(reports.fields(current) == 0); // identity, even with an equal value
+        check(!reports.comparison && !reports.audit && !reports.rests && reports.nextCheck == 0);
+        check(!reports.power && !reports.powerDetails && reports.nextPower == 0);
         reports.accept(current, null, false);
         check(reports.fields(current) == 0);
         reports.accept(current, new JSONObject().put("uploadReport", true), false);
@@ -89,6 +93,42 @@ public final class PixelSyncTest {
         PixelSync.Reply reply = new PixelSync.Reply(req, valid, 2);
         check(!reply.usedAccepted);
         check(new PixelSync.Reply(req, new JSONObject(valid).put("usedAccepted", true).toString(), 2).usedAccepted);
+        long[][] motion = PixelSync.movementRows(new org.json.JSONArray("[[900,200,30]]"), 800000, 1500);
+        check(motion.length==1 && motion[0][2]==30);
+        for (String invalid : new String[]{"[[900,200,201]]","[[900,299,2],[900,240,1]]",
+                "[[600,180,4]]","[[1201,250,10]]","[[1500,200,40]]","[[900,119,4]]"}) {
+            try {
+                PixelSync.movementRows(new org.json.JSONArray(invalid), 800000, 1500);
+                throw new AssertionError("Invalid movement summary");
+            } catch (JSONException expected) { }
+        }
+        check(!reply.comparison && !reply.power && reply.movement == null);
+        PixelSync.Reply enhanced = new PixelSync.Reply(req, new JSONObject(valid)
+                .put("phoneCheck", 1).put("powerCheck",1).put("recoveryModel", 1)
+                .put("movement", new org.json.JSONArray()).toString(), 2);
+        check(enhanced.comparison && enhanced.audit && enhanced.power && enhanced.movement.length() == 0);
+        check(!enhanced.powerDetails && !enhanced.rests);
+        check(!new PixelSync.Reply(req, new JSONObject(valid).put("restModel",1).toString(),2).rests);
+        check(new PixelSync.Reply(req, new JSONObject(valid).put("phoneCheck",1)
+                .put("recoveryModel",1).put("restModel",1).toString(),2).rests);
+        org.json.JSONArray audit = new org.json.JSONArray("[1,null,3]");
+        org.json.JSONArray extra = new org.json.JSONArray().put(new JSONObject()
+                .put("start",1000).put("end",1600).put("restMin",8).put("kind","nap"));
+        check(PixelSync.withRests(audit, extra).toString().equals("[1,null,3,[[1000,1600,8]]]"));
+        check(audit.toString().equals("[1,null,3]"));
+        check(!new PixelSync.Reply(req,new JSONObject(valid).put("powerDetails",1).toString(),2).powerDetails);
+        check(new PixelSync.Reply(req,new JSONObject(valid).put("powerCheck",1)
+                .put("powerDetails",1).toString(),2).powerDetails);
+        org.json.JSONArray detail = new org.json.JSONArray("[23,1,0,true]");
+        PixelSync.Request report = new PixelSync.Request(source, "live", 0, 0, batch,
+                new ArrayList<>(), false, null, detail);
+        check(new JSONObject(new String(report.body, StandardCharsets.UTF_8))
+                .getJSONArray("phoneCheck").getInt(0)==23);
+        check(!new JSONObject(new String(report.body, StandardCharsets.UTF_8)).has("powerCheck"));
+        PixelSync.Request powered = new PixelSync.Request(source, "live", 0, 0, batch,
+                new ArrayList<>(), false, null, detail, new org.json.JSONArray("[28,4000,[0,0,0,0,0,0],[]]"));
+        check(new JSONObject(new String(powered.body, StandardCharsets.UTF_8))
+                .getJSONArray("powerCheck").getInt(0)==28 && powered.sentThrough==report.sentThrough);
         check(!reply.unchanged(2, 1, 20, 0, null)); // incoming observations
         JSONObject idle = new JSONObject(valid).put("rows", new org.json.JSONArray());
         PixelSync.Reply empty = new PixelSync.Reply(req, idle.toString(), 2);

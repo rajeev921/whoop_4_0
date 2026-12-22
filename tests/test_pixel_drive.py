@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import archive
 import drive_api
@@ -111,6 +111,26 @@ class PixelDriveTests(unittest.TestCase):
         body = json.dumps(dict(v=1, source=SOURCE, rows=rows)).encode()
         return SOURCE.encode() + vault.crypt(self.root, 'seal', DERIVED, gzip.compress(body)+extra)
 
+    def test_native_receipts_stop_slot_bursts_without_skipping_restore(self):
+        self.register()
+        self.drive.owner_stamp = Mock(return_value='a'*64)
+        self.assertEqual(self.refresh()['issued'], 12)
+        used = [row[0] for row in self.slots()]
+        grant = pixel_drive.offer(self.base, SOURCE, used, autonomous=True)
+        self.assertEqual((grant['ownerStamp'], grant['slots']), ('a'*64, []))
+        self.assertEqual(base64.b64decode(grant['key']), DERIVED)
+        self.assertFalse(pixel_drive.needs_reserve(self.base))
+        self.drive.bodies['d'*32+'.slp'] = self.seal_rows(self.row(1), self.row(2))
+        report = self.refresh()
+        self.assertTrue(report['independent'])
+        self.assertEqual((report['issued'], report['imported'], self.register()['ack']), (0, 2, 2))
+        self.assertEqual(self.refresh()['imported'], 0)
+        self.drive.owner_stamp.assert_called_once_with()
+        self.assertEqual(self.drive.issued, 12)
+        pixel_drive.offer(self.base, SOURCE, [], autonomous=False)
+        self.assertTrue(pixel_drive.needs_reserve(self.base))
+        self.assertEqual(self.refresh()['issued'], 12)
+
     def test_quota_only_defers_future_links_after_successful_inventory(self):
         self.register()
         limit = drive_api.DriveRateLimit('quota')
@@ -149,6 +169,52 @@ class PixelDriveTests(unittest.TestCase):
             pixel_drive.offer(self.base, SOURCE, ['x'*32])
         with self.assertRaises(ValueError):
             pixel_drive.offer(self.base, SOURCE, ['d'*32]*129)
+
+    def test_scheduling_hint_ignores_expired_and_consumed_slots(self):
+        self.assertFalse(pixel_drive.needs_reserve(self.base))
+        self.register()
+        queue = []
+        pixel_drive.refresh(self.base, self.drive, MASTER, after_checks=queue)
+        self.assertFalse(pixel_drive.needs_reserve(self.base))
+        with patch.object(pixel_drive.time, 'time', return_value=self.now+7*3600):
+            self.assertTrue(pixel_drive.needs_reserve(self.base))
+        self.slots([self.slots()[0][0]])
+        self.assertTrue(pixel_drive.needs_reserve(self.base))
+
+    def test_throttled_pass_preserves_inventory_and_defers_grant_pressure(self):
+        self.register()
+        queue = []
+        for early in (0, 1):
+            self.drive.preflights.clear()
+            counts = pixel_drive.refresh(self.base, self.drive, MASTER,
+                                         after_checks=queue, early_reserve=early)
+            self.assertEqual(len(self.slots()), early)
+            self.assertEqual(len(self.drive.preflights), early)
+            with patch.object(self.drive, 'pixel_slots', side_effect=drive_api.DriveRateLimit()):
+                queue.pop()()
+            self.assertTrue(counts['refillThrottled'])
+            self.assertFalse(counts['unavailable'])
+            self.assertEqual(counts['issued'], early)
+            self.assertEqual(len(self.slots()), early)
+
+    def test_only_defer_refills_with_a_reserve_and_preserve_every_partial_grant(self):
+        self.register()
+        queue = []
+        first = pixel_drive.refresh(self.base, self.drive, MASTER, after_checks=queue)
+        self.assertEqual((first['issued'], len(queue), len(self.slots())), (3, 1, 3))
+        queue.pop()()
+        self.assertEqual((first['issued'], queue), (12, []))
+        initial = self.slots()
+        counts = pixel_drive.refresh(self.base, self.drive, MASTER, after_checks=queue)
+        self.assertEqual((counts['issued'], self.drive.issued, len(queue)), (0, 12, 1))
+        self.assertEqual(self.slots(), initial)
+        self.assertEqual(len(self.slots([initial[0][0]])), 11)
+        with patch.object(self.drive, 'slot', side_effect=[
+                ENDPOINT + 'new', drive_api.DriveRateLimit('rate')]):
+            queue.pop()()
+        self.assertEqual((counts['issued'], len(self.slots())), (1, 12))
+        self.assertTrue(counts['refillThrottled'])
+        self.assertFalse(counts['unavailable'])
 
     def test_grants_bounded_and_endpoint_checked(self):
         self.register()

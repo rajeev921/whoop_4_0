@@ -296,7 +296,41 @@ public final class HistoryReaderTest {
         check(d.frames(corrupt).isEmpty() && d.faults()>0);
     }
 
+    private static void counters() {
+        RecorderStats stats = new RecorderStats(0);
+        HistoryReader h = new HistoryReader(ACCESS, stats);
+        begin(h,100,100,0);
+        check(h.paused() && h.retryDelay()==300_000);
+        h = new HistoryReader(ACCESS, stats);
+        begin(h,100,101,0);
+        batch(h,20,102,600);
+        check(h.paused() && h.retryDelay()==60_000 && h.takeBatch()==null && h.poll(2,700)==null);
+        h = new HistoryReader(ACCESS, stats);
+        begin(h,100,0);
+        batch(h,9,101,600);
+        check(!h.paused() && h.takeBatch()==null && h.poll(2,700)==null);
+        h.failed(RecorderStats.Count.SESSION_TIMEOUT);
+        h = new HistoryReader(ACCESS, stats);
+        begin(h,100,0);
+        h.checkTimeout(20_000);
+        h.failed(); // a later interrupt must not double count a timed-out attempt
+        h = new HistoryReader(ACCESS, stats);
+        begin(h,100,0);
+        batch(h,10,101,600);
+        check(!h.verified(h.takeBatch(),false,700) && h.poll(2,900)==null);
+        RecorderStats.Sample result = stats.sample(21_000);
+        check(result.get(RecorderStats.Count.HISTORY)==5);
+        check(result.get(RecorderStats.Count.CAUGHT_UP)==1);
+        check(result.get(RecorderStats.Count.HEAD_EXCEEDED)==1);
+        check(result.get(RecorderStats.Count.REPLAY)==1);
+        check(result.get(RecorderStats.Count.SESSION_TIMEOUT)==1);
+        check(result.get(RecorderStats.Count.PHASE_TIMEOUT)==1);
+        check(result.get(RecorderStats.Count.INTERRUPTED)==0);
+        check(result.get(RecorderStats.Count.UNVERIFIED)==1);
+    }
+
     public static void main(String[] args) {
+        counters();
         verifiedOnly();
         phaseBudgets();
         pulseEvidence();

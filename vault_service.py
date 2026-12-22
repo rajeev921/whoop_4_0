@@ -21,10 +21,39 @@ def status(root, **values):
     staging.replace(root/'status.json')
 
 
+def _phone(base, drive, key, after_checks=None, *, early_reserve=None):
+    try:
+        import pixel_drive
+        if early_reserve is None:
+            return pixel_drive.refresh(base, drive, key, after_checks=after_checks)
+        return pixel_drive.refresh(base, drive, key, after_checks=after_checks,
+                                   early_reserve=early_reserve)
+    except Exception as exc:
+        return type(exc).__name__
+
+
+def _phone_first(root, depleted=False):
+    """Give an interrupted phone inventory the first requests next window.
+
+    The status file only affects ordering. It cannot grant a receipt.
+    """
+    try:
+        last = json.loads((root/'status.json').read_bytes())
+        phone = last.get('phone')
+        if last.get('phoneFirst') and not last.get('ok'):
+            return False  # Alternate under persistent quota pressure.
+        return bool(depleted or last.get('phase') == 'phone' or
+                    isinstance(phone, dict) and
+                    (phone.get('unavailable') or phone.get('deferred')))
+    except (OSError, ValueError, AttributeError):
+        return depleted
+
+
 def run(base, action='sync', destination=None):
     root = base/'Vault'
     vault.check(not root.is_symlink() and (root.stat().st_mode & 0o077) == 0)
-    with (root/'job.lock').open('a') as lock, drive_api.background_session(root) as drive:
+    with (root/'job.lock').open('a') as lock, \
+            drive_api.background_session(root, scheduled=action == 'sync') as drive:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         key = vault.recovery_key(root)
         if action in ('verify','restore'):
@@ -33,38 +62,94 @@ def run(base, action='sync', destination=None):
                 return vault.verify(base, drive, key)
             return vault.restore(base, drive, key, destination)
         vault.check(action == 'sync')
-        status(root, ok=False, pending=True)
+
+        def publish(**values):
+            status(root, phoneFirst=first, quotaWaits=getattr(drive, 'quota_waits', 0),
+                   quotaSeconds=round(getattr(drive, 'quota_seconds', 0)), **values)
+
+        import pixel_drive
+        depleted = pixel_drive.needs_reserve(base)
+        first = _phone_first(root, depleted)
+        # Leave capacity for both inventories and restore checks when Drive
+        # is limiting requests. This bounds work, never the verification.
+        try:
+            prior = json.loads((root/'status.json').read_text())
+            pressure = bool(prior.get('quotaWaits') or prior.get('error') == 'DriveRateLimit'
+                            or (isinstance(prior.get('phone'), dict)
+                                and prior['phone'].get('refillThrottled')))
+        except (OSError, ValueError, AttributeError):
+            pressure = False
+        publish(ok=False, pending=True, phase='binding')
         try:
             drive.check()
-            stats = vault.cycle(base, drive, key, reclaim=False)
         except Exception as exc:
-            status(root, ok=False, error=type(exc).__name__)
+            publish(ok=False, error=type(exc).__name__)
+            raise
+        after_checks = []
+
+        def reconcile():
+            publish(ok=False, pending=True, phase='phone')
+            # A grant POST can spend the entire wait budget even when both
+            # archives can be read. Under pressure reserve one link only on
+            # the phone's turn. The rest always follow the restore checks.
+            limited = pressure or getattr(drive, 'quota_waits', 0)
+            return _phone(base, drive, key, after_checks,
+                          early_reserve=int(first) if limited else None)
+
+        # A quota-exhausted transport cannot do more work. On the next
+        # independent run import first so the Mac snapshot covers those rows.
+        phone = reconcile() if first else None
+        publish(ok=False, pending=True, phase='mac')
+        # A second PUT can exhaust the entire job budget after a successful
+        # first readback. Finish both inventories before attempting more on
+        # the next pass. Normal capacity returns after a clean window.
+        pressure = pressure or bool(getattr(drive, 'quota_waits', 0))
+        max_new = 1 if pressure else 2 if depleted else 8
+        try:
+            stats = vault.cycle(base, drive, key, reclaim=False, max_new=max_new)
+        except Exception as exc:
+            # Preserve the phone result even if the Mac readback failed.
+            # Never repeat an inventory or publish a cleanup receipt here.
+            failed = dict(ok=False, error=type(exc).__name__, cleanup=dict(paused=True))
+            if first:
+                failed['phone'] = phone
+            elif isinstance(exc, drive_api.DriveError):
+                failed['phone'] = _phone(base, drive, key)
+            publish(**failed)
             raise
         # Mac uploads and local sync can proceed independently. Publish
         # permission to prune only after the phone archive is reconciled too.
         checked = int(time.time())
-        try:
-            import pixel_drive
-            stats['phone'] = pixel_drive.refresh(base, drive, key)
-        except Exception as exc:
-            stats['phone'] = type(exc).__name__
+        stats['phone'] = phone if first else reconcile()
         stats['checked'] = checked
         phone = stats['phone']
         ready = isinstance(phone, dict) and not any(
             phone.get(field) for field in ('invalid', 'deferred', 'unavailable'))
         if ready:
+            publish(ok=False, pending=True, phase='cleanup')
+            limited = max_new < 8 or bool(getattr(drive, 'quota_waits', 0))
             try:
-                result = vault.cleanup(base, drive, key)
+                # When both clients have their own upload queue, leave the
+                # throttled pass capacity for newly arriving phone readbacks.
+                segments = 1 if phone.get('independent') else 2
+                result = (vault.cleanup(base, drive, key, max_segments=segments) if limited
+                          else vault.cleanup(base, drive, key))
             except Exception as exc:
-                status(root, ok=False, error=type(exc).__name__, **stats)
+                publish(ok=False, error=type(exc).__name__, **stats)
                 raise
             for name in ('raw', 'summarized', 'auxiliary'):
                 stats[name] = result[name]
             stats['cleanup'] = result
         else:
             stats['cleanup'] = dict(paused=True)
-        stats['ok'] = ready
-        status(root, **stats)
+        # No provisioning burst before the last required archive read.
+        # Defer optional rate-limited grants to the next scheduled pass.
+        if after_checks:
+            drive.finish_checks()
+            for refill in after_checks:
+                refill()
+        stats['ok'] = ready and not phone.get('unavailable')
+        publish(**stats)
         return stats
 
 

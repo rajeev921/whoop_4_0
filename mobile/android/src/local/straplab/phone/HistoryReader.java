@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.zip.CRC32;
+import local.straplab.phone.RecorderStats.Count;
 
 /** One authenticated, post-ownership history session. No commands are exposed
  * to the UI or the network. A write failure always starts a fresh range read. */
@@ -113,9 +114,16 @@ final class HistoryReader {
     private boolean handedOff;
     private String message = "History · checking strap clock";
     private long retryDelay;
+    private final RecorderStats stats;
 
     HistoryReader(Grant grant) {
+        this(grant, new RecorderStats(0));
+    }
+
+    HistoryReader(Grant grant, RecorderStats stats) {
         this.grant = grant;
+        this.stats = stats;
+        stats.count(Count.HISTORY);
     }
 
     String status() { return message; }
@@ -127,7 +135,8 @@ final class HistoryReader {
         return PulseDecoder.u32(b,i);
     }
 
-    private void pause(String why, long delay) {
+    private void pause(Count reason, String why, long delay) {
+        if (!paused()) stats.count(reason);
         phase = Phase.PAUSED;
         message = "History · " + why;
         retryDelay = delay;
@@ -137,12 +146,14 @@ final class HistoryReader {
         deadline = 0;
     }
 
-    void failed() { pause("interrupted · checking again",30_000); }
+    void failed() { failed(Count.INTERRUPTED); }
+    void failed(Count reason) { pause(reason,"interrupted · checking again",30_000); }
 
-    private void invalid() { pause("unverified batch · retained on strap",60_000); }
+    private void invalid() { invalid(Count.OTHER_INVALID); }
+    private void invalid(Count reason) { pause(reason,"unverified batch · retained on strap",60_000); }
 
     void checkTimeout(long now) {
-        if (deadline != 0 && now > deadline) failed();
+        if (deadline != 0 && now > deadline) failed(Count.PHASE_TIMEOUT);
     }
 
     // Give each bounded step its own budget. A slow transfer must not
@@ -215,9 +226,9 @@ final class HistoryReader {
             int position = (int)u32(b,22);
             if (u32(b,26) != grant.wrap || u32(b,30) != CAPACITY || head >= CAPACITY
                     || position > head || (cursor != 0 ? position != cursor : !grant.accepts(position))) {
-                pause("range changed · sync with Mac",30_000);
+                pause(Count.RANGE_CHANGED,"range changed · sync with Mac",30_000);
             } else if (position == head) {
-                pause("caught up",300_000);
+                pause(Count.CAUGHT_UP,"caught up",300_000);
             } else {
                 cursor = position;
                 checkedHead = head;
@@ -232,7 +243,7 @@ final class HistoryReader {
         if (paused() || raw[4] == 40 || raw[4] == 43) return;
         int type = raw[4] & 255;
         if (phase == Phase.START && type == 49 && raw[6] == 3) {
-            pause("end of transfer · checking again later",300_000);
+            pause(Count.END_TRANSFER,"end of transfer · checking again later",300_000);
             return;
         }
         if (phase == Phase.START && type == 49 && raw[6] == 1 && raw.length == 48) {
@@ -286,7 +297,11 @@ final class HistoryReader {
         if (items.isEmpty() || stop <= cursor || stop > checkedHead || stop >= CAPACITY || u32(end,21) != grant.wrap
                 || pages > 14 || samples > pages * 10
                 || (events == 0 && samples <= 50 && pages > 5)
-                || (events > 0 && pages > items.size())) { invalid(); return; }
+                || (events > 0 && pages > items.size())) {
+            invalid(!items.isEmpty() && stop > cursor && stop > checkedHead ?
+                    Count.HEAD_EXCEEDED : Count.OTHER_INVALID);
+            return;
+        }
         long[] last = {-1,-1};
         for (Item item : items) {
             if (item.raw[4] != 47) continue;
@@ -301,6 +316,7 @@ final class HistoryReader {
         if (replay != null || samples > 50 || samples != pages * 10) {
             byte[] signature = digest(end);
             if (replayStart != cursor || !Arrays.equals(replay,signature)) {
+                stats.count(Count.REPLAY);
                 boolean first = replay == null;
                 replay = signature;
                 replayStart = cursor;
@@ -329,7 +345,7 @@ final class HistoryReader {
         checkTimeout(now);
         if (phase != Phase.SAVE || pending != saved || !handedOff) return false;
         if (!ok) {
-            pause("phone copy unverified · retained on strap",60_000);
+            pause(Count.UNVERIFIED,"phone copy unverified · retained on strap",60_000);
             return false;
         }
         enter(Phase.RECEIPT,now);

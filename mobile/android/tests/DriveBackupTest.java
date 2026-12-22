@@ -83,12 +83,39 @@ public final class DriveBackupTest {
         check(DriveBackup.classify(429, "") == DriveBackup.Reason.RATE);
         check(DriveBackup.retryAfter("Thu, 1 Jan 1970 00:01:50 GMT", 10) == 100);
         check(DriveBackup.retryAfter("bad", 10) == 0);
-        check(DriveBackup.delay(DriveBackup.Reason.RATE, 0) == 30);
-        check(DriveBackup.delay(DriveBackup.Reason.RATE, 1) == 60);
+        check(DriveBackup.delay(DriveBackup.Reason.RATE, 0) == 60);
+        check(DriveBackup.delay(DriveBackup.Reason.RATE, 1) == 120);
+        check(DriveBackup.delay(DriveBackup.Reason.RATE, 2) == 240);
+        check(DriveBackup.delay(DriveBackup.Reason.RATE, 3) == 480);
+        check(DriveBackup.delay(DriveBackup.Reason.CONNECTION, 0) == 30);
+        check(DriveBackup.remainingHold(1200, 1000) == 200);
+        check(DriveBackup.remainingHold(1200, 1200) == 0);
+        check(DriveBackup.remainingHold(1200, 1300) == 0);
+        check(DriveBackup.remainingHold(86401, 1) == 86400);
+        check(DriveBackup.remainingHold(Long.MAX_VALUE, 1) == 0);
         check(DriveBackup.delay(DriveBackup.Reason.RATE, 50) == 900);
         check(DriveBackup.delay(DriveBackup.Reason.ACCESS, 0) == 3600);
         DriveBackup.Retry retry = new DriveBackup.Retry();
         ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
+        ScheduledThreadPoolExecutor backlog = new ScheduledThreadPoolExecutor(1);
+        try {
+            DriveBackup.Retry pace = new DriveBackup.Retry();
+            int[] uploads = {0};
+            long start = System.currentTimeMillis()/1000;
+            pace.continueBacklog(backlog, () -> uploads[0]++);
+            pace.continueBacklog(backlog, () -> uploads[0]++);
+            check(!pace.newGrant() && pace.at >= start+60 && backlog.getQueue().size()==1);
+            backlog.getQueue().peek().run();
+            check(uploads[0]==1 && pace.at==0);
+            for (DriveBackup.Reason reason : DriveBackup.Reason.values()) {
+                DriveBackup.Retry manual=new DriveBackup.Retry();
+                manual.schedule(backlog,60,()->uploads[0]++,reason);
+                boolean local=reason==DriveBackup.Reason.LOCAL || reason==DriveBackup.Reason.TASKER;
+                check(manual.retryLocal()==local && (manual.at==0)==local);
+            }
+            for (Runnable scheduled : backlog.getQueue()) scheduled.run();
+            check(uploads[0]==1+DriveBackup.Reason.values().length-2);
+        } finally { backlog.shutdownNow(); }
         try {
             int[] calls = {0};
             retry.schedule(worker, 60, () -> calls[0]++);
@@ -98,6 +125,21 @@ public final class DriveBackupTest {
             Runnable timer = worker.getQueue().iterator().next();
             timer.run();
             check(retry.at == 0 && calls[0] == 1);
+            retry.schedule(worker, 30, () -> calls[0]++, DriveBackup.Reason.EXPIRED);
+            Runnable stale = worker.getQueue().peek();
+            check(retry.newGrant() && retry.at == 0);
+            retry.schedule(worker, 300, () -> calls[0]++, DriveBackup.Reason.RATE);
+            check(!retry.newGrant());
+            stale.run();
+            check(retry.at > 0 && calls[0] == 1);
+            DriveBackup.Retry resumed = new DriveBackup.Retry();
+            long now = System.currentTimeMillis() / 1000;
+            long remaining = DriveBackup.remainingHold(retry.at, now + 90);
+            check(remaining >= 208 && remaining <= 210);
+            resumed.schedule(worker, remaining, () -> calls[0]++, DriveBackup.Reason.RATE);
+            check(!resumed.newGrant());
+            resumed.schedule(worker, 1, () -> calls[0]++);
+            check(resumed.at >= now + 208 && calls[0] == 1);
         } finally { worker.shutdownNow(); }
     }
 

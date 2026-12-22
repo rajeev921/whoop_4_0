@@ -306,6 +306,140 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(saved['phone'], {'issued':12})
         self.assertEqual(monitor.backup_summary(self.db)['verification'], 'Verified')
 
+    def test_mac_throttle_still_renews_phone_only_after_binding_check(self):
+        limited = vault_service.drive_api.DriveRateLimit
+        for bound in (False, True):
+            def check_binding():
+                if not bound:
+                    raise limited()
+            self.drive.check = check_binding
+            with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                    patch.object(vault, 'cycle', side_effect=limited()), \
+                    patch('pixel_drive.refresh', return_value={'issued': 4}) as phone, \
+                    patch.object(vault, 'cleanup') as cleanup:
+                with self.assertRaises(limited):
+                    vault_service.run(self.base)
+            self.assertEqual(phone.call_count, int(bound))
+            cleanup.assert_not_called()
+            saved = json.loads((self.base/'Vault/status.json').read_text())
+            self.assertFalse(saved['ok'])
+            if bound:
+                self.assertEqual(saved['phone']['issued'], 4)
+                self.assertTrue(saved['cleanup']['paused'])
+
+    def test_scheduled_pass_checks_both_inventories_before_optional_refill(self):
+        events = []
+        self.drive.check = lambda: events.append('binding')
+        self.drive.finish_checks = lambda: events.append('finish')
+
+        def verify_phone(base, drive, key, *, after_checks):
+            events.append('phone')
+            after_checks.append(lambda: events.append('refill'))
+            return dict(invalid=0, deferred=0, unavailable=False)
+
+        def reclaim(base, drive, key):
+            events.append('cleanup')
+            return dict(raw=0, summarized=0, auxiliary=0)
+
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.refresh', side_effect=verify_phone), \
+                patch.object(vault, 'cleanup', side_effect=reclaim):
+            result = vault_service.run(self.base)
+        self.assertTrue(result['ok'])
+        self.assertEqual(events, ['binding', 'phone', 'cleanup', 'finish', 'refill'])
+
+    def test_empty_reserve_precedes_bounded_mac_catchup(self):
+        self.drive.check = lambda: None
+        events = []
+        def reserve(*args, **kwargs):
+            events.append('phone')
+            return dict(invalid=0, deferred=0, unavailable=False)
+        def backlog(*args, **kwargs):
+            events.append(('mac', kwargs['max_new']))
+            self.assertFalse(kwargs['reclaim'])
+            return dict(through=1)
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.needs_reserve', return_value=True), \
+                patch('pixel_drive.refresh', side_effect=reserve), \
+                patch.object(vault, 'cycle', side_effect=backlog), \
+                patch.object(vault, 'cleanup', return_value=dict(raw=0,summarized=0,auxiliary=0)) as cleanup:
+            result = vault_service.run(self.base)
+            self.assertTrue(result['ok'])
+            self.assertEqual(events, ['phone', ('mac', 2)])
+            self.assertEqual(cleanup.call_args.kwargs['max_segments'], 2)
+
+    def test_throttled_worker_completes_verification_then_restores_capacity(self):
+        root = self.base/'Vault'
+        self.drive.check = lambda: None
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.needs_reserve', return_value=False), \
+                patch('pixel_drive.refresh', return_value=dict(invalid=0, deferred=0)), \
+                patch.object(vault, 'cycle', side_effect=lambda *a, **k: dict(through=7)) as cycle, \
+                patch.object(vault, 'cleanup', return_value=dict(raw=0, summarized=0, auxiliary=0)) as cleanup:
+            for prior in (dict(error='DriveRateLimit'), dict(quotaWaits=1),
+                          dict(phone=dict(refillThrottled=True))):
+                vault_service.status(root, **prior)
+                self.assertTrue(vault_service.run(self.base)['ok'])
+                self.assertEqual(cycle.call_args.kwargs, dict(max_new=1, reclaim=False))
+                self.assertEqual(cleanup.call_args.kwargs, dict(max_segments=2))
+                self.assertTrue(vault_service.run(self.base)['ok'])
+                self.assertEqual(cycle.call_args.kwargs['max_new'], 8)
+                self.assertEqual(cleanup.call_args.kwargs, {})
+
+    def test_independent_coverage_under_pressure_reserves_budget_for_phone_readbacks(self):
+        self.drive.check = lambda: None
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.refresh', return_value=dict(independent=True)), \
+                patch.object(vault, 'cycle', return_value=dict(through=7)) as cycle, \
+                patch.object(vault, 'cleanup', return_value=dict(raw=0, summarized=0, auxiliary=0)) as cleanup:
+            vault_service.status(self.base/'Vault', quotaWaits=2)
+            self.assertTrue(vault_service.run(self.base)['ok'])
+            self.assertEqual(cycle.call_args.kwargs['max_new'], 1)
+            self.assertEqual(cleanup.call_args.kwargs, dict(max_segments=1))
+            self.assertTrue(vault_service.run(self.base)['ok'])
+            self.assertEqual(cleanup.call_args.kwargs, {})
+
+    def test_throttled_job_rotates_early_grants_without_skipping_phone_inventory(self):
+        self.drive.check = lambda: None
+        root = self.base/'Vault'
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.needs_reserve', return_value=True), \
+                patch('pixel_drive.refresh', return_value=dict(invalid=0, deferred=0)) as phone, \
+                patch.object(vault, 'cycle', return_value=dict(through=7)), \
+                patch.object(vault, 'cleanup', return_value=dict(raw=0, summarized=0, auxiliary=0)):
+            for previous, expected in ((True, 0), (False, 1)):
+                vault_service.status(root, ok=False, error='DriveRateLimit', phoneFirst=previous)
+                self.assertTrue(vault_service.run(self.base)['ok'])
+                self.assertEqual(phone.call_args.kwargs['early_reserve'], expected)
+            self.assertEqual(phone.call_count, 2)
+
+    def test_interrupted_phone_inventory_gets_next_turn_without_starving_mac(self):
+        events = []
+        self.drive.check = lambda: None
+        err = vault_service.drive_api.DriveRateLimit('rate')
+
+        def verify_phone(*args, **kwargs):
+            events.append('phone')
+            return dict(unavailable=True)
+
+        def limited(*args, **kwargs):
+            events.append('mac')
+            raise err
+
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.refresh', side_effect=verify_phone), \
+                patch.object(vault, 'cycle', side_effect=limited), \
+                patch.object(vault, 'cleanup') as cleanup:
+            for expected in [('mac', 'phone'), ('phone', 'mac'), ('mac', 'phone')]:
+                events.clear()
+                with self.assertRaises(type(err)):
+                    vault_service.run(self.base)
+                self.assertEqual(tuple(events), expected)
+                saved = json.loads((self.base/'Vault/status.json').read_text())
+                self.assertTrue(saved['cleanup']['paused'])
+                self.assertFalse(saved['ok'])
+            cleanup.assert_not_called()
+
     def test_bad_phone_archive_holds_both_cleanup_permissions(self):
         self.drive.check = lambda: None
         for field in ('invalid', 'unavailable', 'deferred'):
@@ -322,7 +456,7 @@ class VaultTests(unittest.TestCase):
         self.drive.check = lambda: None
         self.assertEqual(self.db.execute("SELECT count(*) FROM packets WHERE length(raw)>0").fetchone()[0], 5)
 
-        def vanish_during_phone_refresh(base, drive, key):
+        def vanish_during_phone_refresh(base, drive, key, *, after_checks=None):
             self.drive.items.clear()
             return {'issued': 12}
 

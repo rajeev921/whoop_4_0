@@ -113,6 +113,15 @@ class HistoryScheduleTests(unittest.TestCase):
         self.save_plan()
         self.activate()
 
+    def test_precise_charge_takes_priority_over_newer_standard_report(self):
+        self.add(60, 'vendor-battery', vendor_battery=22)
+        self.add(5, 'battery', battery=100)
+        self.assertFalse(sync._history_available(self.db, self.now))
+        self.now += 130
+        self.assertTrue(sync._history_available(self.db, self.now))
+        self.add(3, 'event', strap_charge=25)
+        self.assertFalse(sync._history_available(self.db, self.now))
+
     def test_phone_history_skips_maintenance_but_does_not_suppress_live_fallback(self):
         self.add(8 * 3600)
         self.assertEqual(self.beat(phone_history=True), 'wait')

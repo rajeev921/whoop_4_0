@@ -344,6 +344,38 @@ class Coach(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_paired_score_wins_everywhere_without_altering_staging(self):
+        from contextlib import closing
+        now = coach.stamp(date(2026,12,10), '15:00')
+        row = dict(date='2026-12-10', start=now-30000, end=now-9000, restMin=300,
+                   recovery=55, eligible=True, provisional=False, baselineNights=5,
+                   nextBaselineNights=6, inputs=[0,0,0,1,0,0,0,60])
+        check = dict(received=now, asOf=now, days=[row], scores={})
+        with tempfile.TemporaryDirectory() as folder:
+            store = archive.Archive(Path(folder)/'db', 'demo')
+            self.addCleanup(store.close)
+            with closing(archive.readonly(store.path)) as db:
+                original = coach.summary(db,now)
+                with patch.object(coach,'_paired_nights',return_value=check):
+                    s = coach.summary(db,now)
+                    self.assertNotIn('pixelCheck',s)
+                    self.assertEqual(coach.summary(db,now,dashboard=True)['pixelCheck']['days'],[row])
+                    self.assertEqual(s['today']['sleep'], original['today']['sleep'])
+                    self.assertEqual(s['today']['recoveryDrivers']['rest']['delta'],60)
+                    self.assertEqual(s['today']['recoveryPriorNights'],5)
+                    self.assertEqual(s['today']['recoveryNextNights'],6)
+                    self.assertIn('55/100',s['insights']['cards'][0]['value'])
+                    for view in (s['today'],s['days'][-1],s['longDays'][-1]):
+                        self.assertEqual((view['recovery'],view['recoverySource']),(55,'Pixel'))
+                    self.assertEqual(s['trend'][-1][1],55)
+                    row.update(recovery=0, inputs=[-3,3,3,-3,-30,20,6,-220])
+                    self.assertEqual(coach.summary(db,now)['today']['recovery'],0)
+                    row.update(recovery=None,eligible=False,inputs=[],restMin=120)
+                    corrected=coach.summary(db,now)
+                    self.assertIsNone(corrected['trend'][-1][1])
+                    self.assertIn('120 of 180',corrected['today']['recoveryReason'])
+                self.assertEqual(coach.summary(db,now),original)
+
     def test_summary(self):
         with tempfile.TemporaryDirectory() as folder:
             store = archive.Archive(Path(folder)/'db', 'demo')

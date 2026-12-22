@@ -92,6 +92,9 @@
 !/drive_api.py
 !/vault_service.py
 !/BACKUPS.md
+!/AUTOMATE.md
+!/tests/test_automate.py
+!/tests/test_tasker.py
 !/pixel_drive.py
 !/tests/test_drive_api.py
 !/tests/test_retained_view.py
@@ -124,6 +127,8 @@
 *.pass
 *.p12
 *.apk
+StrapLab*.prf.xml
+*.flo
 *.zip
 *.log
 *.jsonl

@@ -59,9 +59,11 @@ public final class RecorderService extends Service implements StrapReader.Listen
     };
     private MacClient client;
     private PixelStore store;
+    private PhonePower power;
     private StrapReader reader;
     private NotificationManager notices;
-    private String mode, label;
+    private volatile String mode;
+    private String label;
     private Runnable confirm;
     private boolean stopping, retryPending, blocked, bluetoothOff, watchingAdapter, reclaimAfterClose;
     private int backoff = 5;
@@ -161,6 +163,8 @@ public final class RecorderService extends Service implements StrapReader.Listen
         client = MacClient.shared(this);
         watchAdapter();
         bluetoothOff = !adapterEnabled();
+        power = new PhonePower(getApplicationContext(), store.phoneDrain);
+        power.start(!bluetoothOff);
         main.postDelayed(checkStorage,5000);
         requestLease();
         // Android may redeliver the same active recording after process loss.
@@ -253,6 +257,7 @@ public final class RecorderService extends Service implements StrapReader.Listen
 
     private void storageHealth() {
         if (stopping || running != this) return;
+        store.stats.count(RecorderStats.Count.STORAGE_CHECKS);
         checkAvailability();
         main.postDelayed(checkStorage,5000);
     }
@@ -264,6 +269,7 @@ public final class RecorderService extends Service implements StrapReader.Listen
             return;
         }
         boolean failed = !store.canRecordPulse(), off = !adapterEnabled();
+        power.check(!off);
         if (failed == blocked && off == bluetoothOff) return;
         boolean alreadyPaused = paused();
         blocked = failed;
@@ -321,6 +327,7 @@ public final class RecorderService extends Service implements StrapReader.Listen
     private void disable() {
         if (stopping) return;
         stopping = true;
+        if (power != null) power.stop();
         main.removeCallbacks(retry);
         confirm = null;
         if (reader == null) stopSelf();
@@ -364,6 +371,11 @@ public final class RecorderService extends Service implements StrapReader.Listen
         if (ui != null) ui.pulse(bpm,intervals,millis);
     }
 
+    @Override public boolean wantsPulse() {
+        // Read from the BLE looper. Always deliver transitions into live mode.
+        return !"live".equals(mode) || viewer.get() != null;
+    }
+
     @Override public boolean wantsBursts() {
         Viewer ui = viewer.get();
         return ui != null && ui.wantsBursts();
@@ -385,6 +397,7 @@ public final class RecorderService extends Service implements StrapReader.Listen
 
     @Override public void onDestroy() {
         main.removeCallbacksAndMessages(null);
+        if (power != null) power.stop();
         if (watchingAdapter) {
             watchingAdapter = false;
             unregisterReceiver(adapterChanged);

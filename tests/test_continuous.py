@@ -186,6 +186,41 @@ class Continuous(unittest.TestCase):
             self.assertEqual(self.s['raw'], 'Receiving')
         self.assertEqual(r.missing_burst(156, 100), 'motion')
 
+    def test_already_streaming_never_claims_or_stops_high_rate(self):
+        class Paired(Client):
+            async def start_notify(self, ch, fn):
+                await super().start_notify(ch, fn)
+                if ch.uuid == p.DATA:
+                    fn(ch, sim.burst(0))
+                    fn(ch, sim.burst(1, True))
+                    await asyncio.sleep(.01)
+        client = Paired()
+        self.accelerated(client)
+        self.assertEqual(client.commands, [])
+        self.assertTrue(self.r.receiving_bursts(c.time.monotonic()))
+        self.assertFalse(self.r.receiving_bursts(c.time.monotonic()+5))
+        self.assertFalse(self.r.stop_pending)
+        # A new session with no incoming bursts must still request them.
+        following = Client()
+        self.accelerated(following)
+        self.assertEqual(following.commands, [(63,1),(63,0)])
+
+    def test_raw_hold_survives_reload_without_changing_deadline(self):
+        with patch.object(c.time, 'time', return_value=1000) as wall:
+            self.r.defer_raw()
+            self.r.defer_raw()
+            wall.return_value = 1200
+            resumed = c.Recorder(self.store, PIN, {}, raw=True)
+            self.assertAlmostEqual(resumed.raw_resume-c.time.monotonic(),1600,delta=1)
+            self.assertEqual(resumed.raw_failures,2)
+            wall.return_value = 2801
+            self.assertEqual(c.Recorder(self.store, PIN, {}, raw=True).raw_resume,0)
+            self.r.hold_path.write_text('broken')
+            self.r.mark(63,True)
+            guarded = c.Recorder(self.store, PIN, {}, raw=True)
+            self.assertAlmostEqual(guarded.raw_resume-c.time.monotonic(),900,delta=1)
+            self.assertEqual(guarded.stop_pending,{63})
+
     def test_reject(self):
         a=Client('reject')
         self.accelerated(a)

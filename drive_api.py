@@ -5,6 +5,7 @@ redirects, modify existing objects, or log bearer tokens or upload URLs.
 """
 import configparser
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import hashlib
 import http.client
 import json
@@ -17,9 +18,12 @@ import tempfile
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-RCLONE = '/opt/homebrew/bin/rclone'
+_LOCAL_RCLONE = Path.home() / 'Library' / 'Application Support' / 'Strap Lab' / 'host-tools' / 'rclone'
+RCLONE = str(_LOCAL_RCLONE) if _LOCAL_RCLONE.is_file() else '/opt/homebrew/bin/rclone'
 HOST = 'www.googleapis.com'
 ROOT_NAME = 'Strap Lab Encrypted Archive'
+# Created by Android under drive.file. It cannot traverse the Mac's private tree.
+PHONE_ROOT = 'Strap Lab Pixel Backups'
 FOLDER = 'application/vnd.google-apps.folder'
 BINARY = 'application/octet-stream'
 FIELDS = ('id,name,parents,mimeType,ownedByMe,shared,trashed,webViewLink,'
@@ -34,6 +38,28 @@ class DriveError(OSError):
 
 class DriveRateLimit(DriveError):
     """Request quota exhausted after backoff."""
+
+
+class _UploadLimited(DriveRateLimit):
+    """A rejected resumable PUT needs a new session after backoff."""
+
+    def __init__(self, after):
+        super().__init__('Drive upload rate limited')
+        self.after = after
+
+
+def _retry_seconds(header):
+    if not isinstance(header, str) or len(header) > 64:
+        return 0
+    if re.fullmatch(r'[0-9]{1,10}', header):
+        return min(86400, int(header))
+    try:
+        date = parsedate_to_datetime(header)
+        if date.tzinfo is not None:
+            return min(86400, max(0, int(date.timestamp()) - int(time.time())))
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return 0
 
 
 def _rclone(*args):
@@ -109,10 +135,12 @@ def _session(url):
 
 
 @contextmanager
-def background_session(root):
+def background_session(root, *, scheduled=True):
     """Share a transport for consecutive GETs on a single vault worker."""
     drive = Drive(root)
     drive._reuse_reads = True
+    # One budget for the entire job, including phone reconciliation and cleanup.
+    drive._quota_left = 360 if scheduled else None
     try:
         yield drive
     finally:
@@ -132,10 +160,41 @@ class Drive:
         self._started = 0
         self._folders = None
         self._listed = {}
+        self._my_drive = None
+        self._native = {}
         self._idle = None
         self._reuse_reads = False
+        self._quota_left = None
+        self._paused = False
+        self.quota_waits = 0
+        self.quota_seconds = 0
+
+    def finish_checks(self):
+        """Only speculative grant creation remains in this scheduled job."""
+        self._quota_left = 0
+
+    def _quota_wait(self, attempt, after, *, exhausted=False):
+        # A burst of near-immediate retries also spends the project's quota.
+        delay = max(after, min(120, 60 * 2**attempt)) + 15 * random.random()
+        if self._quota_left is not None:
+            if exhausted or delay > self._quota_left:
+                self._paused = True
+                if after > 0:
+                    # Preserve long server holds across the next launchd job.
+                    with tempfile.NamedTemporaryFile(mode='w', dir=self.root, delete=False) as out:
+                        out.write(str(int(time.time()) + after + 1))
+                    os.replace(out.name, self.root / 'drive-retry-at')
+                raise DriveRateLimit('Drive quota wait deferred')
+            self._quota_left -= delay
+        elif exhausted or after > 120:
+            raise DriveRateLimit('Drive requested a longer hold')
+        self.quota_waits += 1
+        self.quota_seconds += delay
+        time.sleep(delay)
 
     def _request(self, method, path, body=None, *, auth=True, headers=None):
+        if self._paused:
+            raise DriveRateLimit('Drive quota wait deferred')
         headers = dict(headers or {})
         if isinstance(body, dict):
             body = json.dumps(body).encode()
@@ -183,20 +242,18 @@ class Drive:
                 self._bearer = None
                 refreshed = True
                 continue
-            if attempt < 5 and _throttled(status, raw):
-                # Spread quota retries across a full minute. A longer
-                # server hold is left to the next scheduled archive job.
-                delay = (2 if status in (403, 429) else 1) * 2**attempt
-                if isinstance(retry_after, str) and re.fullmatch(r'[0-9]{1,9}', retry_after):
-                    delay = max(delay, int(retry_after))
+            if status in (403, 429) and _throttled(status, raw):
+                after = _retry_seconds(retry_after)
+                if method == 'PUT' and path.startswith(UPLOAD + '?'):
+                    raise _UploadLimited(after)
+                self._quota_wait(attempt, after, exhausted=attempt >= 5)
+                continue
+            if attempt < 5 and 500 <= status <= 599:
+                delay = max(2**attempt, _retry_seconds(retry_after))
                 if delay > 120:
-                    if status not in (403, 429):
-                        raise DriveError('Drive service temporarily unavailable')
-                    raise DriveRateLimit('Drive requested a longer hold')
+                    raise DriveError('Drive service temporarily unavailable')
                 time.sleep(delay + random.random())
                 continue
-            if status in (403, 429) and _throttled(status, raw):
-                raise DriveRateLimit('Drive request rate limited')
             raise DriveError(f'Drive request failed (HTTP {status})')
         raise DriveError('Drive retry budget exhausted')
 
@@ -266,6 +323,7 @@ class Drive:
 
     def _resolve(self, create):
         parent = _safe_id(self._read(FILES + '/root', fields='id').get('id'))
+        self._my_drive = parent
         root = self._folder(parent, ROOT_NAME, create)
         return {'Root': root, **{k: self._folder(root['id'], k, create)
                                  for k in ('Mac', 'Pixel')}}
@@ -295,6 +353,15 @@ class Drive:
     def check(self):
         self._folders = None
         self._listed.clear()
+        self._native.clear()
+        self._my_drive = None
+        if self._quota_left is not None:
+            retry = self.root / 'drive-retry-at'
+            if retry.is_file() and not retry.is_symlink() and retry.stat().st_size <= 12:
+                stamp = retry.read_bytes()
+                remaining = int(stamp) - time.time() if stamp.isdigit() else 0
+                if 0 < remaining <= 86401:
+                    raise DriveRateLimit('Drive requested a longer hold')
         if self.path.is_symlink() or self.path.stat().st_mode & 0o077:
             raise DriveError('Invalid private Drive binding')
         saved = _json(self.path.read_bytes())
@@ -312,12 +379,38 @@ class Drive:
             self.check()
         return self._folders[folder]['id']
 
+    def owner_stamp(self):
+        """One-time pairing fingerprint. Never expose the OAuth grant."""
+        if self._folders is None:
+            self.check()
+        owner = self._read('/drive/v3/about', fields='user(permissionId)').get('user')
+        identifier = _safe_id(owner.get('permissionId') if isinstance(owner, dict) else None)
+        return hashlib.sha256(b'straplab-owner-v1:' + identifier.encode('ascii')).hexdigest()
+
     def files(self, folder):
         parent = self._parent(folder)
         self._listed.pop(parent, None)
         entries = self._list(parent)
         self._listed[parent] = {item['name']: (item['id'], item.get('sha256Checksum'))
                                 for item in entries}
+        if folder == 'Pixel' and self._my_drive:
+            # A single combined inventory is also consumed by disaster recovery.
+            # Never resolve a duplicate name to whichever folder was listed last.
+            self._native.clear()
+            roots = self._list(self._my_drive, PHONE_ROOT)
+            if roots:
+                root = roots[0]
+                if len(roots) != 1 or root.get('mimeType') != FOLDER:
+                    raise DriveError('Ambiguous independent backup folder')
+                extra = self._list(root['id'])
+                if any(obj['name'] in self._listed[parent] for obj in extra):
+                    raise DriveError('Duplicate phone archive name')
+                self._listed[root['id']] = {}
+                for obj in extra:
+                    name = obj['name']
+                    self._native[name] = root['id']
+                    self._listed[root['id']][name] = (obj['id'], obj.get('sha256Checksum'))
+                entries.extend(extra)
         return entries
 
     def slot(self, folder, name):
@@ -354,12 +447,22 @@ class Drive:
 
     def put(self, folder, name, data):
         parent = self._parent(folder)
-        existing = self._list(parent, _safe_name(name))
-        if existing:
-            self._verify(existing[0], name, data)
-            return
-        path = _session(self._start_slot(parent, name))
-        result = self._request('PUT', path, data, auth=False, headers={'Content-Type': BINARY})[0]
+        # Recheck the immutable name after a rejected session. Never replay a
+        # write on an ambiguous transport failure. A later inventory resolves it.
+        for attempt in range(4):
+            existing = self._list(parent, _safe_name(name))
+            if existing:
+                self._verify(existing[0], name, data)
+                return
+            path = _session(self._start_slot(parent, name))
+            try:
+                result = self._request('PUT', path, data, auth=False,
+                                       headers={'Content-Type': BINARY})[0]
+                break
+            except _UploadLimited as exc:
+                self._quota_wait(attempt, exc.after, exhausted=attempt == 3)
+        else:
+            raise DriveRateLimit('Drive upload retries exhausted')
         item = _json(result)
         self._validate(item, parent)
         self._verify(item, name, data)
@@ -369,6 +472,8 @@ class Drive:
 
     def get(self, folder, name):
         parent = self._parent(folder)
+        if folder == 'Pixel':
+            parent = self._native.get(name, parent)
         known = self._listed.get(parent, {}).get(_safe_name(name))
         if known is None:
             return self._download(parent, name)

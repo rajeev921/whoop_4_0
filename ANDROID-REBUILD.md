@@ -6,11 +6,19 @@ Keep the app, its data and the original signing identity. Follow [Mac recovery](
 
 On the same private Wi-Fi, open Strap Lab. The Mac discovers the phone by a name derived from the CA and initiates the connection. The app checks the original certified name on that socket. DHCP changes or a different Mac computer name do not require a new certificate. Leave the recovered `hosts.txt` unchanged. The Mac helper currently checks `en0` for the local subnet. If discovery fails, verify that interface and see [Pixel troubleshooting](ANDROID.md).
 
-Use **Pair Mac** or **Pair Mac again** only if the app enrollment is missing or rejected. With the Mac helper installed, open `Pair Android.command` on the Mac and enter the temporary code on the phone. Keep the screen private. This replaces the previous enrollment. Tap **Record** if recording is off, confirm your own strap when prompted and check that the Mac reports Pixel primary.
+Use **Pair Mac** for a missing enrollment. If the Mac lost its credentials, open the time menu, then **Mac connection → Troubleshoot → Replace pairing**. With the Mac helper installed, open `Pair Android.command` on the Mac and enter the temporary code on the phone. Keep the screen private. This replaces the previous enrollment. Tap **Record** if recording is off, confirm your own strap when prompted and check that the Mac reports Pixel primary.
 
 ## If the app must be reinstalled or updated
 
-The restored `Phone/Strap-Lab.apk` is the quickest installer if the original certificate remains valid. If the code needs rebuilding, use a Mac with Python 3.11 or newer, a JDK with `java`, `javac` and `keytool` on PATH, and OpenSSL 3. Run the following in the repository root, with the original private files restored under `~/Library/Application Support/Strap Lab`.
+The original recovery package may predate the installed app. Keep the existing app and its recordings. With the original identity restored and a valid certificate, use the matching source release to retrieve its signed APK from the original account's private **Strap Lab Installers** folder.
+
+```sh
+python3 -B recover.py installer
+```
+
+The command verifies the Drive folder, file digest, APK signature, package, release, trust anchor, host and collection boundary before backing up and replacing the Mac installer, pairing page helper and ZIP. It rejects a downgrade or different bytes at the same build number. If the private release is unavailable, rebuild locally. Both commands accept `--base PATH` for a separate offline restore and `--archives PATH` for the pinned SDK ZIPs described below.
+
+For a rebuild, use a Mac with Python 3.11 or newer, JDK 21, Gradle 8.14.3 and OpenSSL 3 on PATH. The isolated unsigned build uses Android Gradle Plugin 8.11.1 from Google Maven and Maven Central. For a fully offline build, first cache these dependencies and set `STRAP_GRADLE_OFFLINE=1` in addition to supplying both SDK archives. Signing still happens separately. Independent phone backups use a private [Automate flow or Tasker profile](BACKUPS.md#independent-pixel-backup) for the enrolled account. Run the following in the repository root with the original private files restored under `~/Library/Application Support/Strap Lab`.
 
 ```sh
 python3 -B mobile/rebuild.py --output "$HOME/Strap-Lab-rebuild"
@@ -18,7 +26,7 @@ python3 -B mobile/rebuild.py --output "$HOME/Strap-Lab-rebuild"
 
 The output directory must be new and outside the installation and source checkout. Use `--base PATH` for a separate offline restore directory containing `collection-start` and `Phone/`. The builder verifies the original APK, the signing certificate, package name, version floor, TLS key and certificate, trust anchor and collection cutoff. It does not update the Mac services or overwrite the old installer. Preserve `signing.p12` and `signing.pass` privately.
 
-Transfer only the signed `Strap-Lab.apk` or its `Strap-Lab-Pixel-1.16.zip` bundle to the Pixel. If using the ZIP, extract it in Files. Open the APK and choose **Update** for the existing app. Keep Android security checks enabled. If Android refuses an update, keep the installed app intact and check the package signer and version. A different signing key cannot update the existing installation. See [Android app signing](https://developer.android.com/studio/publish/app-signing) and [apksigner verification](https://developer.android.com/tools/apksigner).
+Transfer only the signed `Strap-Lab.apk` or its matching versioned ZIP to the Pixel. If using the ZIP, extract it in Files. Open the APK and choose **Update** for the existing app. Keep Android security checks enabled. If Android refuses an update, keep the installed app intact and check the package signer and version. A different signing key cannot update the existing installation. See [Android app signing](https://developer.android.com/studio/publish/app-signing) and [apksigner verification](https://developer.android.com/tools/apksigner).
 
 ## Trusted Android tooling
 

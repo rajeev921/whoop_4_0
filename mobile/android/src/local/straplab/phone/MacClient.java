@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.AtomicFile;
 
 import org.json.JSONException;
@@ -111,19 +112,34 @@ final class MacClient {
         String requestMode = mode;
         running = true;
         syncWorker.execute(() -> {
-            PixelStore store = PixelStore.get(context);
+            PixelStore store = null;
             try {
+                store = PixelStore.get(context);
                 PixelSync.Request batch = store.request(requestMode, reports, link);
                 boolean uploaded = batch.sentThrough > batch.previousAck;
                 String body = link.sync(credential(), batch.body);
                 PixelSync.Reply reply = store.accept(batch, body);
+                store.stats.synced(SystemClock.elapsedRealtime(), link.syncUploaded, link.syncDownloaded);
                 reports.accept(link, reply.drive, reply.usedAccepted);
+                reports.comparison = reply.comparison;
+                reports.power = reply.power;
+                reports.powerDetails = reply.powerDetails;
+                reports.audit = reply.audit;
+                reports.rests = reply.rests;
+                if (reply.movement != null) store.motionSummary(reply.movement, reply.since);
                 main.post(() -> complete(ticket, reply, uploaded));
             } catch (IOException | JSONException | RuntimeException error) {
-                // The Mac closes rejected SYNC sessions, unlike REPORT/PIN retries.
-                if (error instanceof IOException) current.discard(link);
-                store.syncError(error);
-                main.post(() -> complete(ticket, null, false));
+                try {
+                    if (store != null) {
+                        store.stats.count(RecorderStats.Count.SYNC_ERRORS);
+                        store.syncError(error);
+                    }
+                    // The Mac closes rejected SYNC sessions, unlike REPORT/PIN retries.
+                    if (error instanceof IOException) current.discard(link);
+                } finally {
+                    // Even a failed store open must release the running latch.
+                    main.post(() -> complete(ticket, null, false));
+                }
             }
         });
     }

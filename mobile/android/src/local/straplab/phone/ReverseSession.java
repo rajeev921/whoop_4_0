@@ -1,6 +1,7 @@
 package local.straplab.phone;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
@@ -27,6 +28,8 @@ public final class ReverseSession implements Closeable {
     private final OutputStream output;
     private static volatile boolean gzipReportSupported = true;
     private static volatile boolean gzipSyncSupported = true;
+    // Read by the single sync worker only. Concurrent REPORT calls never touch these.
+    int syncUploaded, syncDownloaded;
 
     public static final class Rejected extends IOException {
         private static final long serialVersionUID = 1L;
@@ -37,7 +40,9 @@ public final class ReverseSession implements Closeable {
     private ReverseSession(SSLSocket socket) throws IOException {
         this.socket = socket;
         input = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-        output = socket.getOutputStream();
+        // Avoid a separate tiny TLS write for the SYNC header. Each request
+        // still flushes before reading its response, including REPORT and PIN.
+        output = new BufferedOutputStream(socket.getOutputStream(), 16 * 1024);
     }
 
     public static ReverseSession connect(Socket accepted, SSLSocketFactory factory, String hostname)
@@ -91,13 +96,13 @@ public final class ReverseSession implements Closeable {
         // the connection on REPORTZ or 300 before it can process the PIN.
         int legacySpan = span == 300 ? 3600 : span;
         if (pin != null) {
-            String enrolled = request("REPORT " + key + " " + legacySpan + " " + pin + "\n", null, false);
+            String enrolled = fetchReport(key, legacySpan, pin, false);
             if (span == legacySpan || !gzipReportSupported) return enrolled;
             // A 5-minute selection needs one more request, now without a PIN.
         }
         if (gzipReportSupported) {
             try {
-                return request("REPORTZ " + key + " " + span + " -\n", null, true);
+                return fetchReport(key, span, null, true);
             } catch (Rejected denied) {
                 if (denied.code != 400) throw denied;
                 gzipReportSupported = false;
@@ -105,7 +110,28 @@ public final class ReverseSession implements Closeable {
                 throw new IOException("Peer does not support REPORTZ; retrying uncompressed");
             }
         }
-        return request("REPORT " + key + " " + legacySpan + " -\n", null, false);
+        return fetchReport(key, legacySpan, null, false);
+    }
+
+    // The Mac can still be building its first report. Each attempt releases
+    // the request lock before waiting so the recorder can exchange frames.
+    // A retry authenticates only with the key, never a spent pairing code.
+    private String fetchReport(String key, int span, String pin, boolean zipped) throws IOException {
+        String prefix = (zipped ? "REPORTZ " : "REPORT ") + key + " " + span + " ";
+        long start = System.nanoTime();
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return request(prefix + (attempt == 0 && pin != null ? pin : "-") + "\n", null, zipped);
+            } catch (Rejected denied) {
+                if (denied.code != 503 || System.nanoTime()-start >= 75_000_000_000L) throw denied;
+                try {
+                    Thread.sleep(Math.min(2000, 500 + attempt*250));
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Report interrupted", stopped);
+                }
+            }
+        }
     }
 
     public String sync(String key, byte[] payload) throws IOException {
@@ -135,7 +161,9 @@ public final class ReverseSession implements Closeable {
         try {
             output.write(line.getBytes(StandardCharsets.US_ASCII));
             if (payload != null) output.write(payload);
-            return response(zipped);
+            String result = response(zipped, payload != null);
+            if (payload != null) syncUploaded = payload.length;
+            return result;
         } catch (Rejected denied) {
             throw denied;
         } catch (IOException lost) {
@@ -144,7 +172,7 @@ public final class ReverseSession implements Closeable {
         }
     }
 
-    private String response(boolean zipped) throws IOException {
+    private String response(boolean zipped, boolean sync) throws IOException {
         output.flush();
         StringBuilder head = new StringBuilder(11);
         while (true) {
@@ -165,6 +193,7 @@ public final class ReverseSession implements Closeable {
         if (length > LIMIT) throw new IOException("Report too large");
         byte[] body = new byte[length];
         input.readFully(body);
+        if (sync) syncDownloaded = body.length;
         if (zipped) body = gunzip(body);
         return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString();
     }

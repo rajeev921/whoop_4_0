@@ -41,7 +41,7 @@ APP_FILES = """
     ble_recorder.py ownership.py history4.py evidence.py sleep_worker.py collector.py
     patterns.py patterns.html insights.js protocol.py logbook.py phone.py pocket.html
     exchange.py dashboard.html PROJECT-GOAL.md coach.py coach.html coach.js staging.py
-    stages.json alarm4.py channels.html NOTICE.md
+    stages.json alarm4.py channels.html NOTICE.md mobile/power_report.py
 """.split()
 PHONE_FILES = 'bridge.py discover.py outbound.py pair_page.py setup_phone.py'.split()
 
@@ -75,7 +75,8 @@ def verify_software(base):
         subprocess.run([base/'runtime/bin/python', '-I', '-B', '-c',
                         'import sys; sys.path[:0]=sys.argv[1:]; '
                         'from bleak import BleakClient, BleakScanner; '
-                        'import station, bridge, outbound, discover, vault_service, pixel_drive',
+                        'import station, bridge, outbound, discover, vault_service, pixel_drive; '
+                        'from mobile import power_report',
                         base/APP, base/'Phone'], check=True, env=env)
         subprocess.run([base/'sleep-runtime/bin/python3', '-I', '-B', '-c',
                         'import sleepecg; sleepecg.load_classifier("wrn-gru-mesa", "SleepECG")'],
@@ -93,7 +94,7 @@ def prepare(base):
     base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base.parent, prefix='.strap-build-') as tmp:
         stage = Path(tmp)
-        for folder in (APP, 'Vault', 'Phone'):
+        for folder in (APP, APP+'/mobile', 'Vault', 'Phone'):
             (stage/folder).mkdir(mode=0o700)
         for src, dst in files(stage):
             shutil.copyfile(src, dst)

@@ -43,7 +43,7 @@ def page():
     css = (HERE / 'shell.css').read_text(encoding='utf-8')
     js = (HERE / 'shell.js').read_text(encoding='utf-8')
     views = ('let data;const portableData=true;\n' + ''.join(
-        monitor[k] for k in ('format', 'metrics', 'inventoryJS', 'draw', 'console')))
+        monitor[k] for k in ('format', 'metrics', 'inventoryJS', 'draw', 'console', 'drain')))
     head = '<!doctype html>\n' + monitor['head'] + '<title>Strap Lab</title>' + monitor['layout']
     logo = monitor['logo']
     pulse = '<article>' + monitor['pulse'] + '</article>'
@@ -94,13 +94,21 @@ HEALTH = """
    <div class="numbers" id="nightNumbers"></div>
    <p id="nightContext"></p>
   </div>
+  <details id="baselineReview" hidden>
+   <summary id="baselineLabel"></summary>
+   <p class="explain">The Pixel compares today with the previous seven wake dates. A reference needs a confirmed end, three recorded hours of rest, resting pulse and at least three HRV and breathing windows each.</p>
+   <div id="baselineList"></div>
+  </details>
   <div id="pixelRest" hidden>
-   <h2>Rest on this phone</h2>
-   <p class="explain">Last 7 days · Estimated from pulse and motion. Times use the day the rest ended.</p>
+   <h2>Pixel quiet rest</h2>
+   <p class="explain">Last 7 days by wake date. Totals include separate rests and exclude interruptions. Only the main rest informs recovery. Quiet wakefulness can resemble sleep.</p>
    <div id="pixelRestList"></div>
   </div>
  </section>
- <section id="pixelBrief" class="box pixel-brief" hidden aria-label="Daily insight"></section>
+ <details id="pixelBrief" class="box pixel-brief" hidden>
+  <summary id="briefTitle">Reading times</summary>
+  <p id="briefSource"></p><p id="briefValues"></p>
+ </details>
  <section id="hubEmpty" class="box hub-empty" hidden aria-live="polite"></section>
  <div id="pixelCards" hidden>
   <section id="direct" class="box" hidden aria-label="Heart rate on this phone">
@@ -128,11 +136,13 @@ HEALTH = """
   </section>
   <section id="pixelTimeline" class="box" hidden aria-label="Phone history and activity">
    <div id="pixelActivity"></div><div id="phoneHistory"></div>
+   <small id="chartRefresh" hidden></small>
   </section>
  </div>
  <p id="healthSummary" hidden></p>
  <section id="phoneTrends" class="box" hidden>
   <h2>Daily trends</h2>
+  <p class="explain" id="pixelWeek" hidden></p>
   <p class="explain" id="trendSource" hidden></p>
   <div id="localLens" class="day-lens"></div>
   <div id="phoneJump">
@@ -162,26 +172,51 @@ SENSOR = """
     <div><span>Optical</span><b id="opticalRate">—</b><small id="opticalUnit">per channel</small></div>
    </div>
    <p id="rateSource" hidden></p>
+   <p id="radioNotice" hidden></p>
+   <p id="sensorWindow" hidden></p>
+   <p id="chargeHold" hidden>Charge the strap above 25% to start motion, optical and history capture. Pulse can continue.</p>
   </div>
   <div id="pixelSignals" hidden aria-label="Recent Bluetooth signals">
    <span id="pulseSignal"></span><span id="motionSignal"></span><span id="opticalSignal"></span>
   </div>
  </section>
  <p id="recorderStatus" role="status"></p>
+ <section id="directBursts" class="box" hidden>
+  <div class="row"><h2>Raw signals</h2><span class="direct-pill">Live · Pixel</span></div>
+  <div hidden><div class="row"><small id="liveMotionLabel">Motion</small><button type="button" id="liveAxis" aria-label="Cycle live motion axis"></button></div><div class="mini-trace" id="directImu"></div></div>
+  <div hidden><div class="row"><small id="liveOpticalLabel">Optical signal</small><button type="button" id="liveLane" aria-label="Cycle live optical channel"></button></div><div class="mini-trace" id="directLight"></div></div>
+ </section>
+ <section id="pixelPower" class="box" hidden>
+  <div class="row"><h2>Pixel battery</h2><span class="pill" id="powerState"></span></div>
+  <div id="powerResult" hidden>
+   <small id="powerWindow"></small>
+   <div class="powerReading"><b id="powerRate"></b><span id="powerCounter"></span></div>
+   <div id="powerLevels"></div>
+   <small id="powerQuality"></small>
+  </div>
+  <p id="powerHint"></p>
+  <details id="powerHistory" hidden>
+   <summary>View and combine locked intervals</summary>
+   <small>Select readings to combine their measured time. Gaps between intervals are left out.</small>
+   <div id="powerRows" class="drainList"></div>
+  </details>
+  <small>Whole phone, including other apps. Measured locally while recording is enabled, Bluetooth is on and the phone is locked and unplugged.</small>
+  <details id="recorderStats" hidden>
+   <summary>Recorder diagnostics</summary>
+   <select id="statsRange" aria-label="Recorder diagnostics interval"></select>
+   <div id="statsRows"></div>
+   <small>Priority shows requests accepted by Android. Your paired Mac can receive locked battery summaries and retry counts when enabled. No Mac sync means no successful exchange during the lock. Other apps also affect battery use.</small>
+  </details>
+ </section>
  <section class="box" id="syncPanel">
   <div class="row"><h2>Sync &amp; storage</h2><span class="pill" id="phoneLink" role="status">Offline</span></div>
   <p id="phoneMessage" role="status">Waiting for the Mac</p>
   <section id="syncCards" hidden></section>
   <p id="pixelSummary" hidden></p>
   <div id="phoneDates" hidden><div id="phoneSynced"></div><div id="phoneLast"></div></div>
-  <p class="note" id="pairHint">Pairing is optional. Connect both devices to the same trusted Wi-Fi and tap Pair Mac. The last report stays available offline.</p>
+  <p class="note" id="pairHint" hidden></p>
  </section>
  <section id="sensorNight" class="box" hidden></section>
- <section id="directBursts" class="box" hidden>
-  <div class="row"><h2>Raw signals</h2><span class="direct-pill">Live · Pixel</span></div>
-  <div hidden><div class="row"><small id="liveMotionLabel">Motion</small><button type="button" id="liveAxis" aria-label="Cycle live motion axis"></button></div><div class="mini-trace" id="directImu"></div></div>
-  <div hidden><div class="row"><small id="liveOpticalLabel">Optical signal</small><button type="button" id="liveLane" aria-label="Cycle live optical channel"></button></div><div class="mini-trace" id="directLight"></div></div>
- </section>
 """
 
 SENSOR_ARCHIVE = """
@@ -211,8 +246,8 @@ PRIVACY = """
  <p><b>Strap history</b> can download automatically in Allow controls mode, even away from the Mac. This requires an enrolled strap, supported firmware and a recording start time synced from the Mac. The phone verifies each saved batch before acknowledging it. This may free the strap’s copy. History can fill gaps in pulse readings. It cannot restore missed high-rate waveforms.</p>
  <p>Green dots show recent phone signals. Live pulse expires after 6 seconds, waveforms after 10 seconds and battery after 3 minutes. Opening Sensor starts the live waveform preview. Recording continues on either tab. Health shows the last available pulse with its source and age. Readings 30 seconds or older are marked stale. The Raw pairs chart counts complete matching motion and optical frames by second.</p>
  <p>RR is the interval between beats. Five-minute HRV uses filtered RMSSD from at least 60 adjacent beat pairs. If a current estimate is unavailable, the phone can show the last qualifying HRV or quiet stress window from the past 24 hours with its original time.</p>
- <p>Pixel activity and cardio include the current partial window. Overnight estimates use completed five-minute windows in the phone time zone. Quiet rest is the longest observed overnight stretch of low pulse, with motion checks when available. It can include awake time. Recovery needs at least three hours of observed rest, HRV, breathing and resting pulse, plus three earlier qualifying nights. Stress needs quiet periods with movement data. The Mac report has a separate sleep model and can give different results.</p>
+ <p>Pixel activity and cardio include the current partial window. The phone checks completed five-minute windows across the whole day for lower pulse and quieter movement. After an apparent wake, it looks for up to 30 minutes of follow-up evidence before confirming a separate rest. Quiet rest can include awake time. Recovery needs at least three hours of main rest, HRV, breathing and resting pulse, plus three earlier qualifying nights. Stress needs quiet periods with movement data. The Mac report estimates stages separately and can give different results.</p>
  <p>Readings and saved reports use private app storage. Pairing enables automatic two-way sync over trusted Wi-Fi, including raw phone readings. <b>Sync Mac</b> refreshes the Mac report. Phone recording and strap history run independently.</p>
- <p>Optional encrypted Google Drive backups require a configured Mac. Uploads can use mobile data. The Mac verifies the archive before cleanup. Without verified backups, recordings can fill local storage. Mac HTML reports and CSV exports are unencrypted. Keep them private.</p>
+ <p>For independent backup, enroll once with the paired Mac and authorize the private Automate flow or Tasker profile. Select the same helper under <b>Drive backup</b> in the time menu. While recording, Strap Lab schedules hourly checks. The Pixel can upload and download encrypted recordings over mobile data. It compares the downloaded originals again before removing raw frames older than 24 hours. Without verification the phone keeps its recordings and can run out of space. Mac HTML reports and CSV exports are unencrypted. Keep them private.</p>
 </details>
 """

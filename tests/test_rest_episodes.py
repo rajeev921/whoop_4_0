@@ -33,6 +33,96 @@ def detect(rows, entry=None, prefs=None):
 
 
 class RestEpisodes(unittest.TestCase):
+    def test_partial_pulse_bridge_needs_quiet_measured_flanks_and_wake(self):
+        def replay(mode):
+            rows = []
+            for r in recording((-2, 8)):
+                t = r['t']
+                if mode == 'truncated' and t >= at(8):
+                    break
+                if t >= at(6):
+                    r.update(movement=None, movementSeconds=0)
+                if at(7) <= t < at(7)+600:
+                    continue
+                if t in (at(7)-300, at(7)+600):
+                    n = 175 if t < at(7) else 100
+                    if mode == 'silent':
+                        continue
+                    if mode == 'thin':
+                        n = 90
+                    if mode == 'active':
+                        r.update(movement=80, movementSeconds=100, movingFraction=.8)
+                    if mode == 'gyro':
+                        r.update(gyroActiveFraction=.65)
+                    if mode == 'elevated':
+                        r.update(hr=82)
+                    r.update(seconds=n, samples=r['samples'][:n//5])
+                rows.append(r)
+            return detect(rows)
+
+        observed = replay('quiet')
+        self.assertEqual((observed['start'], observed['end']), (at(-2), at(8)))
+        self.assertLessEqual(observed['covered'], 590)
+        self.assertEqual(observed['confidence'], 'limited')
+        for mode in ('truncated', 'silent', 'thin', 'active', 'gyro', 'elevated'):
+            with self.subTest(mode=mode):
+                self.assertTrue(replay(mode)['planned'])
+
+    def test_wake_bump_dip_and_pulse_handoff(self):
+        for values, expected, motion in [
+                ([66, 64, 65, 64, 65, 64], 6, False),
+                ([72, 65, 75, 78], 5.5, False),
+                ([72, 65, 65], 5.75, False),
+                ([66], 5.5+1/12, True)]:
+            rows = recording((-2, 5.5))
+            for r in rows:
+                i = (r['t'] - at(5.5)) // 300
+                if i < 0:
+                    continue
+                if not motion or i < len(values):
+                    r.update(movement=None, movementSeconds=0)
+                if i < len(values):
+                    r.update(hr=values[i], samples=[(s, values[i]) for s, _ in r['samples']])
+            with self.subTest(values=values):
+                self.assertEqual(detect(rows)['end'], at(expected))
+
+    def test_settling_drop_needs_joint_onset_and_low_initial_pulse(self):
+        for joint, drop in [(True, True), (False, True), (True, False)]:
+            rows = recording((-2, 6))
+            for r in rows:
+                if r['t'] < at(-2) and not joint:
+                    r.update(movement=None, movementSeconds=0)
+                if at(-2) <= r['t'] < at(-1):
+                    pulse = 65 if drop and r['t'] < at(-2)+600 else 71
+                    r.update(hr=pulse, movingFraction=.01,
+                             samples=[(s, pulse) for s, _ in r['samples']])
+            with self.subTest(joint=joint, drop=drop):
+                self.assertEqual(detect(rows)['start'], at(-2 if joint and drop else -1))
+
+    def test_turn_after_break_does_not_split_long_rest_or_chain_decoy(self):
+        rows = recording((-2, 0), (.25, .75), (5/6, 2+5/6))
+        night = detect(rows)
+        self.assertEqual((night['start'], night['end']), (at(-2), at(2+5/6)))
+        by = {r['t']: r for r in rows}
+        by[at(-2)+300] = dict(by[at(-2)], hr=63, movement=None)
+        self.assertFalse(coach._can_merge([by[at(-2)]],
+                         [by[at(-2)+i*300] for i in range(2, 7)], by, 15))
+
+    def test_motion_conflicts_stay_local_and_do_not_create_wake_flicker(self):
+        samples = [(t, 62) for t in range(0, 3600, 5)]
+        movement = [(t, 50., .65, 25, 16., .4) for t in (600, 900, 930)]
+        def labels(motion):
+            with patch.object(staging, 'predict_proba', return_value=[.001, .009, .01, .98]):
+                return {t: k for a, b, k in staging.classify(0, 3600, samples, motion)
+                        for t in range(a, b, 30)}
+        still, active = labels([]), labels(movement)
+        self.assertEqual(still[600], 'REM')
+        self.assertNotIn(600, active)
+        self.assertEqual([active[t] for t in (900, 930)], ['Awake', 'Awake'])
+        self.assertTrue(all(active.get(t) == v for t, v in still.items() if t not in (600, 900, 930)))
+        self.assertFalse(staging.has_heavy_motion([(0, 80., .7, 4)]))
+        self.assertTrue(staging.has_heavy_motion([(0, None, None, 0, 20., .6)]))
+
     def test_motion_loss_with_an_isolated_pulse_spike_and_four_hour_limit(self):
         for lost in (2, 5.5):
             rows = recording((-2, 6))
@@ -111,6 +201,11 @@ class RestEpisodes(unittest.TestCase):
                          [('nap', at(7), at(8.5)), ('nap', at(14), at(16))])
         self.assertTrue(all(at(-3) <= a < b <= at(5) for a, b, _ in night['stages']))
         self.assertEqual(night['stages'], detect(rows)['stages'])
+        self.assertEqual(night['totalAsleep'], night['asleep'] +
+                         sum(e['asleep'] for e in night['episodes']))
+        for e in night['episodes']:
+            self.assertTrue(e['complete'])
+            self.assertTrue(all(e['start'] <= a < b <= e['end'] for a, b, _ in e['stages']))
         manual = detect(rows, entry={'bed': '21:15', 'wake': '05:05'})
         self.assertEqual(manual['source'], 'logged')
         self.assertEqual(manual['episodes'], night['episodes'])
@@ -122,11 +217,41 @@ class RestEpisodes(unittest.TestCase):
         split = detect(recording((-3, 1), (2, 6)))
         self.assertFalse(split['complete'])
         self.assertEqual(len(split['episodes']), 2)
+        self.assertEqual(split['totalAsleep'], sum(e['asleep'] for e in split['episodes']))
+        self.assertIsNone(split['totalPerformance'])
+
+    def test_return_to_sleep_counts_only_scored_epochs_and_recomputes(self):
+        rows = recording((-1, 4), (10, 11))
+        main = detect(recording((-1, 4)))
+        for row in rows:
+            if at(10) <= row['t'] < at(11):
+                row['samples'] = []
+        sparse = detect(rows)
+        self.assertEqual(sparse['totalAsleep'], main['asleep'])
+        self.assertIsNone(sparse['episodes'][0]['asleep'])
+        for row in rows:
+            if at(10) <= row['t'] < at(11):
+                row['samples'] = [(row['t'] + i, 60) for i in range(0, 300, 5)]
+        updated = detect(rows)
+        for k in ('stages', 'performance', 'asleep', 'start', 'end'):
+            self.assertEqual(updated[k], main[k])
+        extra = updated['episodes'][0]
+        self.assertGreater(extra['covered'], 48)
+        credited = sum((b - a) / 60 for a, b, label in extra['stages'] if label != 'Awake')
+        self.assertEqual(updated['totalAsleep'], main['asleep'] + credited)
+        self.assertEqual(updated['totalPerformance'], round(100 * updated['totalAsleep'] / 480))
+        logged = detect(rows, entry={'bed': '09:30', 'wake': '11:30'})
+        self.assertFalse(any(x['start'] < logged['end'] and x['end'] > logged['start']
+                             for x in logged['episodes']))
 
     def test_no_plan_scoring_even_with_full_pulse_and_no_night(self):
         for rows in (recording(), recording((8, 9.5)), recording((-8, 25))):
-            with patch.object(coach, '_stages', side_effect=AssertionError('Plan staged')):
+            with patch.object(coach, '_stages', wraps=coach._stages) as classify:
                 night = detect(rows)
+            # Only the independently observed nap may be classified. Never
+            # classify the alarm plan, even when it has full signal coverage.
+            self.assertEqual([call.args[:2] for call in classify.call_args_list],
+                             [(at(8), at(9.5))] if night['episodes'] else [])
             self.assertFalse(night['complete'])
             self.assertIsNone(night['performance'])
             self.assertEqual(night['stages'], [])

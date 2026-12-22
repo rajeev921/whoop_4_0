@@ -78,6 +78,10 @@ def verify_report_views(page, report):
                      '#phoneLast', '#phoneSynced', '#phoneMessage'):
         assert page.locator(selector).is_visible(), selector
     assert page.locator('#sensorPanel .signal-strip:visible').count() >= 1
+    coverage = page.locator('#sensorNight').inner_text()
+    assert 'Sensor coverage · Mac report' in coverage
+    assert 'seconds with matching motion and optical packets' in coverage
+    assert '% paired' not in coverage
     assert not page.locator('#night').is_visible()
     assert not page.locator('#scopeTitle').is_visible()
     assert not page.locator('[data-key="hr"]').is_visible()
@@ -103,6 +107,57 @@ def verify_report_views(page, report):
     switch(page, 'Health')
     assert page.locator('svg[aria-label="Beat intervals over time"]').is_visible()
     page.locator('#tabs [data-key="hr"]').click()
+
+
+def verify_live_sensor_window(page):
+    """Observe a pause and resume with the report link offline and no preview callbacks."""
+    assert page.evaluate('strapViewAck(true)') == 1
+    switch(page, 'Sensor')
+    assert page.evaluate('strapViewAck(true)') == 2
+    assert page.evaluate('strapViewAck(false)') == 0
+    assert page.evaluate("""() => {
+        const now = Date.now();
+        Date.now = () => now;
+        strapDirect(true,true);
+        strapStatus('Waiting for Mac report',false,true);
+        return strapSensors({at:now,code:8,waitMs:747000,motion:12,optical:11,pairs:11,
+            motionAge:109000,opticalAge:110000});
+    }""")
+    assert 'Mac paired' in page.locator('#pairHint').inner_text()
+    assert '12:27' in page.locator('#radioNotice').inner_text()
+    assert '11 matching sets' in page.locator('#sensorWindow').inner_text()
+    assert page.locator('#motionRate').inner_text() == '12'
+    assert page.locator('#motionUnit').inner_text() == 'packets · 2 min'
+    assert page.locator('#directBursts').is_hidden()
+    assert not page.evaluate("""() => strapSensors({at:Date.now(),code:8,waitMs:747000,
+        motion:12,optical:11,pairs:13,motionAge:109000,opticalAge:110000})""")
+    page.evaluate("""() => {
+        const now = Date.now();
+        Date.now=()=>now+3000;
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    assert '12:24' in page.locator('#radioNotice').inner_text()
+    assert page.evaluate("""() => strapBurst({kind:'motion',t:Date.now()/1000,wave:{ax:[0,1]}})""")
+    assert page.locator('#radioNotice').is_hidden()
+    assert page.locator('#motionUnit').inner_text() == 'samples · X'
+    assert page.locator('#opticalUnit').inner_text() == 'packets · 2 min'
+    assert page.evaluate("""() => strapSensors({at:Date.now(),code:8,waitMs:45000,
+        motion:1,optical:0,pairs:0,motionAge:0,opticalAge:-1})""")
+    assert page.locator('#directBursts').is_hidden()
+    assert '0:45' in page.locator('#radioNotice').inner_text()
+    assert 'none yet' in page.locator('#sensorWindow').inner_text()
+    page.evaluate("""() => {
+        const now=Date.now();
+        Date.now=()=>now+18000;
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    assert page.locator('#sensorWindow').is_hidden()
+    assert page.locator('#motionRate').inner_text() == '—'
+    page.evaluate("""() => {
+        strapDirect(false,false);
+        Date.now=()=>performance.timeOrigin+performance.now();
+    }""")
+    switch(page, 'Health')
 
 
 def verify_burst_cards(page):
@@ -186,6 +241,12 @@ def verify_phone_history(page):
     assert '2h ago' in page.locator('#directNote').inner_text()
     assert 'Phone history · 24h' in page.locator('#localPulseChart').inner_text()
     assert page.locator('#localPulseChart circle').count() == 1
+    assert page.evaluate("strapSummaryFailure('temporary', 'temporary')")
+    assert page.locator('#localPulseChart').is_visible()
+    assert 'Last update' in page.locator('#healthSummary').inner_text()
+    assert page.locator('#directState').inner_text() == 'Stale · Strap history'
+    assert page.evaluate("strapLocal(night)")
+    assert not page.locator('#healthSummary').is_visible()
     assert 'Verified 2 batches' not in page.locator('body').inner_text()
     page.set_viewport_size({'width': 320, 'height': 820})
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -431,8 +492,33 @@ def verify_offline_metrics(page, report):
     for expected in ('Main rest', 'Possible nap', '11:45–12:45', 'limited evidence',
                      '10m active or unobserved', 'Separate rest'):
         assert expected in content, expected
+    assert '7h 45m quiet in total' in content
+    assert '7h 45m' in page.locator('#nightNumbers').text_content()
+    assert '55m additional quiet rest' in page.locator('#nightContext').text_content()
+    assert page.evaluate("document.getElementById('localLens').lensDays.at(-1).restMin") == 465
+    assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,days:[
+        {...day,episodes:[{start:day.start,end:day.end,restMin:410},
+            {kind:'nap',start:nowSec-3600,end:nowSec,restMin:55},
+            {kind:'nap',start:nowSec-3600,end:nowSec,restMin:55}]}]}})""")
+    assert rests.inner_text().count('Possible nap') == 1
+    assert '7h 45m' in page.locator('#nightNumbers').text_content()
     assert page.evaluate('strapLocal(snap)')
     assert 'Possible nap' not in rests.inner_text()
+    assert '6h 50m' in page.locator('#nightNumbers').text_content()
+    assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,
+        days:[{...day,eligible:false,provisional:true}]}})""")
+    assert 'Unconfirmed rest' in rests.inner_text() and 'Main rest' not in rests.inner_text()
+    assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,days:[{
+        ...day,start:Date.UTC(2030,11,14,23,35)/1000,end:Date.UTC(2030,11,15,4,20)/1000,
+        restMin:265,breakMin:20,provisional:false}]}})""")
+    assert 'Main rest' in rests.inner_text() and '23:35–04:20' in rests.inner_text()
+    assert '4h 25m quiet' in rests.inner_text() and '20m active or unobserved' in rests.inner_text()
+    assert 'Pixel quiet rest · 23:35–04:20' in page.locator('#nightContext').inner_text()
+    assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,
+        days:[{...day,periods:3,breakMin:120}]}})""")
+    assert '3 rest periods' in rests.inner_text() and '2h 0m outside credited rest' in rests.inner_text()
+    assert '3 measured rest periods' in page.locator('#nightContext').inner_text()
+    assert page.evaluate('strapLocal(snap)')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.locator('#hubBar [data-hub=today]').click()
     assert rests.is_hidden()
@@ -468,8 +554,69 @@ def verify_offline_metrics(page, report):
         assert '% verified' not in phone.inner_text() and phone.locator('progress').count() == 0
         assert 'Last upload receipt' not in phone.inner_text()
         assert page.locator('#syncCards progress').get_attribute('value') == '92'
+        assert page.evaluate("""() => strapLocal({...snap, lastMacSync:0, verified:0,
+            driveStatus:'Independent Drive · restore check complete',
+            retention:{...snap.retention,ownDrive:true,cloudThrough:13800,
+                restoredAt:nowSec-240,uploadSlots:0,taskerNext:nowSec+3600}})""")
+        status = page.locator('#syncCards .phone-drive').inner_text()
+        assert 'download verified' in status and 'through frame 13,800' in status
+        assert 'Last upload receipt' not in status and 'Latest directly uploaded frame' not in status
+        assert 'Strap Lab Pixel Backups' in status and 'upload links' not in status
+        assert 'Over 24h awaiting Drive recheck' in page.locator('#syncCards').inner_text()
+        assert 'Next Tasker check · Sun 15 Dec · 13:45' in status, status
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
+        card = page.locator('#syncCards .phone-drive')
+        # A previous helper's receipt cannot claim the new one succeeded.
+        assert page.evaluate("""() => strapLocal({...snap, driveStatus:'Checking Automate backup',
+            retention:{...snap.retention,ownDrive:true,automate:true,helperVerified:false,
+                restoredAt:nowSec-100,cloudThrough:13800}})""")
+        assert 'awaiting first restore' in card.inner_text()
+        assert 'download verified' not in card.inner_text()
+        assert page.evaluate("""() => strapLocal({...snap, lastMacSync:0, verified:0,
+            driveStatus:'Automate · hourly backup verified',
+            retention:{...snap.retention,ownDrive:true,automate:true,helperVerified:true,cloudThrough:13800,
+                restoredAt:nowSec-100,taskerNext:nowSec+3600}})""")
+        status = card.inner_text()
+        assert 'Next Automate check · Sun 15 Dec · 13:45' in status
+        assert 'download verified' in status and 'Tasker' not in status
+        assert 'Last upload receipt' not in status and 'upload links' not in status
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
+        # A two-minute backlog check falls on the next local date in Auckland.
+        assert page.evaluate("""() => strapLocal({...snap,
+            wellness:{...snap.wellness,zone:'Pacific/Auckland'},
+            retention:{...snap.retention,ownDrive:true,taskerNext:nowSec+120,
+                restoredAt:nowSec+120,uploadedAt:nowSec+120}})""")
+        status = card.inner_text()
+        assert 'Next Tasker check · Mon 16 Dec · 01:47' in status, status
+        assert 'download verified' not in status and 'Last upload receipt' not in status
+        for offset, retry, expected in ((-1, 0, 'Tasker check due'),
+                                        (3600, 130, 'Next attempt at 12:47'),
+                                        (3600, -1, 'Retry pending'),
+                                        (253402300800, 0, None)):
+            assert page.evaluate("""([offset,retry]) => strapLocal({...snap,
+                retention:{...snap.retention,ownDrive:true,taskerNext:nowSec+offset,
+                    retryAt:retry ? nowSec+retry : 0}})""", [offset, retry])
+            status = card.inner_text()
+            assert 'Next Tasker check' not in status
+            assert 'awaiting first restore' in status
+            assert 'Last upload receipt' not in status and 'Latest directly uploaded frame' not in status
+            if expected:
+                assert expected in status
         assert page.evaluate('strapLocal(snap)')
         assert page.locator('#syncCards .waiting').count() == 0
+        assert page.evaluate("""() => {
+            strapStatus('No fresh Mac report',false);
+            return strapLocal({...snap,verified:0,lastMacSync:nowSec-3,
+                retention:{...snap.retention,uploadSlots:0}});
+        }""")
+        status = page.locator('#syncCards').inner_text()
+        assert 'Check pending' in status and '0% verified' not in status
+        assert 'No upload links' in status and 'Last Mac sync' in status
+        assert page.locator('#phoneLink').inner_text() == 'Mac sync active'
+        assert page.evaluate("""strapLocal({...snap,lastMacSync:nowSec-60,
+            retention:{...snap.retention,uploadSlots:4}})""")
+        assert '4 unused upload links' in page.locator('#syncCards').inner_text()
+        assert page.locator('#phoneLink').inner_text() == 'Mac offline'
         switch(page, 'Health')
     if len(sys.argv) > 3:
         page.screenshot(path=sys.argv[3])
@@ -597,6 +744,300 @@ def verify_synced_days(browser, path, report):
         page.close()
 
 
+def verify_phone_first(browser, path, report):
+    """Local sleep, vitals and trends stay together across a stale Mac report."""
+    page = browser.new_page(viewport={'width': 412, 'height': 860}, is_mobile=True,
+                            timezone_id='Europe/Berlin')
+    page.set_default_timeout(5000)
+    errors = []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.context.set_offline(True)
+    # WebViews with no Swedish locale data may return US month/day/year
+    # strings. The Android LocalDate key must still match today's estimates.
+    page.add_init_script("""{
+        Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
+            construct(target, [locale, options]) {
+                return new target(locale === 'sv-SE' ? 'en-US' : locale, options);
+            }
+        });
+    }""")
+    page.goto(path.as_uri())
+    assert page.evaluate("""() => {
+        window.sec=Date.UTC(2030,11,15,12)/1000;
+        Date.now=()=>sec*1000;
+        const history=Array.from({length:14},(_,i)=>({
+            date:new Date((sec-(13-i)*86400)*1000).toISOString().slice(0,10),
+            observedMin:390,eligible:i>=10 && i<13,restMin:320,
+            recoveryReason:i<10?'No verified wake':'',hrvWindows:5,respWindows:4,
+            start:sec-(13-i)*86400-42000,end:sec-(13-i)*86400-21600
+        }));
+        window.night=history.at(-1);
+        Object.assign(night,{recoveryReason:'Awaiting movement',hrv:42,resp:null,
+            provisional:true,baselineNights:3,nextBaselineNights:3});
+        window.local={now:sec,cardio:0,observedMin:100,wellness:{phoneFirst:true,asOf:sec,
+            zone:'Europe/Berlin',days:history.slice(-7),priorDays:history.slice(0,7),
+            stress:0,stressAt:sec}};
+        strapDirect(true);
+        return strapLocal({now:sec,span:300,savedWellness:{...local.wellness,asOf:sec-20}});
+    }""")
+    assert 'Saved Pixel' in page.locator('#localAge').inner_text()
+    assert '42 ms' in page.locator('#nightVitals').inner_text()
+    assert 'Saved Pixel analysis' in page.locator('#briefSource').text_content()
+    page.locator('#briefTitle').click()
+    assert 'unconfirmed' in page.locator('#briefSource').inner_text()
+    assert 'Pending' in page.locator('#stressValue').inner_text()
+    assert page.evaluate("""() => {
+        const chart={span:300,start:sec-300,end:sec,hr:{n:2,low:69,high:72,median:70.5,
+            points:[[sec-2,69],[sec-1,72]]}};
+        if(!strapChart(chart)) return false;
+        const node=document.getElementById('localPulseChart');
+        return !!node && strapLocal({...local,span:300}) && strapChart(null) &&
+            !strapChart({...chart,end:sec-1}) && !strapChart({...chart,span:604800}) &&
+            node===document.getElementById('localPulseChart') &&
+            document.getElementById('chartRefresh').hidden===false && strapLocal(local);
+    }""")
+    assert 'Saved Pixel' not in page.locator('#localAge').inner_text()
+    assert page.locator('#pixelBrief').evaluate('d=>d.open')
+    assert 'Saved' not in page.locator('#briefSource').inner_text()
+    assert page.locator('#localPulseChart').count() == 0
+    assert 'baseline ready' in page.locator('#nightNumbers').inner_text()
+    assert 'Awaiting movement' in page.locator('#nightContext').inner_text()
+    assert '3 of 7' in page.locator('#baselineLabel').inner_text()
+    page.locator('#baselineLabel').click()
+    assert page.locator('#baselineList > div').count() == 7
+    assert page.locator('#baselineList').inner_text().count('Qualified') == 3
+    assert 'No verified wake' in page.locator('#baselineList').inner_text()
+    assert '7 recorded days' in page.locator('#pixelWeek').inner_text()
+    assert page.evaluate("""d=>{
+        d.now=d.coach.now=sec;
+        const t=d.coach.today;
+        d.coach.days = local.wellness.days.map(r=>({date:r.date,recovery:r.date===night.date?91:null}));
+        d.coach.longDays = d.coach.days.map(r=>({...r}));
+        d.coach.trend = d.coach.days.map(r=>[r.date,r.recovery,0]);
+        Object.assign(t,{date:night.date,recovery:91,recoveryEligible:true,
+            recoveryPriorNights:6,hrv:79,rhr:54,resp:13});
+        Object.assign(t.sleep,{complete:true,asleep:405,start:sec-43200,end:sec-18000});
+        return strapUpdate(d);
+    }""", report)
+    assert '42 ms' in page.locator('#nightVitals').inner_text()
+    assert '13 / min' not in page.locator('#nightVitals').inner_text()
+    assert page.locator('#localLens').evaluate(
+        'h=>{const d=h.lensDays.at(-1);return [d.hrv,d.resp,d.recovery,d.cardio]}') == [42, None, None, 0]
+    assert page.evaluate("""()=>{
+        Object.assign(night,{eligible:true,provisional:false,resp:14,recovery:58});
+        return strapLocal(local);
+    }""")
+    assert page.locator('#nightNumbers b').first.inner_text() == '58'
+    assert '58' in page.locator('#coachScores .tile').first.text_content()
+    assert page.locator('#coachHistory').evaluate('h=>h.lensDays.at(-1).recovery') == 58
+    assert page.locator('#baselineReview').evaluate('d=>d.open')
+    page.locator('#hubBar [data-hub=sleep]').click()
+    assert not page.locator('#phoneReport').evaluate('d=>d.open')
+    assert '01:20–07:00' in page.locator('#pixelRestList').inner_text()
+    assert '01:20–07:00' in page.locator('#nightContext').inner_text()
+    assert page.evaluate("""()=>{
+        sec+=4500;
+        night.episodes=[{kind:'nap',start:sec-4200,end:sec-300,restMin:59}];
+        local.now=local.wellness.asOf=sec;
+        return strapLocal(local);
+    }""")
+    summary = page.locator('#restSummary').text_content()
+    assert '6h 19m quiet rest' in summary and 'predates' in summary, summary
+    assert '2 rests' in page.locator('#sleepList').text_content()
+    page.evaluate("sec+=120; strapLocal({now:sec}); strapStatus('No Mac',false)")
+    assert 'Saved Pixel' in page.locator('#localAge').inner_text()
+    assert page.locator('#nightNumbers b').first.inner_text() == '58'
+    assert page.locator('#stressValue').inner_text() == 'Pending'
+    for width in (320, 375, 412, 800):
+        page.set_viewport_size({'width':width, 'height':860})
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    switch(page, 'Sensor')
+    assert page.evaluate('strapBattery(22, Date.now())')
+    assert page.locator('#chargeHold').is_visible()
+    assert page.evaluate('strapBattery(26, Date.now())')
+    assert page.locator('#chargeHold').is_hidden()
+    switch(page, 'Health')
+    page.evaluate("sec+=86400; document.dispatchEvent(new Event('visibilitychange'))")
+    assert page.locator('#phoneToday').is_hidden()
+    assert not errors, errors
+    page.close()
+
+
+def verify_phone_power(browser, path):
+    page = browser.new_page(viewport={'width': 412, 'height': 860}, is_mobile=True)
+    page.add_init_script("""(() => {
+        const start = window.setInterval, stop = window.clearInterval;
+        window.freshnessTimers = new Set();
+        window.setInterval = (fn,...args) => {
+            const id = start(fn,...args);
+            if (fn.name === 'ageReadings') freshnessTimers.add(id);
+            return id;
+        };
+        window.clearInterval = id => { freshnessTimers.delete(id); stop(id); };
+    })()""")
+    page.set_default_timeout(5000)
+    errors = []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.context.set_offline(True)
+    page.goto(path.as_uri())
+    switch(page, 'Sensor')
+    assert page.locator('#pixelPower').is_hidden()
+    assert page.evaluate("""() => {
+        const hidden = value => {
+            Object.defineProperty(document,'hidden',{value, configurable:true});
+            document.dispatchEvent(new Event('visibilitychange'));
+        };
+        hidden(true);
+        const stopped = freshnessTimers.size === 0;
+        hidden(false);
+        const [resumed] = freshnessTimers;
+        hidden(false);
+        delete document.hidden;
+        return stopped && freshnessTimers.size === 1 && freshnessTimers.has(resumed);
+    }""")
+    page.evaluate("""() => {
+        window.meter = {state:'ready',rows:[]};
+        strapLocal({phoneDrain:meter});
+    }""")
+    assert '15 minutes' in page.locator('#powerHint').inner_text()
+    assert page.locator('#powerResult').is_hidden()
+    page.evaluate("""() => {
+        const end = Date.now()/1000;
+        meter.rows = [
+            {end,durationMs:7200000,from:80,to:77,perHour:1.5,mahPerHour:75},
+            {end:end-14400,durationMs:1800000,from:92,to:91,perHour:2}
+        ];
+        strapDirect(true);
+        strapBattery(41,Date.now());
+        strapLocal({phoneDrain:meter});
+    }""")
+    assert page.locator('#powerRate').inner_text() == '1.5%/h'
+    assert page.locator('#powerCounter').inner_text() == '75.0 mAh/h'
+    assert '80% → 77%' in page.locator('#powerLevels').inner_text()
+    assert page.locator('#directBattery').inner_text() == '41%'
+    assert page.locator('#recorderStats').is_hidden()
+    page.evaluate("""() => {
+        meter.rows[0].recorder = {durationMs:7200000,COMMITS:6400,FRAMES:9600,SYNC:42,
+            HIGH_MS:3600000,RUN_MS:7200000,BALANCED_MS:3600000,SHADOW_HIGH_MS:720000,
+            MATCHED:144,HEAD_EXCEEDED:2,REPLAY:5,tx:2,rx:1};
+        window.stats = {durationMs:1800000,COMMITS:4000,FRAMES:4800,LATE_COMPACT:5,
+            LATE_MOTION:6,LATE_OPTICAL:4,SHADOW_HIGH_MS:0};
+        strapLocal({phoneDrain:meter,recorderStats:stats});
+    }""")
+    page.locator('#recorderStats summary').click()
+    menu = page.locator('#statsRange')
+    text = page.locator('#statsRows')
+    menu.locator('option').nth(1).wait_for(state='attached')
+    assert not errors, errors
+    assert menu.is_visible() and menu.locator('option').count() == 2
+    assert '5 / 6 / 4' in text.inner_text() and 'No sync' in text.inner_text()
+    assert 'Unknown / Unknown' in text.inner_text()
+    interval = menu.select_option(index=1)
+    assert '2M / 1M' in text.inner_text() and '50.0% / 50.0%' in text.inner_text()
+    assert '10.0%' in text.inner_text() and '1.50' in text.inner_text()
+    assert '21/h' in text.inner_text()
+    assert 'Strap Lab CPU time' not in text.inner_text()
+    page.evaluate("stats.durationMs+=3000;strapLocal({phoneDrain:meter,recorderStats:stats})")
+    assert menu.input_value() == interval[0] and text.is_visible()
+    assert '10.0%' in text.inner_text()
+    page.evaluate("""() => {
+        window.originalRows = meter.rows;
+        const make = (n,h,mah,sync,extra={}) => ({
+            start:1750000000000-n*18000000, end:1750000000-n*18000+h*3600,
+            durationMs:h*3600000,from:90,to:90-h,perHour:1,mahPerHour:mah,
+            complete:true,
+            recorder:{schema:3,durationMs:h*3600000,RUN_MS:h*3600000,MATCHED:3700*h,
+                      SYNC_RECENT_MS:sync?h*3500000:0,
+                      SYNC:sync,tx:2,rx:1,lastKnown:true,HISTORY_DATA:10*h, HISTORY_CURSOR:9*h,
+                      HISTORY_MOTION:8*h,PROVISIONAL:4,RESOLVED:4,...extra}
+        });
+        meter.rows=[{...make(0,2,60,1400),cpuMs:27500,build:32}, make(1,1,30,700), make(2,1,33,0),
+                    make(3,1,100,0,{BREAK_COMPACT:1}), make(4,1,150,0,{RUN_MS:200}),
+                    make(5,1,155,0,{schema:1}),make(6,1,180,0,{SYNC_ERRORS:1})];
+        stats.schema=3;
+        strapLocal({phoneDrain:meter,recorderStats:stats});
+    }""")
+    current = menu.select_option(index=1)
+    sample = text.inner_text()
+    assert '50.0 mAh/h (2)' in sample and '33.0 mAh/h (1)' in sample
+    assert 'Last known PHY' in sample and '10 / 9 / 8' in sample and '4 / 4' in sample
+    assert '60.0 mAh/h' in sample and '100.0%' in sample
+    assert '13.8 s/h' in sample and 'Recorder build' in sample
+    page.evaluate("""meter.rows[0].end+=300;meter.rows[0].mahPerHour=66;
+        strapLocal({phoneDrain:meter,recorderStats:stats})""")
+    assert menu.input_value() == current[0] and '66.0 mAh/h' in text.inner_text()
+    assert '54.0 mAh/h (2)' in text.inner_text()
+    page.evaluate("""() => {
+        const row = meter.rows[2];
+        const mock = (n, fields, metrics) => ({...row, start:row.start-n*7200000,
+            end:row.end-n*7200,...fields,recorder:{...row.recorder,...metrics}});
+        meter.rows=[mock(0,{mahPerHour:40},{MATCHED:3558}),
+                    mock(1,{to:90,chargeFlat:true,mahPerHour:undefined,perHour:undefined},{SYNC_RECENT_MS:10000}),
+                    mock(2,{},{MATCHED:3557}), mock(3,{},{SYNC:1,SYNC_RECENT_MS:15000}),
+                    mock(4,{},{RUN_ENDS:1,RUNS:1,RUN_MS:3480000,MATCHED:3621}),
+                    mock(5,{complete:false},{}),mock(6,{},{schema:2})];
+        strapLocal({phoneDrain:meter,recorderStats:stats});
+    }""")
+    menu.select_option(index=1)
+    assert '20.0 mAh/h (2) · 0.5%/h (2)' in text.inner_text()
+    menu.select_option(index=2)
+    assert 'No Mac sync' in text.inner_text()
+    assert '0.0%' in text.inner_text()
+    assert 'No qualifying readings' in text.inner_text()
+    for index, label in [(3, 'Low sensor coverage'), (4, 'Mixed Mac sync'),
+                         (5, 'Recording restarted or stopped'), (6, 'In progress or interrupted'),
+                         (7, 'Earlier version')]:
+        menu.select_option(index=index)
+        assert label in text.inner_text()
+    for width in (320, 375, 412, 800):
+        page.set_viewport_size({'width':width, 'height':820})
+        assert page.locator('#pixelPower').evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+    page.evaluate('meter.rows=originalRows;strapLocal({phoneDrain:meter,recorderStats:stats})')
+    page.locator('#powerHistory summary').click()
+    page.evaluate('strapLocal({phoneDrain:meter})')
+    assert '2.0%/h' in page.locator('#powerRows').inner_text()
+    page.evaluate("""() => {
+        meter.rows[0].complete = true;
+        meter.rows[0].recorder = {schema:4,durationMs:7200000,RUN_MS:7200000,
+            MATCHED:7485,SYNC:1320,SYNC_RECENT_MS:7000000,BREAK_MOTION:1};
+        strapLocal({phoneDrain:meter});
+    }""")
+    assert 'Sensor gap or write error' in page.locator('#powerQuality').inner_text()
+    assert 'Regular Mac sync' in page.locator('#powerQuality').inner_text()
+    assert '1.5%/h' in page.locator('#powerRate').inner_text()
+    page.locator('#powerRows input').nth(1).check()
+    summary = page.locator('#powerRows .drainTotal')
+    assert '1.6%/h' in summary.inner_text()
+    assert '150.0 mAh over 2 h' in summary.inner_text()
+    page.evaluate('strapLocal({phoneDrain:meter})')
+    assert page.locator('#powerRows input:checked').count() == 2
+    for width in (320, 375, 412, 800):
+        page.set_viewport_size({'width': width, 'height': 820})
+        assert page.locator('#pixelPower').evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+    switch(page, 'Health')
+    check_health(page)
+    assert page.locator('#pixelPower').is_hidden()
+    assert page.locator('#recorderStats').is_hidden()
+    switch(page, 'Sensor')
+    page.evaluate("""() => {
+        meter.state = 'plugged';
+        meter.rows = [{end:Date.now()/1000,durationMs:1200000,from:58,to:58,mahPerHour:24}];
+        strapLocal({phoneDrain:meter});
+    }""")
+    assert page.locator('#powerState').inner_text() == 'Plugged in'
+    assert page.locator('#powerRate').inner_text() == '24.0 mAh/h'
+    assert page.locator('#powerHistory').is_hidden()
+    page.evaluate("""() => {
+        delete meter.rows[0].mahPerHour;
+        meter.state='off';
+        strapLocal({phoneDrain:meter});
+    }""")
+    assert 'No change detected' in page.locator('#powerRate').inner_text()
+    assert 'Start recording' in page.locator('#powerHint').inner_text()
+    assert not errors, errors
+    page.close()
+
+
 def verify(browser, folder):
     # Labels in the Mac markup can change without altering the phone build.
     # A missing end, duplicate export, or nested export must stop assembly.
@@ -619,6 +1060,7 @@ def verify(browser, folder):
         assert secret not in source, secret
     path = folder / 'report.html'
     path.write_text(source)
+    verify_phone_power(browser, path)
     page = browser.new_page(viewport={'width': 375, 'height': 820}, is_mobile=True)
     page.set_default_timeout(5000)
     errors, requests = [], []
@@ -650,6 +1092,7 @@ def verify(browser, folder):
     assert not page.locator('#inventory').is_visible()
     switch(page, 'Health')
     verify_phone_history(page)
+    verify_live_sensor_window(page)
     verify_burst_cards(page)
     # No Mac history. Motion can expire while optical samples keep arriving.
     page.evaluate("""() => {
@@ -925,6 +1368,7 @@ def verify(browser, folder):
     assert not errors, errors
     assert requests == ['document', 'document'], requests
     verify_synced_days(browser, path, report)
+    verify_phone_first(browser, path, report)
     print('Offline mobile UI passed at 320, 375, 412 and 800 px. '
           'Health/Sensor separation, sticky tabs, five coaching views, '
           'chart selectors, breathwork, scroll, direct HR/RR, '

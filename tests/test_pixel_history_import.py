@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import struct
 import tempfile
 import time
@@ -144,6 +145,131 @@ class PixelHistoryImport(unittest.TestCase):
             self.db.execute('UPDATE pixel_lease SET due=0')
         # Older builds and read-only sessions omit historyReady.
         self.assertEqual(self.send(mode='live')['role'], 'mac')
+
+    def replay_extension(self, changed=False):
+        self.authorize()
+        a = sample(self.now-3)
+        b = event(self.now-2)
+        c = sample(self.now-1, 1)
+        rows = [self.row(1, a), self.row(2, b, 'history-event'),
+                self.row(3, marker(2), 'history-end'), self.row(4, a),
+                self.row(5, event(self.now-1) if changed else b, 'history-event'),
+                self.row(6, c), self.row(7, marker(3, stop=102), 'history-end')]
+        for row in rows[:3]:
+            row[1] -= 1000
+        self.assertEqual(self.send(*rows, mode='live', historyReady=True)['ack'], 7)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM pixel_history_batches").fetchone(), (2,))
+
+    def read_extended(self):
+        recovery = history4.Recovery(self.store, {})
+        recovery.check_range((0, 0, 102, 102, 3, 131072, 0, 0))
+        return recovery.plan
+
+    def test_extension_only_counts_longer_replay_on_readback(self):
+        self.replay_extension()
+        self.assertEqual(history4.Recovery(self.store, {}).plan, self.plan)
+        self.assertEqual(self.read_extended()['backedUp'], 12)
+        self.assertEqual(self.read_extended()['cursor'], 102)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM packets").fetchone(), (7,))
+
+    def test_extension_rejects_valid_but_different_event(self):
+        self.replay_extension(changed=True)
+        self.assertEqual(self.read_extended(), self.plan)
+
+    def duplicate_extension(self, conflict=None):
+        self.authorize()
+        a = sample(self.now-4)
+        b = sample(self.now-3, 1)
+        duplicate = sample(self.now-2) if conflict == 'prefix' else a
+        suffix = sample(self.now-1, 1) if conflict == 'suffix' else b
+        short, full = marker(1), marker(2, stop=102)
+        data = [a, short, duplicate, short, a, b, full, a, suffix, full]
+        if conflict == 'order':
+            data = data[4:] + data[:4]
+        rows = [self.row(i, body, 'history-end' if len(body) == 40 else 'history')
+                for i, body in enumerate(data, 1)]
+        self.assertEqual(self.send(*rows, mode='live', historyReady=True)['ack'], 10)
+
+    def test_duplicate_extension_counts_once(self):
+        self.duplicate_extension()
+        self.assertEqual(self.read_extended()['backedUp'], 12)
+
+    def test_duplicate_extension_rejects_conflicting_short(self):
+        self.duplicate_extension('prefix')
+        self.assertEqual(self.read_extended(), self.plan)
+
+    def test_duplicate_extension_rejects_conflicting_long(self):
+        self.duplicate_extension('suffix')
+        self.assertEqual(self.read_extended(), self.plan)
+
+    def test_duplicate_extension_rejects_reversed_order(self):
+        self.duplicate_extension('order')
+        self.assertEqual(self.read_extended(), self.plan)
+
+    def test_duplicate_extension_needs_provable_suffix(self):
+        self.duplicate_extension()
+        with self.db:
+            self.db.execute("UPDATE pixel_sources SET verified=10")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('mac_verified_packet_id','10')")
+            self.db.execute("UPDATE packets SET raw=x'' WHERE id IN (6,9)")
+        self.assertEqual(self.read_extended(), self.plan)
+        with self.db:
+            self.db.execute("UPDATE packets SET raw=? WHERE id=9", (sample(self.now-3,1),))
+        self.assertEqual(self.read_extended()['backedUp'], 12)
+
+    def test_extension_never_swallow_pending_mac_batch(self):
+        self.replay_extension()
+        self.save_plan(pending=101, pendingNew=1, pendingCount=1)
+        self.assertEqual(self.read_extended()['cursor'], 100)
+
+    def test_extension_proves_compacted_prefix_and_rejects_tampering(self):
+        self.replay_extension()
+        with self.db:
+            self.db.execute("UPDATE packets SET raw=x'' WHERE id BETWEEN 4 AND 6")
+        self.assertEqual(self.read_extended(), self.plan)
+        with self.db:
+            self.db.execute("UPDATE pixel_sources SET verified=7")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('mac_verified_packet_id','7')")
+        for sql in ("UPDATE pixel_packets SET digest=zeroblob(32) WHERE seq=4",
+                    "UPDATE packets SET received=received+1 WHERE id=5",
+                    "UPDATE pixel_history_batches SET samples=1 WHERE seq=7",
+                    "UPDATE pixel_history_sources SET boundary=100",
+                    "UPDATE pixel_sources SET verified=6",
+                    "UPDATE packets SET raw=x'' WHERE id=2",
+                    "UPDATE packets SET raw=x'' WHERE id=7",
+                    "DELETE FROM pixel_packets WHERE seq=5",
+                    "INSERT INTO pixel_history_batches SELECT 'other',seq,start,stop,wrap,samples "
+                    "FROM pixel_history_batches WHERE seq=3"):
+            with self.subTest(sql=sql):
+                # Recovery commits its own transaction. Restore each fixture
+                # from an isolated snapshot, never by modifying a live store.
+                snapshot = sqlite3.connect(':memory:')
+                try:
+                    self.db.backup(snapshot)
+                    snapshot.execute(sql)
+                    with patch.object(self.store, 'db', snapshot):
+                        self.assertEqual(self.read_extended(), self.plan)
+                finally:
+                    snapshot.close()
+        self.assertEqual(self.read_extended()['backedUp'], 12)
+
+    def test_missing_edge_wakes_new_range_check_only_after_phone_commit(self):
+        self.authorize()
+        reader = history4.Recovery(self.store, {})
+        positions = (0, 0, 120, 101, 3, 131072, 0, 0)
+        with patch.object(history4.time, 'monotonic', return_value=10):
+            reader.check_range(positions)
+        self.assertIn('verified Pixel history', reader.state['historyStatus'])
+        self.assertFalse(reader.retry_due(40))
+        self.assertTrue(reader.retry_due(310))
+        self.send(self.row(1, sample(self.now-2)), self.row(2, sample(self.now-1, 1, 25)),
+                  self.row(3, marker(2), 'history-end'), historyReady=True)
+        self.assertFalse(reader.retry_due(41))
+        self.assertTrue(reader.retry_due(45))
+        fresh = history4.Recovery(self.store, {})
+        self.assertEqual(fresh.plan, self.plan)
+        fresh.check_range(positions)
+        self.assertEqual((fresh.plan['cursor'], fresh.plan['backedUp']), (101, 12))
 
     def test_mixed_history_is_durable_and_never_live(self):
         self.authorize()

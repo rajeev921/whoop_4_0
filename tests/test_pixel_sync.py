@@ -197,6 +197,20 @@ class PixelTests(unittest.TestCase):
             self.assertEqual(self.send()['role'], 'mac')
             self.assertFalse(self.handoff.requested())
 
+    def test_wake_grace_only_after_sleep_during_a_live_phone_lease(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.send(mode='claim')
+            self.assertTrue(self.handoff.released())
+            self.send(self.row(1), mode='live')
+            clock.return_value += 300
+            self.assertFalse(self.handoff.released())
+            self.assertTrue(self.handoff.waking_from_standby(self.now))
+            self.assertFalse(self.handoff.waking_from_standby(clock.return_value-1))
+            self.assertFalse(self.handoff.waking_from_standby(self.now+60))
+            self.assertFalse(self.handoff.requested())
+            self.send(mode='off')
+            self.assertFalse(self.handoff.waking_from_standby(self.now))
+
     def test_failed_claim_and_history_both_yield_bounded_slots(self):
         plan = dict(archive_after=True, since=self.start, pending=55, cursor=50)
         with self.db:
@@ -225,6 +239,26 @@ class PixelTests(unittest.TestCase):
                 self.assertEqual(self.send(mode='standby')['role'], 'wait')
         self.assertEqual(json.loads(self.db.execute(
             "SELECT v FROM meta WHERE k='history4'").fetchone()[0]), plan)
+
+    def test_independent_drive_catchup_lease_cannot_ack_or_insert_a_gap(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.send(mode='claim')
+            self.assertTrue(self.handoff.released())
+            for i in range(20):
+                clock.return_value += 10
+                proof = self.row(2000000+i, 'data', pulse(clock.return_value), clock.return_value)
+                reply = self.send(mode='live', liveProof=proof)
+                self.assertEqual((reply['role'], reply['ack'], reply['verified']), ('pixel', 0, 0))
+            self.assertEqual(self.db.execute("SELECT count(*) FROM packets").fetchone()[0], 0)
+            for invalid in [self.row(2, 'battery', bytes([90])), self.row(3, 'data', b'bad')]:
+                with self.assertRaises(ValueError):
+                    self.send(mode='live', liveProof=invalid)
+            with self.assertRaises(ValueError):
+                self.send(self.row(1), mode='live', liveProof=proof)
+            for i in range(15):
+                clock.return_value += 10
+                reply = self.send(mode='live', liveProof=proof)
+            self.assertEqual(reply['role'], 'mac')
 
     def test_silent_live_phone_releases_only_after_bounded_wait_and_cleanup(self):
         with patch.object(sync.time, 'time', return_value=self.now) as clock:

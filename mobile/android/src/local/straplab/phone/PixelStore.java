@@ -39,6 +39,8 @@ import java.util.function.Consumer;
 /** App-private, offline-first journal. The DB owns the source identity and both
  * cursors. No preference write or UI refresh can advance either cursor. */
 final class PixelStore extends SQLiteOpenHelper {
+    // Checked against the packaged manifest by the offline builder.
+    private static final int REPORT_BUILD = 42;
     private static final long MIB = 1024L * 1024, DAY = 86400;
     private static final String NAME = "pixel-v1.sqlite";
     private static PixelStore instance;
@@ -49,7 +51,120 @@ final class PixelStore extends SQLiteOpenHelper {
     }
 
     private final File database;
+    private volatile long radioAt;
+    private volatile int radioCode, retry;
+    private volatile boolean hasSupplement;
+    private volatile long supplementedAt;
+    private static final class Comparison {
+        final long at, boundary;
+        final JSONArray basic, audit, rests;
+        Comparison(long at, long boundary, JSONArray basic, JSONArray audit, JSONArray rests) {
+            this.at = at;
+            this.boundary = boundary;
+            this.basic = basic;
+            this.audit = audit;
+            this.rests = rests;
+        }
+    }
+    private volatile Comparison latestComparison;
+    private final AtomicBoolean importingMotion = new AtomicBoolean();
+
+    void sensorState(long at, int code, int wait) {
+        radioCode = code;
+        retry = wait;
+        radioAt = at;
+    }
+
+    private int sensorCode() {
+        long at = radioAt;
+        return at > 0 && SystemClock.elapsedRealtime()-at < 15000 ? radioCode : 0;
+    }
+
+    // Only the paired Mac receives these summaries. Reuse an existing analysis
+    // while the screen is locked, refreshing at most once per closed window.
+    private JSONArray comparison(PixelSync.Reports<ReverseSession> reports) {
+        long mono = SystemClock.elapsedRealtime();
+        if (!reports.comparison || mono < reports.nextCheck) return null;
+        reports.nextCheck = mono + 30000;
+        long now = System.currentTimeMillis()/1000;
+        try {
+            Comparison report = latestComparison;
+            if (report==null || report.at/300 != now/300) {
+                wellness(now);
+                report = latestComparison;
+            }
+            int code = sensorCode();
+            JSONArray result = new JSONArray().put(REPORT_BUILD).put(code).put(code==8 ? retry : 0)
+                    .put(hasSupplement && cutoff>0 && now-supplementedAt>=21600);
+            if (report!=null && report.boundary==cutoff && report.at<=now && now-report.at<=600) {
+                result.put(report.at).put(reports.rests ? report.rests :
+                        reports.audit ? report.audit : report.basic);
+            }
+            return result;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private void publishComparison(JSONObject result, long now, long boundary) throws JSONException {
+        JSONArray days = new JSONArray(), audit = new JSONArray(), rests = new JSONArray();
+        for (String name : new String[]{"priorDays", "days"}) {
+            JSONArray group = result.getJSONArray(name);
+            for (int i=name.equals("days") ? 0 : Math.max(0,group.length()-1); i<group.length(); i++) {
+                JSONObject day = group.getJSONObject(i);
+                JSONArray row = new JSONArray();
+                for (String key : new String[]{"date","start","end","restMin","recovery","eligible",
+                        "provisional","baselineNights","macMotionMin"}) row.put(day.get(key));
+                days.put(row);
+                JSONArray details = new JSONArray();
+                for (int j=0; j<row.length(); j++) details.put(row.get(j));
+                audit.put(details.put(day.getInt("nextBaselineNights")).put(day.getInt("periods"))
+                        .put(day.getJSONArray("recoveryInputs")));
+                rests.put(PixelSync.withRests(details, day.getJSONArray("episodes")));
+            }
+        }
+        latestComparison = new Comparison(now,boundary,days,audit,rests);
+    }
+
+    void motionSummary(JSONArray data, long boundary) {
+        if (!hasSupplement || boundary != cutoff || !importingMotion.compareAndSet(false,true)) return;
+        analysis.execute(() -> {
+            try {
+                long now = System.currentTimeMillis()/1000;
+                long[][] rows = PixelSync.movementRows(data, boundary, now);
+                SQLiteDatabase db = getWritableDatabase();
+                db.beginTransactionNonExclusive();
+                try {
+                    if (boundary != scalar(db,"SELECT since FROM state")) return;
+                    db.execSQL("DELETE FROM wellness_mac_motion");
+                    try (SQLiteStatement stmt = db.compileStatement(
+                            "INSERT INTO wellness_mac_motion VALUES(?,?,?,?)")) {
+                        for (long[] row : rows) {
+                            stmt.bindLong(1,row[0]);
+                            stmt.bindLong(2,row[1]);
+                            stmt.bindLong(3,row[2]);
+                            stmt.bindLong(4,boundary);
+                            stmt.executeInsert();
+                        }
+                    }
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                stats.count(RecorderStats.Count.MAC_MOTION);
+                supplementedAt = now;
+                wellness.coverageChanged();
+                latestComparison = null;
+            } catch (RuntimeException | JSONException unavailable) {
+                // Optional, bounded cache. Leave the local journal untouched.
+            } finally {
+                importingMotion.set(false);
+            }
+        });
+    }
     private final SharedPreferences prefs;
+    final RecorderStats stats = new RecorderStats(SystemClock.elapsedRealtime());
+    final PhoneDrain phoneDrain;
     private final DriveBackup drive;
     private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor();
     private final ExecutorService analysis = Executors.newSingleThreadExecutor();
@@ -97,12 +212,15 @@ final class PixelStore extends SQLiteOpenHelper {
     private static final int[] ZONE_WEIGHTS = {0, 1, 2, 3, 5, 8};
     private final PixelWellness.Derived derived = new PixelWellness.Derived();
     private final PixelWellness.Summary<JSONObject> wellness = new PixelWellness.Summary<>();
+    private final PixelRetention storageView = new PixelRetention();
     private final Object snapshotCacheLock = new Object();
     private ZoneCache zoneCache;
     private TimelineCache timelineCache;
     private final PixelWellness.Waves waves = new PixelWellness.Waves();
     private volatile boolean hasCoverage;
     private volatile boolean hasHistoryMotion;
+    private volatile boolean deferOpenBlock;
+    private boolean blockScheduled; // accessed only on writer
     private final ArrayDeque<Reading> queue = new ArrayDeque<>();
     private boolean draining;
     private final AtomicBoolean refreshPending = new AtomicBoolean();
@@ -111,10 +229,12 @@ final class PixelStore extends SQLiteOpenHelper {
     private volatile boolean rawAllowed, pulseAllowed;
     private volatile String metrics = "Loading local history…", status = "", warning = "", lost = "";
     private volatile String syncMessage = "";
+    private volatile long lastMacSync;
     private volatile String historyMessage = "";
     private volatile boolean historyReady;
     private volatile HistoryReader.Grant grant;
     private long nextPrune;
+    private boolean archiveReading;
 
     private PixelStore(Context app) {
         // Android's default corruption handler can delete a damaged database.
@@ -122,6 +242,8 @@ final class PixelStore extends SQLiteOpenHelper {
         super(app, NAME, null, 2, db -> { throw new IllegalStateException("Recorder needs recovery"); });
         database = app.getDatabasePath(NAME);
         prefs = app.getSharedPreferences("pixel-store-prefs", Context.MODE_PRIVATE);
+        phoneDrain = new PhoneDrain(prefs.getString("locked-drain-v1", "[]"),
+                value -> prefs.edit().putString("locked-drain-v1", value).apply(), stats, REPORT_BUILD);
         thresholds = loadThresholds(prefs);
         setWriteAheadLoggingEnabled(true);
         drive = new DriveBackup(this, app);
@@ -170,6 +292,7 @@ final class PixelStore extends SQLiteOpenHelper {
                     " previous INTEGER NOT NULL, next INTEGER NOT NULL)");
             // History can arrive days late, so sequence order is not time order.
             db.execSQL("CREATE INDEX IF NOT EXISTS frames_by_ms ON frames(ms)");
+            PhoneArchive.install(db);
             db.execSQL("CREATE TABLE IF NOT EXISTS retention_state(slot INTEGER PRIMARY KEY," +
                     " checked INTEGER, removed INTEGER, uploadedAt INTEGER, prior INTEGER)");
             db.execSQL("INSERT INTO retention_state SELECT 1,0,0,0,seq-(SELECT count(*) FROM frames)" +
@@ -191,6 +314,26 @@ final class PixelStore extends SQLiteOpenHelper {
                     "AND length(rr)>0 AND " + RR_RANK + "<>" + incoming +
                     " ON CONFLICT(sec,source) DO UPDATE SET rr=excluded.rr; END");
         } else grant = null;
+        // A live sample is already durable in samples. Remember which derived
+        // five-minute summaries need finishing, including across process death.
+        deferOpenBlock = false;
+        if (!db.isReadOnly()) {
+            try {
+                db.execSQL(CREATE_PENDING);
+                if (scalar(db, NEXT_PENDING) >= 0) writer.execute(() -> scheduleBlock(1));
+                deferOpenBlock = true;
+            } catch (RuntimeException unavailable) {
+                // Older/limited stores can still roll up each sample inline.
+                deferOpenBlock = false;
+            }
+        }
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS wellness_mac_motion(t INTEGER PRIMARY KEY," +
+                    " motion INTEGER, moving INTEGER, boundary INTEGER)");
+            hasSupplement = true;
+        } catch (RuntimeException unavailable) {
+            hasSupplement = false;
+        }
         // A rolling cache only. Keep the existing schema, version and cursors
         // compatible with earlier recorders, including a v1 to v2 upgrade.
         try {
@@ -354,7 +497,7 @@ final class PixelStore extends SQLiteOpenHelper {
             done.accept(verified);
             if (verified && hasHistoryMotion) {
                 try {
-                    saveHistoryMotion(batch.items);
+                    saveHistoryMotion(batch.items, false);
                 } catch (RuntimeException unavailable) {
                     // This optional cache must never participate in a receipt or retry.
                 }
@@ -364,7 +507,7 @@ final class PixelStore extends SQLiteOpenHelper {
 
     // At most 4,320 blocks of 300 one-byte movement flags. The retained
     // per-second marks let independent retries overlap without inflating time.
-    private void saveHistoryMotion(List<HistoryReader.Item> items) {
+    private void saveHistoryMotion(List<HistoryReader.Item> items, boolean insideRepair) {
         PixelWellness.HistoryMotion history = new PixelWellness.HistoryMotion();
         for (HistoryReader.Item item : items) {
             if (item.sensorMs > 0 && item.sensorMs >= cutoff) history.accept(item.sensorMs / 1000, item.raw);
@@ -387,6 +530,8 @@ final class PixelStore extends SQLiteOpenHelper {
             }
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+        // A nested repair has no independent commit and can still roll back.
+        if (!insideRepair) stats.count(RecorderStats.Count.HISTORY_MOTION);
         wellness.coverageChanged();
     }
 
@@ -450,7 +595,7 @@ final class PixelStore extends SQLiteOpenHelper {
             if (item.sensorMs != 0) repairRR(fill, overlap, dirty, seq - count + i,
                     item.sensorMs / 1000, PixelMetrics.HISTORY, item.rr);
         }
-        saveHistoryMotion(items);
+        saveHistoryMotion(items, true);
     }
 
     // Newest first, at most 256 sequence positions per writer turn. The
@@ -503,6 +648,7 @@ final class PixelStore extends SQLiteOpenHelper {
             db.execSQL("UPDATE wellness_repair SET high=?", new Object[]{low});
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+        stats.count(RecorderStats.Count.REPAIRS);
         invalidateCommitted(dirty, motion);
         return low > floor;
     }
@@ -579,6 +725,7 @@ final class PixelStore extends SQLiteOpenHelper {
             db.execSQL("UPDATE state SET seq=?", new Object[]{endSeq});
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+        stats.count(RecorderStats.Count.HISTORY_DATA);
         invalidateCommitted(dirty, false);
         refresh(500);
 
@@ -606,11 +753,53 @@ final class PixelStore extends SQLiteOpenHelper {
                         new Object[]{batch.start, batch.stop});
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
+            stats.count(RecorderStats.Count.HISTORY_CURSOR);
             checkHistoryState(reader, proposed, identity, endSeq);
             grant = proposed;
             checkStorage(db, before);
         }
         return true;
+    }
+
+    private static final String CREATE_PENDING = "CREATE TABLE IF NOT EXISTS pending_blocks(t INTEGER PRIMARY KEY)";
+    private static final String MARK_PENDING = "INSERT OR IGNORE INTO pending_blocks VALUES(?)";
+    private static final String DUE_BLOCKS = "SELECT t FROM pending_blocks WHERE t<?";
+    private static final String CLEAR_DUE = "DELETE FROM pending_blocks WHERE t<?";
+    private static final String NEXT_PENDING = "SELECT coalesce(min(t),-1) FROM pending_blocks";
+
+    private void scheduleBlock(long delay) {
+        if (blockScheduled) return;
+        blockScheduled = true;
+        writer.schedule(this::finishBlocks, Math.max(1, Math.min(300_000, delay)), TimeUnit.MILLISECONDS);
+    }
+
+    private void finishBlocks() {
+        blockScheduled = false;
+        Set<Long> dirty = new HashSet<>();
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            long open = System.currentTimeMillis() / 300_000 * 300;
+            long next;
+            db.beginTransactionNonExclusive();
+            try {
+                try (Cursor rows = db.rawQuery(DUE_BLOCKS, args(open))) {
+                    while (rows.moveToNext()) dirty.add(rows.getLong(0));
+                }
+                rollup(db, dirty);
+                db.execSQL(CLEAR_DUE, new Object[]{open});
+                next = scalar(db, NEXT_PENDING);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+            stats.count(RecorderStats.Count.ROLLUPS);
+            invalidateCommitted(dirty, false);
+            if (next >= 0) scheduleBlock((next + 300) * 1000 - System.currentTimeMillis());
+            // Schedule from the durable rollup, independent of the Mac and
+            // WebView. Analysis runs on its own worker, with no new timer.
+            if (!dirty.isEmpty()) wellness(System.currentTimeMillis() / 1000);
+        } catch (RuntimeException unavailable) {
+            // A failed rollup retains its marker. Never requeue the raw frames.
+            scheduleBlock(30_000);
+        }
     }
 
     private void drain() {
@@ -622,6 +811,8 @@ final class PixelStore extends SQLiteOpenHelper {
             }
         }
         Set<Long> dirty = new HashSet<>();
+        long open = System.currentTimeMillis() / 300_000 * 300;
+        boolean deferred;
         try {
             SQLiteDatabase db = getWritableDatabase();
             db.beginTransactionNonExclusive();
@@ -634,15 +825,22 @@ final class PixelStore extends SQLiteOpenHelper {
                     int rank = "hr".equals(frame.channel) ? 3 : 2;
                     merge(insSample, dirty, frame.ms, frame.pulse, frame.rr, rank, frame.battery, seq, 0);
                 }
+                // Live views use samples directly until the block closes.
+                // History, replica and late writes still update closed blocks inline.
+                deferred = deferOpenBlock && dirty.remove(open);
+                if (deferred) db.execSQL(MARK_PENDING, new Object[]{open});
                 rollup(db, dirty);
                 db.execSQL("UPDATE state SET seq=?", new Object[]{seq});
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
         } catch (RuntimeException failed) {
+            stats.count(RecorderStats.Count.WRITE_ERRORS);
             warning = "\nWrite stalled · check free space";
             writer.schedule(this::drain, 3, TimeUnit.SECONDS);
             return;
         }
+        stats.committed(group.size());
+        if (deferred) scheduleBlock((open + 300) * 1000 - System.currentTimeMillis());
         invalidateCommitted(dirty, false);
         warning = "";
         // This cache must never participate in a frame commit or its retry.
@@ -679,6 +877,7 @@ final class PixelStore extends SQLiteOpenHelper {
     }
 
     private void flushCoverage() {
+        stats.count(RecorderStats.Count.CHECKPOINTS);
         PixelWellness.Bin b = waves.checkpoint();
         if (!hasCoverage) return;
         try {
@@ -699,6 +898,7 @@ final class PixelStore extends SQLiteOpenHelper {
                 "paired=MIN(300,excluded.paired + CASE WHEN t=excluded.t THEN paired ELSE 0 END)," +
                 "t=excluded.t WHERE excluded.t>=t",
                 new Object[]{slot, b.t, b.motion, b.moving, b.paired});
+        stats.count(RecorderStats.Count.COVERAGE_WRITES);
         // A rollover can commit after analysis for the new slot has started.
         // Invalidate wellness independently of pulse/zone/timeline caches.
         wellness.coverageChanged();
@@ -807,7 +1007,7 @@ final class PixelStore extends SQLiteOpenHelper {
         return result;
     }
 
-    private static long scalar(SQLiteDatabase db, String query, long... params) {
+    static long scalar(SQLiteDatabase db, String query, long... params) {
         try (Cursor row = db.rawQuery(query, args(params))) {
             if (!row.moveToFirst()) throw new IllegalStateException("Missing database state");
             return row.getLong(0);
@@ -834,7 +1034,7 @@ final class PixelStore extends SQLiteOpenHelper {
         return frames(getReadableDatabase(), afterSeq, Long.MAX_VALUE, limit);
     }
 
-    private static ArrayList<PixelSync.Frame> frames(SQLiteDatabase db, long after, long highest,
+    static ArrayList<PixelSync.Frame> frames(SQLiteDatabase db, long after, long highest,
                                                     int limit) {
         ArrayList<PixelSync.Frame> result = new ArrayList<>();
         try (Cursor rows = db.rawQuery("SELECT seq,ms,channel,payload,size FROM frames " +
@@ -860,13 +1060,48 @@ final class PixelStore extends SQLiteOpenHelper {
             highest = row.getLong(3);
         }
         List<PixelSync.Frame> frames = frames(db, ack, highest, PixelSync.LIMIT);
-        for (int i = 0; i < frames.size(); ++i) {
-            if (frames.get(i).seq != ack + i + 1) throw new RestoreRequired();
+        int contiguous=0;
+        while (contiguous<frames.size() && frames.get(contiguous).seq==ack+contiguous+1)
+            contiguous++;
+        if (contiguous<frames.size()) frames=frames.subList(0,contiguous);
+        long recoverable=0;
+        PixelSync.Frame liveProof=null;
+        List<String> used=reports.unreported(link, DriveBackup.used(db));
+        if (frames.isEmpty() && ack < highest) {
+            recoverable=PhoneArchive.through(db);
+            if (recoverable<=ack || recoverable>highest) throw new RestoreRequired();
+            // While the Mac restores the missing prefix, a fresh pulse can
+            // renew our BLE lease. This packet never moves an archive cursor.
+            if (reports.driveAware && mode.equals("live")) {
+                long now=System.currentTimeMillis();
+                for (PixelSync.Frame f : frames(db,Math.max(ack,highest-32),highest,32))
+                    if (Math.abs(f.time-now)<=15000 && (f.channel.equals("hr") ||
+                            (f.channel.equals("data") && f.raw.length>=28 && f.raw[4]==40)))
+                        liveProof=f;
+            }
         }
-        if (frames.isEmpty() && ack < highest) throw new RestoreRequired();
         return new PixelSync.Request(source, mode, ack, after, frames,
-                reports.unreported(link, DriveBackup.used(db)),
-                historyReady && grant != null && canRecordRaw(), reportCounters(db, reports.fields(link)));
+                used,
+                historyReady && grant != null && canRecordRaw(), reportCounters(db, reports.fields(link)),
+                comparison(reports), powerReport(reports),recoverable,
+                reports.driveAware ? Boolean.valueOf(drive.independent()) : null,liveProof);
+    }
+
+    void backupMode(DriveBackup.Mode mode) { drive.select(mode); }
+
+    // The single Drive worker sets this before selecting a range. Share
+    // accept's monitor only for the transition, never across a transfer.
+    synchronized void checkingArchive(boolean checking) { archiveReading=checking; }
+
+    private JSONArray powerReport(PixelSync.Reports<ReverseSession> reports) {
+        long now = SystemClock.elapsedRealtime();
+        if (!reports.power || now < reports.nextPower) return null;
+        reports.nextPower = now + 60_000;
+        try {
+            return phoneDrain.pairedReport(REPORT_BUILD, now, reports.powerDetails);
+        } catch (JSONException | RuntimeException ignored) {
+            return null;
+        }
     }
 
     // Diagnostics are optional. A failed counter read must not hold up the
@@ -909,11 +1144,12 @@ final class PixelStore extends SQLiteOpenHelper {
             throw new IllegalStateException("Stale sync response");
         long now = System.currentTimeMillis() / 1000;
         long mono = SystemClock.elapsedRealtime();
-        boolean prune = mono >= nextPrune && (reply.verified > 0 || reply.macVerified > 0);
+        boolean prune = !archiveReading && mono >= nextPrune && (reply.verified > 0 || reply.macVerified > 0);
         // All replica cursor and grant writers hold this object's monitor.
         // Live drain may advance seq only. Never skip processing a Drive offer.
         if (!prune && reply.unchanged(ack, verified, remote, since, grant)) {
             syncMessage = "";
+            lastMacSync = now;
             drive.offer(reply.drive);
             return reply;
         }
@@ -942,20 +1178,33 @@ final class PixelStore extends SQLiteOpenHelper {
             rollup(db, dirty);
             db.execSQL("UPDATE state SET ack=?,verified=?,remote=?,since=max(since,?)",
                     new Object[]{reply.ack, reply.verified, reply.after, reply.since});
+            if (reply.verified>0 && reply.verified!=verified)
+                db.execSQL(PhoneArchive.MAC_BASE,new Object[]{reply.verified,reply.verified});
             updated = since == reply.since && reply.sameGrant(grant)
                     ? grant : updateGrant(db, reply.history);
-            if (prune) moreDue = PixelRetention.prune(db, reply, now);
+            if (prune) {
+                // If the process slept through a block boundary, protect
+                // its inputs until the summary transaction has committed.
+                long pending = deferOpenBlock ? scalar(db, NEXT_PENDING) : -1;
+                moreDue = PixelRetention.prune(db, reply, now, pending);
+            }
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+        stats.count(RecorderStats.Count.SYNC_WRITES);
         if (updated == null || grant == null || !updated.sameArchive(grant)) historyReady = false;
         grant = updated;
         boolean advanced = reply.since > cutoff;
-        if (advanced) cutoff = reply.since;
+        if (advanced) {
+            cutoff = reply.since;
+            supplementedAt = 0;
+            latestComparison = null;
+        }
         // Pruning only touches raw frames and >30-day samples, both outside
         // the cached pulse ranges. A no-op prune must not reset the timeline.
         invalidateCommitted(dirty, advanced);
         if (prune) nextPrune = SystemClock.elapsedRealtime() + (moreDue ? 2_000 : 60_000);
         syncMessage = "";
+        lastMacSync = now;
         drive.offer(reply.drive);
         refresh(500);
         return reply;
@@ -986,6 +1235,7 @@ final class PixelStore extends SQLiteOpenHelper {
                 try {
                     JSONObject result = analyze(getReadableDatabase(), now, zone, limits, boundary);
                     wellness.publish(generation, now, zone, limits, boundary, result);
+                    if (wellness.current(now,zone,limits,cutoff) == result) publishComparison(result,now,boundary);
                 } catch (RuntimeException | JSONException unavailable) {
                     // Retry at the next snapshot without restamping old data.
                 } finally {
@@ -1036,6 +1286,17 @@ final class PixelStore extends SQLiteOpenHelper {
                 }
             }
         }
+        if (hasSupplement) {
+            try (Cursor rows = db.rawQuery("SELECT t,motion,moving FROM wellness_mac_motion " +
+                    "WHERE t>=? AND t<? AND boundary=?", args(lo,hi,boundary))) {
+                while (rows.moveToNext()) {
+                    PixelWellness.Bin b = bins.get(rows.getLong(0));
+                    if (b != null) b.supplement(rows.getInt(1),rows.getInt(2));
+                }
+            } catch (RuntimeException unavailable) {
+                // Keep the phone usable with its own measurements.
+            }
+        }
         // Existing blocks use default weights. Recompute only missing or
         // invalidated personalized weights in the visible and comparison weeks.
         if (!Arrays.equals(limits, PixelMetrics.DEFAULT_ZONES)) {
@@ -1049,7 +1310,7 @@ final class PixelStore extends SQLiteOpenHelper {
         int baselineNights = result.days.get(result.days.size()-1).baselineNights;
         Object stressVal = nullable(result.stress);
         Object stressAtVal = result.stress == null ? JSONObject.NULL : result.stressAt;
-        return new JSONObject().put("asOf", now).put("zone", zone.getId())
+        return new JSONObject().put("asOf", now).put("zone", zone.getId()).put("phoneFirst", true)
                 .put("days", daysJson(result.days)).put("priorDays", daysJson(result.priorDays))
                 .put("baselineNights", baselineNights)
                 .put("stress", stressVal).put("stressAt", stressAtVal)
@@ -1069,21 +1330,25 @@ final class PixelStore extends SQLiteOpenHelper {
                 episodes.put(new JSONObject().put("kind", e.kind).put("start", e.start)
                         .put("end", e.end).put("restMin", e.restMin));
             }
+            JSONArray inputs = new JSONArray();
+            if (d.recoveryInputs != null) for (double value : d.recoveryInputs) inputs.put(value);
             recent.put(new JSONObject().put("date", d.date.toString())
+                    .put("periods",d.periods).put("recoveryInputs",inputs)
                     .put("start", d.restMin == null ? JSONObject.NULL : d.start)
                     .put("end", d.restMin == null ? JSONObject.NULL : d.end)
                     .put("episodes", episodes).put("breakMin", d.breakMin)
                     .put("confidence", d.confidence == null ? JSONObject.NULL : d.confidence)
                     .put("restMin", nullable(d.restMin)).put("provisional", d.provisional)
                     .put("motionMin", d.motionMin).put("rawMin", nullable(d.rawMin))
-                    .put("historyMotionMin", d.historyMotionMin)
+                    .put("historyMotionMin", d.historyMotionMin).put("macMotionMin", d.macMotionMin)
                     .put("rhr", nullable(d.rhr)).put("hrv", nullable(d.hrv))
                     .put("resp", nullable(d.resp)).put("recovery", nullable(d.recovery))
                     .put("eligible", d.eligible()).put("recoveryReason", d.recoveryReason())
                     .put("baselineNights", d.baselineNights)
                     .put("nextBaselineNights", d.nextBaselineNights)
                     .put("hrvWindows", d.hrvWindows).put("respWindows", d.respWindows)
-                    .put("observedMin", d.observedMin).put("cardio", nullable(d.cardio)));
+                    .put("observedMin", d.observedMin).put("dayMotionMin", d.dayMotionMin)
+                    .put("cardio", nullable(d.cardio)));
         }
         return recent;
     }
@@ -1301,8 +1566,76 @@ final class PixelStore extends SQLiteOpenHelper {
         }
     }
 
-    /** The offline chart only needs pulse. The rolling HRV window reads RR separately. */
-    String localSnapshot(int span, boolean includeChart) {
+    /** Optional chart reader. A cold seven-day scan must not queue ahead of live metrics. */
+    String chartSnapshot(int span) {
+        try {
+            SQLiteDatabase db = getReadableDatabase();
+            long now = System.currentTimeMillis() / 1000;
+            long epoch = wellness.pulseGeneration(), boundary = cutoff;
+            long clampedSpan = Math.max(300, Math.min(span, 604800));
+            long start = now - clampedSpan;
+            JSONArray hrPts = new JSONArray();
+            int hrCount, hrLow, hrHigh;
+            Double hrMedian;
+            long step = Math.max(1, clampedSpan / 360);
+            int[] hrHist = new int[256];
+            int[] stats = {0, 999, 0};
+            long completedSlot = now / 300 * 300;
+            long prefixUnit = step <= 300 && 300 % step == 0 ? 300 : step;
+            long prefixStart = ((start + prefixUnit - 1) / prefixUnit) * prefixUnit;
+            long prefixEnd = (completedSlot / step) * step;
+            if (clampedSpan > 300 && prefixEnd > prefixStart) {
+                if (start < prefixStart) {
+                    scanTimelineSlice(db, start, prefixStart, false, step, hrHist, stats, hrPts);
+                }
+                TimelineCache mid = completedTimeline(db, (int)clampedSpan, step,
+                        prefixStart, prefixEnd, epoch);
+                stats[0] += mid.count;
+                if (mid.count > 0) {
+                    if (mid.low < stats[1]) stats[1] = mid.low;
+                    if (mid.high > stats[2]) stats[2] = mid.high;
+                    for (int b = 30; b <= 240; b++) hrHist[b] += mid.hist[b];
+                    for (int i = 0; i < mid.times.length; i++) {
+                        hrPts.put(new JSONArray().put(mid.times[i]).put(mid.bpms[i]));
+                    }
+                }
+                scanTimelineSlice(db, prefixEnd, now, true, step, hrHist, stats, hrPts);
+            } else {
+                scanTimelineSlice(db, start, now, true, step, hrHist, stats, hrPts);
+            }
+            hrCount = stats[0];
+            hrLow = stats[1];
+            hrHigh = stats[2];
+            hrMedian = PixelWellness.pulseMedian(hrHist, hrCount);
+            JSONObject hrObj = new JSONObject();
+            hrObj.put("n", hrCount);
+            hrObj.put("points", hrPts);
+            if (hrCount > 0) {
+                hrObj.put("low", hrLow);
+                hrObj.put("high", hrHigh);
+                hrObj.put("median", hrMedian);
+            }
+            if (epoch != wellness.pulseGeneration() || boundary != cutoff) return null;
+            return new JSONObject().put("span", span).put("start", start)
+                    .put("end", now).put("hr", hrObj).toString();
+        } catch (RuntimeException | JSONException unavailable) {
+            return null;
+        }
+    }
+
+    // Local to the foreground viewer. Never sent to a backup or paired report.
+    JSONObject liveSensors() throws JSONException {
+        long at = SystemClock.elapsedRealtime();
+        RecorderStats.SensorWindow w = stats.sensorWindow(at);
+        int code = sensorCode();
+        long lag = Math.max(0, at - radioAt);
+        return new JSONObject().put("at",System.currentTimeMillis())
+                .put("code",code).put("waitMs",code == 8 ? Math.max(0, retry * 1000L - lag) : 0)
+                .put("motion",w.motion).put("optical",w.optical).put("pairs",w.pairs)
+                .put("motionAge",w.motionAge).put("opticalAge",w.opticalAge);
+    }
+
+    String localSnapshot(int span, boolean includeStorage) {
         try {
             SQLiteDatabase db = getReadableDatabase();
             long now = System.currentTimeMillis() / 1000;
@@ -1364,47 +1697,17 @@ final class PixelStore extends SQLiteOpenHelper {
             String localMetrics = rolling + "\n" + PixelMetrics.day(
                     observedToday, activeToday, weightToday, activeThresholds[0]);
 
-            // Collect local timeline only when needed, caching completed middle buckets.
             long clampedSpan = Math.max(300, Math.min(span, 604800));
             long start = now - clampedSpan;
-            JSONArray hrPts = new JSONArray();
-            int hrCount = 0, hrLow = 999, hrHigh = 0;
-            Double hrMedian = null;
-            if (includeChart) {
-                long step = Math.max(1, clampedSpan / 360);
-                int[] hrHist = new int[256];
-                int[] stats = {0, 999, 0};
-                long completedSlot = now / 300 * 300;
-                long prefixUnit = step <= 300 && 300 % step == 0 ? 300 : step;
-                long prefixStart = ((start + prefixUnit - 1) / prefixUnit) * prefixUnit;
-                long prefixEnd = (completedSlot / step) * step;
-                if (clampedSpan > 300 && prefixEnd > prefixStart) {
-                    if (start < prefixStart) {
-                        scanTimelineSlice(db, start, prefixStart, false, step, hrHist, stats, hrPts);
-                    }
-                    TimelineCache mid = completedTimeline(db, (int)clampedSpan, step,
-                            prefixStart, prefixEnd, epoch);
-                    stats[0] += mid.count;
-                    if (mid.count > 0) {
-                        if (mid.low < stats[1]) stats[1] = mid.low;
-                        if (mid.high > stats[2]) stats[2] = mid.high;
-                        for (int b = 30; b <= 240; b++) hrHist[b] += mid.hist[b];
-                        for (int i = 0; i < mid.times.length; i++) {
-                            hrPts.put(new JSONArray().put(mid.times[i]).put(mid.bpms[i]));
-                        }
-                    }
-                    scanTimelineSlice(db, prefixEnd, now, true, step, hrHist, stats, hrPts);
-                } else {
-                    scanTimelineSlice(db, start, now, true, step, hrHist, stats, hrPts);
-                }
-                hrCount = stats[0];
-                hrLow = stats[1];
-                hrHigh = stats[2];
-                hrMedian = PixelWellness.pulseMedian(hrHist, hrCount);
-            }
             JSONObject out = new JSONObject();
             out.put("now", now);
-            out.put("retention", PixelRetention.snapshot(db, now, drive));
+            if (includeStorage) {
+                out.put("retention", storageView.snapshot(db, now, drive));
+                out.put("phoneDrain", phoneDrain.snapshot());
+                out.put("recorderStats", PhoneDrain.summary(this.stats.sample(SystemClock.elapsedRealtime()), null));
+                int code = sensorCode();
+                out.put("sensorCode",code).put("retrySeconds",code==8 ? retry : 0);
+            } else out.put("storageHidden", true);
             out.put("start", start);
             out.put("end", now);
             out.put("span", span);
@@ -1443,22 +1746,16 @@ final class PixelStore extends SQLiteOpenHelper {
             out.put("thresholds", thArr);
             out.put("dbMiB", Math.round((bytes / (double)MIB) * 10.0) / 10.0);
             out.put("unsent", Math.max(0, totalFrames - ack));
+            out.put("lastMacSync", lastMacSync);
             out.put("verified", verified);
             out.put("totalFrames", totalFrames);
             out.put("driveStatus", drive.status().trim());
             out.put("syncMessage", syncMessage.trim());
             out.put("historyStatus", historyMessage);
             out.put("warning", (warning + lost).trim());
-            JSONObject hrObj = new JSONObject();
-            hrObj.put("n", hrCount);
-            hrObj.put("points", hrPts);
-            if (hrCount > 0) {
-                hrObj.put("low", hrLow);
-                hrObj.put("high", hrHigh);
-                hrObj.put("median", hrMedian);
-            }
-            if (includeChart) out.put("hr", hrObj);
-            out.put("wellness", wellness(now));
+            JSONObject assessment = wellness(now);
+            if (assessment != null) out.put("wellness", assessment);
+            else out.put("savedWellness", wellness.saved(now, zone, thresholds, cutoff));
             metrics = localMetrics;
             return out.toString();
         } catch (RuntimeException | JSONException unavailable) {
@@ -1469,6 +1766,7 @@ final class PixelStore extends SQLiteOpenHelper {
     private void refresh(long delay) {
         if (!refreshPending.compareAndSet(false, true)) return;
         writer.schedule(() -> {
+            stats.count(RecorderStats.Count.REFRESHES);
             try {
                 SQLiteDatabase db = getReadableDatabase();
                 long pages = scalar(db, "PRAGMA page_count") - scalar(db, "PRAGMA freelist_count");

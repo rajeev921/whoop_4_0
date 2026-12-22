@@ -224,6 +224,26 @@ def packet_bounds(db, signature, lo, hi):
     def read(start, end):
         # The bytime covering index needs no packet payloads. In particular
         # a short first request must never group the whole retained archive.
+        # On large ranges GROUP BY sorts millions of computed keys. Walk
+        # half-open index ranges instead, jumping over gaps in sparse archives.
+        if (start >= 0 and end - start >= 6 * 3600
+                and db.execute("SELECT 1 FROM pragma_index_info('bytime') "
+                               "WHERE seqno=0 AND name='t'").fetchone()):
+            bucket = start
+            while bucket < end:
+                last, count = db.execute(
+                    "SELECT max(id),count(*) FROM packets WHERE t>=? AND t<?",
+                    (bucket, bucket + 300)).fetchone()
+                if count:
+                    bounds[bucket] = last, count
+                    bucket += 300
+                else:
+                    row = db.execute("SELECT t FROM packets WHERE t>=? AND t<? ORDER BY t LIMIT 1",
+                                     (bucket + 300, end)).fetchone()
+                    if not row:
+                        break
+                    bucket = int(row[0] // 300) * 300
+            return
         rows = db.execute("""SELECT CAST(t/300 AS INT)*300,max(id),count(*)
                           FROM packets WHERE t>=? AND t<? GROUP BY 1""", (start, end))
         for bucket, last, count in rows:
@@ -390,7 +410,21 @@ def readonly(path, *, check_same_thread=True):
 
 
 def info(db):
-    counts = dict(db.execute('SELECT kind,count(*) FROM packets GROUP BY kind'))
-    lo,hi = db.execute("SELECT min(t),max(t) FROM packets WHERE vals!='{}' AND kind NOT IN ('marker','event')").fetchone()
+    # Seek the next distinct key in the covering index instead of grouping
+    # every entry. Count each range under the same SQLite snapshot, including
+    # the nullable kind in older imports.
+    counts = dict(db.execute("""WITH RECURSIVE names(kind) AS (
+        SELECT min(kind) FROM packets
+        UNION ALL SELECT (SELECT min(p.kind) FROM packets p WHERE p.kind>names.kind)
+        FROM names WHERE kind IS NOT NULL)
+        SELECT kind,(SELECT count(*) FROM packets WHERE kind=names.kind)
+        FROM names WHERE kind IS NOT NULL
+        UNION ALL SELECT NULL,count(*) FROM packets WHERE kind IS NULL HAVING count(*)>0"""))
+    # A combined min/max visits every payload. Walk in from the two ends of
+    # the time index, within one statement so both refer to the same snapshot.
+    valid = "t IS NOT NULL AND vals!='{}' AND kind NOT IN ('marker','event')"
+    lo,hi = db.execute(f"""SELECT
+        (SELECT t FROM packets WHERE {valid} ORDER BY t LIMIT 1),
+        (SELECT t FROM packets WHERE {valid} ORDER BY t DESC LIMIT 1)""").fetchone()
     return dict(counts=counts, first=lo, last=hi,
                 demo=db.execute("SELECT v FROM meta WHERE k='device'").fetchone()[0]=='demo')

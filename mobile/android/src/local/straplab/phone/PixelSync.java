@@ -22,6 +22,8 @@ final class PixelSync {
     static final class Reports<T> {
         private WeakReference<T> session = new WeakReference<>(null);
         private int count;
+        boolean comparison, audit, rests, power, powerDetails, driveAware;
+        long nextCheck, nextPower;
         private final HashSet<String> reported = new HashSet<>();
         private List<String> pending;
 
@@ -29,6 +31,8 @@ final class PixelSync {
             if (session.get() != link) {
                 session = new WeakReference<>(link);
                 count = 0;
+                comparison = audit = rests = power = powerDetails = driveAware = false;
+                nextCheck = nextPower = 0;
                 reported.clear();
                 pending = null;
             }
@@ -53,6 +57,7 @@ final class PixelSync {
             }
             pending = null;
             if (grant == null) return;
+            driveAware = grant.has("ownerStamp");
             if (!Boolean.TRUE.equals(grant.opt("storageReport"))) count = 0;
             else count = Boolean.TRUE.equals(grant.opt("uploadReport")) ? UPLOAD_FIELDS : STORAGE_FIELDS;
         }
@@ -66,8 +71,21 @@ final class PixelSync {
                 && counters[6] <= 599 && counters[7] <= 12 && counters[8] <= MAX_EPOCH_SECOND);
     }
 
+    // Paired comparison only. Preserve the legacy row for older Mac sessions.
+    static JSONArray withRests(JSONArray audit, JSONArray episodes) throws JSONException {
+        JSONArray row = new JSONArray(), spans = new JSONArray();
+        for (int i=0; i<audit.length(); ++i) row.put(audit.get(i));
+        for (int i=0; i<episodes.length(); ++i) {
+            JSONObject e = episodes.getJSONObject(i);
+            spans.put(new JSONArray().put(e.getLong("start")).put(e.getLong("end"))
+                    .put(e.getInt("restMin")));
+        }
+        return row.put(spans);
+    }
+
     static final class Request {
         final long sentThrough, previousAck, after;
+        final long recoverable;
         final byte[] body;
 
         Request(String source, String mode, long ack, long after, List<Frame> frames) {
@@ -86,6 +104,25 @@ final class PixelSync {
 
         Request(String source, String mode, long ack, long after, List<Frame> frames,
                 List<String> used, boolean historyReady, long[] storage) {
+            this(source, mode, ack, after, frames, used, historyReady, storage, null);
+        }
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames,
+                List<String> used, boolean historyReady, long[] storage, JSONArray check) {
+            this(source,mode,ack,after,frames,used,historyReady,storage,check,null);
+        }
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames,
+                List<String> used, boolean historyReady, long[] storage, JSONArray check,
+                JSONArray power) {
+            this(source,mode,ack,after,frames,used,historyReady,storage,check,power,0,null,null);
+        }
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames,
+                List<String> used, boolean historyReady, long[] storage, JSONArray check,
+                JSONArray power, long recoverable, Boolean ownDrive, Frame liveProof) {
+            if (recoverable!=0 && (!frames.isEmpty() || recoverable<=ack)) throw new IllegalArgumentException();
+            this.recoverable=recoverable;
             if (!source.matches("[a-f0-9]{32}") || !mode.matches("off|live|claim|standby")
                     || ack < 0 || after < 0 || frames.size() > LIMIT || used.size() > LIMIT) {
                 throw new IllegalArgumentException();
@@ -96,6 +133,14 @@ final class PixelSync {
             StringBuilder buffer = new StringBuilder("{\"v\":1,\"source\":\"").append(source)
                     .append("\",\"mode\":\"").append(mode).append("\",\"after\":").append(after);
             if (historyReady) buffer.append(",\"historyReady\":true");
+            if (ownDrive!=null) buffer.append(",\"ownDrive\":").append(ownDrive);
+            if (liveProof!=null) {
+                if (recoverable==0 || ownDrive==null || !mode.equals("live") ||
+                        liveProof.seq<=ack) throw new IllegalArgumentException();
+                buffer.append(",\"liveProof\":").append(liveProof.json());
+            }
+            if (check != null) buffer.append(",\"phoneCheck\":").append(check);
+            if (power != null) buffer.append(",\"powerCheck\":").append(power);
             if (storage != null) {
                 if (!validStorage(storage)) throw new IllegalArgumentException();
                 buffer.append(",\"rrSources\":true,\"storage\":[");
@@ -188,11 +233,32 @@ final class PixelSync {
         }
     }
 
+    // A replacement snapshot of closed five-minute counters only. It cannot
+    // authorize cleanup, supply heartbeats, or advance either replica cursor.
+    static long[][] movementRows(JSONArray data, long boundary, long now) throws JSONException {
+        check(data.length() <= 16*288 && boundary > 0);
+        long[][] rows = new long[data.length()][3];
+        long last = 0;
+        for (int i=0; i<data.length(); i++) {
+            JSONArray row = data.getJSONArray(i);
+            check(row.length()==3);
+            long t = integer(row.get(0)), covered = integer(row.get(1)), active = integer(row.get(2));
+            check(t > last && t%300==0 && t >= (boundary+999)/1000 && t >= now-17*86400
+                    && t <= now-300 && covered >= 120 && covered <= 300 && active <= covered);
+            rows[i][0] = t;
+            rows[i][1] = covered;
+            rows[i][2] = active;
+            last = t;
+        }
+        return rows;
+    }
+
     static final class Reply {
         final long ack, verified, macVerified, after, since;
         final String role;
         final JSONObject drive;
-        final boolean usedAccepted;
+        final boolean usedAccepted, comparison, audit, rests, power, powerDetails;
+        final JSONArray movement;
         final HistoryReader.Grant history;
         final boolean more;
         final List<Observation> rows = new ArrayList<>();
@@ -213,6 +279,12 @@ final class PixelSync {
             check(integer(data.get("v")) == 1);
             role = data.getString("role");
             drive = data.optJSONObject("drive");
+            comparison = Integer.valueOf(1).equals(data.opt("phoneCheck"));
+            power = Integer.valueOf(1).equals(data.opt("powerCheck"));
+            powerDetails = power && Integer.valueOf(1).equals(data.opt("powerDetails"));
+            audit = comparison && Integer.valueOf(1).equals(data.opt("recoveryModel"));
+            rests = audit && Integer.valueOf(1).equals(data.opt("restModel"));
+            movement = comparison ? data.optJSONArray("movement") : null;
             usedAccepted = Boolean.TRUE.equals(data.opt("usedAccepted"));
             check(role.matches("mac|pixel|wait"));
             ack = integer(data.get("ack"));
@@ -227,10 +299,13 @@ final class PixelSync {
                     Math.toIntExact(integer(plan.get("pending"))),
                     Math.toIntExact(integer(plan.get("wrap"))), 0, 0);
             after = integer(data.get("after"));
-            check(ack <= request.sentThrough && ack <= highestLocalSeq
+            // An empty exchange can learn the Mac's actual durable Drive
+            // import. The phone never sends or fabricates that acknowledgment.
+            check(ack <= Math.max(request.sentThrough,request.recoverable) && ack <= highestLocalSeq
                     && verified <= ack && after >= request.after);
             check(data.get("more") instanceof Boolean);
-            more = data.getBoolean("more") || ack < highestLocalSeq;
+            more = data.getBoolean("more") || (ack < highestLocalSeq &&
+                    (request.recoverable==0 || ack>request.previousAck));
             JSONArray incoming = data.getJSONArray("rows");
             check(incoming.length() <= 512);
             long previous = request.after;

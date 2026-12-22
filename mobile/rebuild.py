@@ -47,12 +47,13 @@ def sdk_files(root, archives=None):
             stream.seek(0)
             with zipfile.ZipFile(stream) as archive:
                 if name == PLATFORM:
-                    archive.extract('android-36/android.jar', sdk)
+                    archive.extractall(sdk / 'platforms')
                 else:
                     for entry in archive.infolist():
                         dest = Path(archive.extract(entry, sdk / 'build-tools'))
                         if entry.external_attr >> 16 & 0o111:
                             dest.chmod(0o700)
+    (sdk/'build-tools/android-16').rename(sdk/'build-tools/36.0.0')
     return sdk
 
 
@@ -104,7 +105,7 @@ def rebuild(base, output, *, archives=None, fresh=False, renew_tls=False):
     cutoff = float((base/'collection-start').read_text('ascii'))
     if not 1577836800 <= cutoff <= time.time():
         raise ValueError('Restore the original collection boundary first')
-    for command in ('java', 'javac', 'keytool', 'openssl'):
+    for command in ('java', 'javac', 'keytool', 'openssl', 'gradle'):
         if not shutil.which(command):
             raise RuntimeError('Missing required tool ' + command)
     with tempfile.TemporaryDirectory() as folder:

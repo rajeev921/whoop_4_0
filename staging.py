@@ -177,6 +177,20 @@ def _motion_index(start, motion):
     return by_epoch
 
 
+def _heavy(mot):
+    if mot is None:
+        return False
+    mv, mf, count = mot[:3]
+    rotation, active = mot[3:5] if len(mot) >= 5 else (None, None)
+    return ((count >= 12 and mv is not None and mf is not None and (mv > 35 or mf > .50))
+            or (rotation is not None and active is not None and rotation > 15 and active > .30))
+
+
+def has_heavy_motion(motion):
+    """Keep conflicted 30-second epochs out of five-minute vital estimates."""
+    return any(_heavy(item[1:]) for item in motion or ())
+
+
 def _emission_log(probs, mot):
     emit = [math.log(max(1e-6, p)) for p in probs]
     if mot is None:
@@ -187,8 +201,7 @@ def _emission_log(probs, mot):
     # and elevates Awake during genuine wrist movement.
     accel = mv30 is not None and mf30 is not None
     gyro = wp90 is not None and wfrac is not None
-    if ((accel and (mv30 > 35.0 or mf30 > 0.50))
-            or (gyro and wp90 > 15.0 and wfrac > 0.30)):
+    if _heavy(mot):
         emit[0] += math.log(28.0)
         emit[2] += math.log(0.35)
         emit[3] += math.log(0.50)
@@ -252,8 +265,17 @@ def classify(start, end, rows, motion=None):
             states.extend(_viterbi_chunk(epochs[seg_start:idx], emissions[seg_start:idx]))
             seg_start = idx
     states.extend(_viterbi_chunk(epochs[seg_start:], emissions[seg_start:]))
+    # Resolve contradictions locally. Changing transition weights would
+    # relabel quiet neighbours too. A single wrist turn does not prove a
+    # wake-up, so leave a gap rather than assigning sleep or a wake spike.
+    active = {i for i in epochs if _heavy(mot_map.get(i))}
+    awake = {i for i, stage in zip(epochs, states) if stage == 0}
     segments = []
     for i, stage in zip(epochs, states):
+        if stage != 0 and i in active:
+            if not (i-1 in awake or i+1 in awake or i-1 in active or i+1 in active):
+                continue
+            stage = 0
         t = start + i*30
         label = LABELS[stage]
         if segments and segments[-1][2] == label and segments[-1][1] == t:

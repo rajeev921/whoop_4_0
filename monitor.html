@@ -66,6 +66,16 @@
 #night .legend{gap:12px}#night small{display:block;margin-top:12px}
 #retained{margin:16px 0}#retained select{min-height:44px}#retainedRows{margin-top:16px}
 #retainedRows .detail b{font-weight:550}#retainedRows .detail span{font-weight:620}
+#pixelDrain{margin:16px 0}
+.drainList{font-variant-numeric:tabular-nums;overflow-wrap:anywhere;line-height:1.45}
+.drainList .drainTotal{padding:14px 16px;margin:12px 0;background:var(--m3-surf2);border-radius:16px}
+.drainList strong{display:block;color:var(--m3-primary);font-size:clamp(20px,3vw,26px);letter-spacing:-.4px}
+.drainList label{display:flex;align-items:center;gap:12px;padding:12px 2px;cursor:pointer;border-bottom:1px solid var(--m3-outline-soft)}
+.drainList input[type=checkbox]{flex:none;width:19px;height:19px;accent-color:var(--m3-primary);margin:0}
+.drainList b,.drainList small{display:block}
+.drainList b{color:var(--m3-text);font-size:15px}
+.drainList small,#pixelDrain small{font-size:13px;color:var(--m3-dim)}
+#pixelDrain summary{padding-top:16px;cursor:pointer;font-weight:600}
 @media(max-width:580px){#retainedRows .detail{display:grid;gap:3px}#retainedRows .detail b{max-width:100%;text-align:left}}
 </style></head>
 <body><main><!--/phone--><!--phone:logo--><header><div class="logo"><svg width="35" height="35" viewBox="0 0 36 36"><rect width="36" height="36" rx="12" fill="#0f3731"/><path d="M5 19H11L15 9L20 27L24 15L27 19H31" stroke="#5ee3b8" stroke-width="2.6" fill="none" stroke-linejoin="round"/></svg>Strap Lab</div>
@@ -86,6 +96,13 @@
 <section class="hero"><div id="tabs" class="tags"></div><div id="primary"></div></section>
 <!--phone:power--><section class="box"><div class="cap">Power</div><h2 class="label">Battery observations</h2><div id="battery"></div></section>
 <!--/phone--></div>
+<section class="box" id="pixelDrain" hidden>
+ <div class="row"><div><div class="cap">Locked &amp; unplugged</div><h2 class="label">Pixel battery</h2></div><small id="pixelFresh"></small></div>
+ <small>Whole phone while recording with Bluetooth on. Select intervals to combine their measured time. Gaps between intervals are left out.</small>
+ <div class="drainList" id="pixelIntervals"></div>
+ <details><summary>Compare Mac sync modes</summary><div id="pixelComparison"></div>
+ <small>Only completed locks of at least one hour with reliable sensor coverage and no interruptions qualify. No sync alone cannot confirm the Mac was off.</small></details>
+</section>
 <section class="box matrix" id="matrix" hidden>
 <div class="row"><div><div class="cap">Last hour · two minutes per column</div><h2>Which signals arrived together?</h2></div><small id="overlap"></small></div>
 <div id="tracks"></div><input id="position" aria-label="Inspect a two-minute interval" type="range" min="0" max="29" value="29">
@@ -315,6 +332,82 @@ function draw(){
    (b.lastSync?detail('Last Pixel sync',dt(b.lastSync))+detail('Pixel frames verified on Drive',number(b.verified)+' / '+number(b.received)):'')+'</div>';
  }
  draw();
+}
+/*phone:drain*/
+// Both clients sum observed drops and elapsed time. Never average rates or
+// treat an unavailable charge counter as zero.
+function drainList(host,rows){
+ const signature=JSON.stringify(rows);
+ if(host.drainSignature===signature)return;
+ host.drainSignature=signature;
+ const previous=new Set([...host.querySelectorAll('input:checked')].map(i=>i.value));
+ host.replaceChildren();
+ if(!rows.length)return;
+ const duration=ms=>{
+  const m=Math.round(ms/60000);
+  return (m>=60?Math.floor(m/60)+' h ':'')+(m%60)+' min';
+ };
+ const stamp=t=>new Date(t*1000).toLocaleString(undefined,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+ const rates=(points,h,charge,chargeHours)=>{
+  const parts=[points>0?(points/h).toFixed(2).replace(/(\.\d)0$/,'$1')+'%/h':'% gauge unchanged'];
+  if(chargeHours)parts.push(charge>0?(charge/chargeHours).toFixed(1)+' mAh/h':'Charge counter unchanged');
+  return parts.join(' · ');
+ };
+ const total=document.createElement('div');
+ total.className='drainTotal';total.setAttribute('aria-live','polite');host.appendChild(total);
+ const inputs=rows.map(r=>{
+  const label=document.createElement('label'),input=document.createElement('input'),body=document.createElement('span');
+  input.type='checkbox';input.value=String(r.key??Math.round((r.end-r.durationMs/1000)/5));
+  input.checked=previous.has(input.value);
+  const h=r.durationMs/3600000,hasCharge=Number.isFinite(r.mahPerHour);
+  const line=document.createElement('b'),period=document.createElement('small'),quality=document.createElement('small');
+  line.textContent=rates(r.points,h,r.mahPerHour*h,hasCharge?h:0);
+  period.textContent=stamp(r.end-r.durationMs/1000)+' – '+stamp(r.end)+' · '+duration(r.durationMs);
+  quality.textContent=r.label;
+  body.append(period,line,quality);label.append(input,body);host.appendChild(label);
+  return input;
+ });
+ if(!inputs.some(i=>i.checked))inputs[0].checked=true;
+ function combine(){
+  const chosen=rows.filter((r,i)=>inputs[i].checked).sort((a,b)=>a.end-b.end);
+  if(!chosen.length){total.textContent='Select a locked interval.';return}
+  let ms=0,points=0,charge=0,chargeMs=0,last=0;
+  for(const r of chosen){
+   if(r.end*1000-r.durationMs<last-1000){total.textContent='Choose intervals that do not overlap.';return}
+   last=r.end*1000;
+   ms+=r.durationMs;points+=r.points;
+   if(Number.isFinite(r.mahPerHour)){chargeMs+=r.durationMs;charge+=r.mahPerHour*r.durationMs/3600000}
+  }
+  const top=document.createElement('strong'),meta=document.createElement('small');
+  top.textContent=rates(points,ms/3600000,charge,chargeMs/3600000);
+  meta.textContent=duration(ms)+' measured · '+(points?points+' percentage point'+(points===1?'':'s')+' used':'No whole % drop')+
+   (chargeMs?' · '+charge.toFixed(1)+' mAh'+(chargeMs<ms?' over '+duration(chargeMs):''):'');
+  total.replaceChildren(top,meta);
+ }
+ host.onchange=combine;combine();
+}
+/*/phone*/
+async function loadPixelPower(){
+ if(document.hidden||!token)return;
+ const panel=el('pixelDrain');
+ try{
+  const res=await fetch('/api/pixel-power',{headers:{Authorization:'Bearer '+token}});
+  const p=res.ok?await res.json():{};
+  if(!p.intervals?.length){panel.hidden=true;el('pixelIntervals').replaceChildren();el('pixelIntervals').drainSignature=null;return}
+  const reasons=['Earlier report','Under 1 hour','Recording restarted or stopped','Low sensor coverage',
+   'Sensor gap or write error','Sync interrupted','Earlier version','Mixed Mac sync','In progress or interrupted'];
+  const sync=['','Regular Mac sync','No Mac sync','Mixed Mac sync'];
+  el('pixelFresh').textContent=(p.age>150?'Last saved · ':'Synced · ')+dt(p.received);
+  drainList(el('pixelIntervals'),p.intervals.map(r=>({...r,label:
+   r.group===1||r.group===2?sync[r.group]+' · Included in comparison':
+   [sync[r.sync],r.reason===7?'':reasons[r.reason],'Measurement only'].filter(Boolean).join(' · ')})));
+  const avg=g=>!g.locks?'No qualifying locks':[
+   g.percentPerHour?g.percentPerHour.toFixed(2)+'%/h':'% gauge unchanged',
+   g.mahPerHour?g.mahPerHour.toFixed(1)+' mAh/h ('+g.chargeLocks+')':g.chargeLocks?'Charge counter unchanged':'',
+   g.locks+' lock'+(g.locks===1?'':'s')].filter(Boolean).join(' · ');
+  el('pixelComparison').innerHTML=detail(sync[1],avg(p.regularSync))+detail(sync[2],avg(p.noSync));
+  panel.hidden=false;
+ }catch{el('pixelFresh').textContent='Offline · saved readings'}
 }
 async function load(){
  if(busy)return; busy=true;
@@ -593,6 +686,7 @@ if(portableData){
  window.addEventListener('resize',()=>{if(data)draw()});
  el('axis').onclick=cycleAxis;
  el('portable').onclick=downloadSnapshot;
+ loadPixelPower();setInterval(loadPixelPower,60000);
  setInterval(currentPulse,1000);
  load();setInterval(()=>{if(!document.hidden&&span<=21600)load()},5000);
  setInterval(()=>{if(!document.hidden&&span>21600)load()},120000);

@@ -164,9 +164,15 @@
 <small id="sleepCredit">Training data from Olivia Walch’s PhysioNet sleep-accel v1.0.0
 <span>https://physionet.org/content/sleep-accel/1.0.0/</span> under ODC-By 1.0
 <span>https://opendatacommons.org/licenses/by/1-0/</span></small></div>
-<div><h3>Sleep &amp; possible naps · 7 days</h3>
+<div><h3>Sleep &amp; possible naps · 8 days</h3>
 <div id="sleepList" class="sleep-list" role="group" aria-label="Select a wake date"></div>
-<p class="note">Select a wake date to review the timeline. Quiet wakefulness can look like a nap. Short rests are shown separately and do not count toward recovery.</p>
+<p class="note">Select a wake date to see each rest. Daily sleep includes estimated sleep in separate rests with enough coverage. Recovery uses the main rest only. Quiet wakefulness can look like a nap.</p>
+<details id="pairedCheck" hidden>
+<summary>Compare Pixel and Mac</summary>
+<p id="pairedSummary" class="note"></p>
+<div id="pairedRows" style="font-size:13px;font-variant-numeric:tabular-nums"></div>
+<p class="note">Recovery comes from the Pixel. The two time ranges compare Pixel quiet rest with Mac sleep staging. * The Pixel used some synced movement from the Mac.</p>
+</details>
 <h3>Sleep plan</h3><div id="coachPlan"></div>
 <!--/phone--><div data-control>
 <form id="sleepPlan"><label>Goal · min<input id="planGoal" type="number" min="240" max="840" required></label><label>Wake · Berlin<input id="planWake" type="time" required></label><button>Save plan</button></form>

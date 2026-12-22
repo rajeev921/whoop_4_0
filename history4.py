@@ -1,6 +1,7 @@
 """One-device, bounded WHOOP4 history recovery. No implicit enrollment."""
 from contextlib import closing
 import hashlib
+from itertools import groupby
 import json
 from pathlib import Path
 import struct
@@ -30,6 +31,8 @@ class Recovery:
         self.expected = None
         self.replay = replay
         self.retry_at = None
+        self.missing_phone_edge = None
+        self.next_edge_check = 0
         self.ready_at = 0
         self.command = 7
         self.deadline = 0
@@ -155,7 +158,8 @@ class Recovery:
             self.report('Saving new history' if confirmed_new else 'Releasing pre-reset history')
         elif cursor != plan['cursor']:
             if not self._reconcile_phone(cursor):
-                self.pause('cursor did not match readback')
+                self.pause('waiting for verified Pixel history' if self.missing_phone_edge is not None
+                           else 'cursor did not match readback')
                 return
         elif pending:
             # Previous write never reached the strap. Require a complete replay.
@@ -179,6 +183,28 @@ class Recovery:
         self.report('Inspecting history')
         if not self.requested:
             self.command = 22
+
+    def _wait_for_phone(self, position):
+        # A fresh range query alone cannot supply the absent phone batch.
+        # Watch its first missing edge locally and keep a bounded BLE recheck.
+        now = time.monotonic()
+        self.missing_phone_edge = position
+        self.next_edge_check = now + 5
+        self.retry_at = now + 300
+
+    def retry_due(self, now):
+        if self.retry_at is None:
+            return False
+        if now >= self.retry_at:
+            return True
+        if self.missing_phone_edge is None or now < self.next_edge_check:
+            return False
+        self.next_edge_check = now + 5
+        # This is only a wakeup. A new range read and full chain validation
+        # are still required. Never acknowledge or advance on this hint.
+        return self.store.db.execute(
+            'SELECT 1 FROM pixel_history_batches WHERE wrap=? AND start=? LIMIT 1',
+            (self.plan['wrap'], self.missing_phone_edge)).fetchone() is not None
 
     def _reconcile_phone(self, cursor):
         """Account for already archived phone batches up to this range read only."""
@@ -216,22 +242,30 @@ class Recovery:
                                  WHERE wrap=? AND start>=? AND start<? AND stop>?
                                  ORDER BY start,stop,samples""",
                               (plan['wrap'], previous - 13, cursor, previous))
-            for start, stop, count in rows:
-                if not (all(type(v) is int for v in (start, stop, count))
-                        and 1 <= stop - start <= 14 and stop <= cursor
-                        and 0 <= count <= min(128, (stop - start) * 10)):
-                    return False
+            for start, group in groupby(rows, key=lambda row: row[0]):
+                spans = [tuple(row) for row in group]
+                for _, stop, count in spans:
+                    if not (all(type(v) is int for v in (start, stop, count))
+                            and 1 <= stop - start <= 14 and stop <= cursor
+                            and 0 <= count <= min(128, (stop - start) * 10)):
+                        return False
+                if len(spans) > 1:
+                    import pixel_sync
+                    if start != position or not pixel_sync.proven_extension(
+                            db, plan['since'], plan['wrap'], spans):
+                        return False
+                _, stop, count = spans[-1]
                 if pending and start == previous and stop == pending and count == plan['pendingNew']:
                     continue  # Pixel replay of the exact pending span. Count it once.
                 if start != position:
                     if start > position:
-                        self.retry_at = time.monotonic() + 30
+                        self._wait_for_phone(position)
                     return False
                 position, samples = stop, samples + count
             if position != cursor:
                 # The strap can be in range before the phone finishes syncing.
                 # Retry the normal range check. Never resend a receipt here.
-                self.retry_at = time.monotonic() + 30
+                self._wait_for_phone(position)
                 return False
             updated = dict(plan)
             confirmed_new = self._confirm_plan(updated, pending) if pending else None

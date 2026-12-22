@@ -156,6 +156,103 @@ def _batch_proof(db, source, seq, raw):
                (source, seq, start, stop, wrap, len(samples)))
 
 
+def proven_extension(db, since, wrap, spans):
+    """Two spans can start at one page after an interrupted receipt.
+
+    Only the original shorter body (including events) can prove a prefix.
+    For a compacted replay, re-hash those same bytes with the *replay's*
+    arrival time and check the archived phone digest and any fingerprint. Nothing
+    here acknowledges data, issues commands or modifies the proof tables.
+    """
+    if len(spans) != 2 or spans[0][1] >= spans[1][1]:
+        return False
+    start = spans[0][0]
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'pixel_packets', 'pixel_sources', 'pixel_history_sources'} <= tables:
+        return False
+    markers = db.execute("""SELECT source,seq,start,stop,samples FROM pixel_history_batches
+        WHERE wrap=? AND start=? ORDER BY seq""", (wrap, start)).fetchall()
+    if (sorted({tuple(r[2:]) for r in markers}) != spans
+            or len({r[0] for r in markers}) != 1):
+        return False
+    source = markers[0][0]
+    binding = db.execute("""SELECT h.boundary,s.verified,s.ack FROM pixel_history_sources h
+        JOIN pixel_sources s USING(source) WHERE h.source=? AND h.since=? AND h.wrap=?""",
+                         (source, since, wrap)).fetchone()
+    if not binding or start <= binding[0] or markers[-1][1] > binding[2]:
+        return False
+    high = db.execute("SELECT v FROM meta WHERE k='mac_verified_packet_id'").fetchone()
+    records = """SELECT p.channel,p.raw,p.received,x.digest,p.id,p.fingerprint FROM pixel_packets x
+        JOIN packets p ON p.id=x.packet_id WHERE x.source=? AND x.seq BETWEEN ? AND ?
+        ORDER BY x.seq"""
+    bodies, sizes = [], {}
+    previous = 0
+    try:
+        for _, seq, _, stop, samples in markers:
+            if stop < previous:
+                return False  # A shorter suffix after an extension is ambiguous.
+            previous = stop
+            marker = db.execute(records, (source, seq, seq)).fetchone()
+            if not marker or marker[0] != 'history-end' or len(marker[1]) != 40:
+                return False
+            channel, raw, received, digest, _, _ = marker
+            _history_values(channel, raw, since, received)
+            first, count = struct.unpack_from('<II', raw)
+            if (first != start or struct.unpack_from('<II', raw, 25) != (stop, wrap)
+                    or retention._phone_digest(received, channel, raw) != digest
+                    or not 1 <= count <= 256 or seq-count <= (bodies[-1][0] if bodies else 0)
+                    or sizes.setdefault(stop, count) != count):
+                return False
+            rows = db.execute(records, (source, seq-count, seq-1)).fetchall()
+            if len(rows) != count or sum(r[0] == 'history' for r in rows) != samples:
+                return False
+            bodies.append((seq, marker[4], rows))
+
+        # DISTINCT spans alone cannot prove duplicate contents. Keep one
+        # intact short original and compare every record of every replay.
+        # With multiple long copies the suffix must be provable too.
+        short, extended = sizes[spans[0][1]], sizes[spans[1][1]]
+        if short >= extended:
+            return False
+        prefix = [(r[0], r[1]) for r in bodies[0][2]]
+        if not all(raw for _, raw in prefix):
+            return False
+        long_bodies = [rows for _, _, rows in bodies if len(rows) == extended]
+        if len(long_bodies) > 1:
+            for i in range(short, extended):
+                original = next(((rows[i][0], rows[i][1]) for rows in long_bodies if rows[i][1]), None)
+                if original is None:
+                    return False
+                prefix.append(original)
+        for seq, marker_id, rows in bodies:
+            for i, (channel, raw, received, digest, packet, fingerprint) in enumerate(rows):
+                if channel not in ('history', 'history-event') or received < since:
+                    return False
+                if i < len(prefix):
+                    name, original = prefix[i]
+                    if channel != name or (raw and raw != original):
+                        return False
+                else:
+                    original = raw
+                if raw == b'':
+                    # The 48 h pass keeps x.digest instead of duplicating
+                    # the same proof in retained_waves for Pixel packets.
+                    if (not high or marker_id > int(high[0])
+                            or packet > int(high[0]) or not seq <= binding[1] <= binding[2]
+                            or not isinstance(digest, bytes) or len(digest) != 32):
+                        return False
+                    if i >= len(prefix):
+                        continue  # Validated on import. Only the prefix is being compared.
+                    if fingerprint is not None and fingerprint != hashlib.sha256(original).digest():
+                        return False
+                _history_values(channel, original, since, received)
+                if retention._phone_digest(received, channel, original) != digest:
+                    return False
+    except (ValueError, TypeError, OverflowError, struct.error):
+        return False
+    return True
+
+
 def _history_grant(base, db, pin, since, source):
     # Explicit, per-archive and per-installation consent. Never enable this
     # for a fresh installation or derive consent from general BLE access.
@@ -344,14 +441,17 @@ def _history_available(db, now):
     if (not isinstance(plan, dict) or plan.get('archive_after') is not True or plan.get('finished')
             or plan.get('since') is None or plan['since'] != ownership.cutoff(db)):
         return False
+    standard = None
     for (value,) in db.execute("""SELECT vals FROM packets WHERE t BETWEEN ? AND ?
                AND kind IN ('battery','vendor-battery','event') ORDER BY t DESC LIMIT 50""",
                                    (now-180, now+5)):
         v = json.loads(value)
-        charge = v.get('strap_charge', v.get('vendor_battery', v.get('battery')))
+        charge = v.get('strap_charge', v.get('vendor_battery'))
         if charge is not None:
             return charge > 25
-    return True
+        if standard is None:
+            standard = v.get('battery')
+    return standard is None or standard > 25
 
 
 def _active_burst(kind, raw):
@@ -445,7 +545,7 @@ def _heartbeat(db, source, mode, now, controls, recording, phone_history=False):
 
 def sync(base: Path, request: dict) -> dict:
     if (not isinstance(request, dict)
-            or set(request) - {'historyReady', 'rrSources'} != {'v', 'source', 'mode', 'after', 'rows'}
+            or set(request) - {'historyReady', 'rrSources', 'liveProof'} != {'v', 'source', 'mode', 'after', 'rows'}
             or type(request.get('rrSources', False)) is not bool
             or type(request.get('historyReady', False)) is not bool
             or type(request['v']) is not int or request['v'] != 1
@@ -461,6 +561,13 @@ def sync(base: Path, request: dict) -> dict:
     if not re.fullmatch('[a-f0-9]{64}', pin) or not 1577836800 <= since <= now:
         raise ValueError('Invalid collection identity')
     packets = decode_batch(request['rows'], since, now)
+    proof = None
+    if 'liveProof' in request:
+        if packets or request['mode'] != 'live':
+            raise ValueError('Unexpected catch-up pulse')
+        proof = _decode(request['liveProof'], since, now)
+        if proof[2] not in ('standard', 'realtime'):
+            raise ValueError('Expected pulse')
     path = (base / 'strap.sqlite').resolve().as_uri() + '?mode=rw'
     source = request['source']
     with closing(sqlite3.connect(path, uri=True, timeout=4)) as db:
@@ -495,8 +602,13 @@ def sync(base: Path, request: dict) -> dict:
                                   through=max(through,excluded.through)""",
                                (source, packets[0][0]-1))
             lease_time = time.time()
+            # A returning Pixel may already have verified and retired weeks of
+            # frames. A live sample establishes liveness only. It never enters
+            # _import(), covers a missing sequence, or grants cleanup.
+            catching_up = bool(proof and proof[0] > ack and abs(proof[1] - lease_time) <= 15
+                               and _recording_progress([proof], proof[0], lease_time, None))
             role = _heartbeat(db, source, request['mode'], lease_time,
-                              controls, _recording_progress(packets, ack, lease_time, prior),
+                              controls, catching_up or _recording_progress(packets, ack, lease_time, prior),
                               bool(grant and request.get('historyReady')))
         # The transaction and its FULL sync have completed. Read pagination
         # outside the write lock so the receiver can continue processing BLE.
@@ -533,6 +645,16 @@ class Handoff:
                                  WHERE slot=1""").fetchone()
         return bool(row and 0 <= time.time()-row[1] < HEARTBEAT_TTL
                     and row[0] in ('claim', 'live'))
+
+    def waking_from_standby(self, prior):
+        """A sleeping Mac may wake before its Wi-Fi session can reconnect."""
+        now = time.time()
+        if prior is None or now - prior < HEARTBEAT_TTL:
+            return False
+        row = self.db.execute("""SELECT mode, updated, released, fallback
+                                 FROM pixel_lease WHERE slot=1""").fetchone()
+        return bool(row and row[0] == 'live' and 0 <= prior-row[1] < HEARTBEAT_TTL
+                    and row[2] and not row[3])
 
     def released(self):
         """Only call after the BLE context manager and all cleanup have exited."""

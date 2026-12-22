@@ -29,6 +29,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.WebChromeClient;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -57,6 +58,7 @@ import javax.net.ssl.SSLException;
 public final class MainActivity extends Activity implements RecorderService.Viewer {
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static final ExecutorService LOCAL_IO = Executors.newSingleThreadExecutor();
+    private static final ExecutorService CHART_IO = Executors.newSingleThreadExecutor();
     private static final int ACCESS_BT = 31;
     private static final int PAPER = Color.rgb(243,246,244);
     private static final int PAPER_DARK = Color.rgb(12,18,17);
@@ -72,17 +74,25 @@ public final class MainActivity extends Activity implements RecorderService.View
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable tick = () -> sync(null, false);
     private WebView web;
+    private LinearLayout root;
+    private TextView displayNotice;
+    private long nextAutoReload;
+    private int rejectedSnapshots;
+    private final Runnable renderTimeout = () -> recoverDisplay(false);
+    private final Runnable storageTimeout = () -> notice("Waiting for local readings. Tap to refresh.");
     private Button macButton, strapButton, periodButton;
     private MacClient client;
     private String recorderStatus = "";
     private AlertDialog strapDialog, modeDialog;
     private final Runnable summaryTick = this::refreshSummary;
-    private AlertDialog pairingDialog;
+    private AlertDialog pairingDialog, connectionDialog;
     private int period;
     private boolean ready, visible, syncing, direct, manualSync, starting, reconnectPending;
     private boolean sensorTab;
     private volatile boolean viewBursts;
     private long nextChartAt;
+    private boolean chartPending;
+    private int chartGeneration;
     private int offlineFailures;
     private RecordingMode pendingPermission;
     private volatile int generation, summaryGeneration;
@@ -102,13 +112,15 @@ public final class MainActivity extends Activity implements RecorderService.View
         period = Arrays.binarySearch(PERIODS, prefs.getInt("periodSeconds", 21600));
         if (period < 0) period = 2;
 
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(darkMode() ? PAPER_DARK : PAPER);
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER);
         bar.setPadding(dp(10),dp(8),dp(10),dp(6));
         macButton = button(bar, 1, true, v -> {
+            nextChartAt = 0;
+            refreshSummary();
             if (client.paired()) sync(null, true);
             else enterCode();
         });
@@ -119,8 +131,13 @@ public final class MainActivity extends Activity implements RecorderService.View
         periodButton = button(bar, .81f, false, v -> choosePeriod());
         periodButton.setContentDescription("Phone history, report time window and pairing options");
         root.addView(bar);
-        web = new WebView(this);
-        root.addView(web, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        displayNotice = new TextView(this);
+        displayNotice.setTextColor(darkMode() ? MINT : INK_TEXT);
+        displayNotice.setGravity(Gravity.CENTER);
+        displayNotice.setPadding(dp(12), dp(12), dp(12), dp(12));
+        displayNotice.setVisibility(View.GONE);
+        displayNotice.setOnClickListener(v -> recoverDisplay(true));
+        root.addView(displayNotice);
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 30) edgeToEdge(root);
         buttons();
@@ -181,9 +198,54 @@ public final class MainActivity extends Activity implements RecorderService.View
         }
     }
 
+    private void notice(String text) {
+        if (!visible || isDestroyed()) return;
+        displayNotice.setText(text);
+        displayNotice.setVisibility(View.VISIBLE);
+    }
+
+    private void discardDisplay() {
+        generation++;
+        summaryGeneration++;
+        chartGeneration++;
+        viewBursts = ready = syncing = reconnectPending = false;
+        ui.removeCallbacks(tick);
+        ui.removeCallbacks(summaryTick);
+        ui.removeCallbacks(renderTimeout);
+        ui.removeCallbacks(storageTimeout);
+        WebView old = web;
+        web = null;
+        if (old != null) {
+            if (old.getParent() instanceof ViewGroup) ((ViewGroup)old.getParent()).removeView(old);
+            old.destroy();
+        }
+    }
+
+    // Replace only the UI. Never restart recording, reset pairing, or repeat
+    // a pairing code. Bound retries if a bad page repeatedly fails to load.
+    private void recoverDisplay(boolean manual) {
+        if (!visible || isDestroyed()) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!manual && now < nextAutoReload) {
+            notice("Dashboard unavailable. Tap to reload.");
+            return;
+        }
+        nextAutoReload = now + 60_000;
+        discardDisplay();
+        notice("Reloading local readings…");
+        sensorTab = false;
+        rejectedSnapshots = 0;
+        nextChartAt = 0;
+        buttons();
+        initRenderer();
+        ui.postDelayed(renderTimeout, 15_000);
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     @SuppressWarnings("deprecation")
     private void initRenderer() {
+        web = new WebView(this);
+        root.addView(web, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         web.setBackgroundColor(darkMode() ? PAPER_DARK : PAPER);
         web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         WebSettings settings = web.getSettings();
@@ -199,15 +261,21 @@ public final class MainActivity extends Activity implements RecorderService.View
         // or permission to control recording is exposed to the WebView.
         web.setWebChromeClient(new WebChromeClient() {
             @Override public void onReceivedTitle(WebView w, String title) {
-                boolean sensor = "Strap Lab · Sensor".equals(title);
-                if (sensorTab == sensor || isDestroyed()) return;
-                sensorTab = sensor;
-                viewBursts = sensor && ready && visible;
-                nextChartAt = 0;
-                refreshSummary();
+                if (w == web && !isDestroyed() && ("Strap Lab · Sensor".equals(title)
+                        || "Strap Lab · Health".equals(title))) {
+                    selectSensor("Strap Lab · Sensor".equals(title));
+                }
             }
         });
         web.setWebViewClient(new WebViewClient() {
+            @Override public boolean onRenderProcessGone(WebView w, RenderProcessGoneDetail detail) {
+                if (w == web) {
+                    discardDisplay();
+                    buttons();
+                    if (visible) ui.post(() -> { if (web == null) recoverDisplay(false); });
+                }
+                return true;
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
                 return true;
             }
@@ -215,7 +283,8 @@ public final class MainActivity extends Activity implements RecorderService.View
                 return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
             }
             @Override public void onPageFinished(WebView w, String url) {
-                if (ready || isDestroyed()) return;
+                if (w != web || ready || isDestroyed()) return;
+                ui.removeCallbacks(renderTimeout);
                 ready = true;
                 viewBursts = sensorTab && visible;
                 buttons();
@@ -231,9 +300,9 @@ public final class MainActivity extends Activity implements RecorderService.View
                     if (saved == null) return;
                     Report prepared = new Report(saved);
                     ui.post(() -> {
-                        if (isDestroyed()) return;
-                        web.evaluateJavascript(prepared.script, result -> {
-                            if (!isDestroyed() && "true".equals(result)) applyZones(prepared);
+                        if (w != web || isDestroyed()) return;
+                        w.evaluateJavascript(prepared.script, result -> {
+                            if (w == web && !isDestroyed() && "true".equals(result)) applyZones(prepared);
                         });
                     });
                 });
@@ -247,10 +316,9 @@ public final class MainActivity extends Activity implements RecorderService.View
             page = page.replace("<head>", "<head>" + policy);
             web.loadDataWithBaseURL("https://straplab.invalid/", page, "text/html", null, null);
         } catch (IOException missing) {
-            TextView failed = new TextView(this);
-            failed.setText("Strap Lab could not load its bundled dashboard.");
-            failed.setGravity(Gravity.CENTER);
-            setContentView(failed);
+            // Keep the dashboard container attached so a retry can replace
+            // this WebView even if the first asset read failed.
+            notice("Could not load the local dashboard. Tap to reload.");
         }
     }
 
@@ -260,7 +328,8 @@ public final class MainActivity extends Activity implements RecorderService.View
 
     private void message(String text, boolean connected) {
         if (ready && !isDestroyed()) {
-            web.evaluateJavascript("window.strapStatus(" + quote(text) + "," + connected + ")", null);
+            web.evaluateJavascript("window.strapStatus(" + quote(text) + "," + connected
+                    + "," + client.paired() + ")", null);
         }
     }
 
@@ -274,8 +343,7 @@ public final class MainActivity extends Activity implements RecorderService.View
     private String pairMessage() {
         return "Enter the 10 digits from your own Mac on trusted Wi-Fi. "
                 + "Pairing syncs health data both ways automatically, including raw phone readings. "
-                + "Your Mac can enable encrypted Google Drive backup over Wi-Fi or mobile data.\n\n"
-                + client.addressHint();
+                + "Your Mac can enable encrypted Google Drive backup over Wi-Fi or mobile data.";
     }
 
     private void listen() {
@@ -283,7 +351,7 @@ public final class MainActivity extends Activity implements RecorderService.View
             if (!visible || isDestroyed()) return;
             if (pairingDialog != null) pairingDialog.setMessage(pairMessage());
             if (!syncing && !client.paired() && !client.awaitingReceipt()) {
-                message("Tap Pair Mac. " + client.addressHint(), false);
+                message("Tap Pair Mac for first-time setup on trusted Wi-Fi.", false);
             } else if (client.connected() && (client.paired() || client.awaitingReceipt())) {
                 if (syncing) {
                     reconnectPending = true;
@@ -300,7 +368,7 @@ public final class MainActivity extends Activity implements RecorderService.View
         listen();
         buttons();
         if (client.paired() || client.awaitingReceipt()) sync(null, false);
-        else message("Tap Pair Mac. " + client.addressHint(), false);
+        else message("Tap Pair Mac for first-time setup on trusted Wi-Fi.", false);
     }
 
     private boolean current(int ticket) {
@@ -332,7 +400,8 @@ public final class MainActivity extends Activity implements RecorderService.View
             } catch (SSLException certificate) {
                 failure(ticket, "Could not verify the paired Mac. Check the app and Mac pairing details.", 30000);
             } catch (IOException | JSONException | SecurityException unavailable) {
-                failure(ticket, "Waiting for your Mac to connect. " + client.addressHint(), -1);
+                failure(ticket, client.paired() ? "Mac report delayed. Keeping the last saved view."
+                        : "Waiting for your Mac on trusted Wi-Fi.", -1);
             }
         });
     }
@@ -421,12 +490,21 @@ public final class MainActivity extends Activity implements RecorderService.View
         for (int i = 0; i < LABELS.length; i++) {
             options.getMenu().add(1, i + 1, i, LABELS[i]).setCheckable(true).setChecked(i == period);
         }
-        options.getMenu().add(2, 10, 10, client.paired() ? "Pair Mac again" : "Pair Mac")
-                .setEnabled(!syncing);
+        options.getMenu().add(2, 12, 8, "Drive backup");
+        options.getMenu().add(2, 11, 9, "Reload local dashboard");
+        options.getMenu().add(2, 10, 10, client.paired() ? "Mac connection" : "Pair Mac")
+                .setEnabled(client.paired() || !syncing);
         options.setOnMenuItemClickListener((MenuItem item) -> {
-            if (item.getItemId() == 10) enterCode();
+            if (item.getItemId() == 12) {
+                DriveConsent.start(this);
+            } else if (item.getItemId() == 11) recoverDisplay(true);
+            else if (item.getItemId() == 10) {
+                if (client.paired()) showConnection();
+                else enterCode();
+            }
             else {
                 period = item.getItemId() - 1;
+                chartGeneration++;
                 nextChartAt = 0;
                 offlineFailures = 0;
                 getPreferences(MODE_PRIVATE).edit().putInt("periodSeconds",PERIODS[period]).apply();
@@ -437,6 +515,45 @@ public final class MainActivity extends Activity implements RecorderService.View
             return true;
         });
         options.show();
+    }
+
+    void backupMode(DriveBackup.Mode mode) {
+        DriveConsent.show(this,"See Sensor → Sync & storage for backup status.");
+        LOCAL_IO.execute(()->{
+            try { PixelStore.get(this).backupMode(mode); }
+            catch (RuntimeException unavailable) {
+                ui.post(()->DriveConsent.show(this,"Storage unavailable. Please reconnect Drive."));
+            }
+        });
+    }
+
+    private void showConnection() {
+        if (!visible || connectionDialog != null) return;
+        AlertDialog prompt = new AlertDialog.Builder(this)
+                .setTitle(client.connected() ? "Mac connected" : "Mac paired")
+                .setMessage("While recording, your Pixel syncs in the background when the Mac is reachable "
+                        + "on trusted Wi-Fi. Sync Mac refreshes the report. No address or new code is needed.\n\n"
+                        + "Only replace pairing if you changed Macs or lost the original enrollment.")
+                .setPositiveButton("Done", null)
+                .setNeutralButton("Troubleshoot", (d, which) -> {
+                    AlertDialog details = new AlertDialog.Builder(this).setTitle("Mac discovery")
+                            .setMessage("Check that the Mac helper is running on the same private Wi-Fi. "
+                                    + "If discovery is blocked, Pixel Address on the Mac can use this fallback.\n\n"
+                                    + client.addressHint())
+                            .setPositiveButton("Done", null)
+                            .setNegativeButton("Replace pairing…", (p, action) -> {
+                                if (syncing) Toast.makeText(this, "Wait for the current refresh to finish.", Toast.LENGTH_SHORT).show();
+                                else enterCode();
+                            }).create();
+                    displayConnection(details);
+                }).create();
+        displayConnection(prompt);
+    }
+
+    private void displayConnection(AlertDialog prompt) {
+        connectionDialog = prompt;
+        prompt.setOnDismissListener(d -> { if (connectionDialog == prompt) connectionDialog = null; });
+        prompt.show();
     }
 
     private void enterCode() {
@@ -454,7 +571,8 @@ public final class MainActivity extends Activity implements RecorderService.View
         code.setHint("10 digits");
         AlertDialog prompt = new AlertDialog.Builder(this).setTitle("Pair with your Mac")
                 .setMessage(pairMessage())
-                .setView(code).setPositiveButton("Pair", null).setNegativeButton("Cancel",null).create();
+                .setView(code).setPositiveButton("Pair", null).setNegativeButton("Cancel",null)
+                .setNeutralButton("Wi-Fi help", null).create();
         pairingDialog = prompt;
         prompt.setOnDismissListener(d -> {
             code.getText().clear();
@@ -462,6 +580,8 @@ public final class MainActivity extends Activity implements RecorderService.View
             if (!syncing) schedule(15000);
         });
         prompt.show();
+        prompt.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v ->
+                prompt.setMessage(pairMessage() + "\n\nManual discovery only · " + client.addressHint()));
         prompt.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String digits = code.getText().toString().replace(" ", "");
             if (!digits.matches("[0-9]{10}")) {
@@ -529,46 +649,123 @@ public final class MainActivity extends Activity implements RecorderService.View
         try {
             RecorderService.start(this, choice);
             starting = true;
-            web.evaluateJavascript("window.scrollTo(0,0)",null);
+            // The permission dialog can outlive the renderer.
+            if (ready) web.evaluateJavascript("window.scrollTo(0,0)",null);
         } catch (IllegalStateException | SecurityException unavailable) {
             recordingFailure("Phone recording unavailable. Check app permissions.");
         }
     }
 
+    private void selectSensor(boolean sensor) {
+        if (sensorTab == sensor) return;
+        sensorTab = sensor;
+        chartGeneration++;
+        viewBursts = sensor && ready && visible;
+        nextChartAt = 0;
+        refreshSummary();
+    }
+
     private void refreshSummary() {
         ui.removeCallbacks(summaryTick);
         if (!visible || !ready || isDestroyed()) return;
+        ui.removeCallbacks(storageTimeout);
+        ui.removeCallbacks(renderTimeout);
+        ui.postDelayed(storageTimeout, 12_000);
         int span = PERIODS[period];
         int ticket = ++summaryGeneration;
         // Keep RR, live pulse and storage independent of the timeline.
         // The Mac never substitutes for the phone's own saved chart.
-        long now = SystemClock.elapsedRealtime();
-        boolean includeChart = !sensorTab && now >= nextChartAt;
-        if (includeChart) nextChartAt = now + 10000;
+        boolean includeStorage = sensorTab;
         LOCAL_IO.execute(() -> {
             if (ticket != summaryGeneration) return;
-            String snap = PixelStore.get(this).localSnapshot(span, includeChart);
-            String script = snap == null ? null :
-                    "window.strapLocal(JSON.parse(" + quote(snap) + "))";
-            ui.post(() -> {
-                if (ticket != summaryGeneration || !visible || !ready || isDestroyed()) return;
-                if (script != null) {
-                    web.evaluateJavascript(script, null);
-                } else {
-                    nextChartAt = 0;
-                    PixelStore store = PixelStore.get(this);
-                    web.evaluateJavascript("window.strapSummaryFailure(" + quote(store.healthSummary())
-                            + "," + quote(store.sensorSummary()) + ")", null);
+            try {
+                PixelStore store = PixelStore.get(this);
+                // Snapshot the BLE counters before any optional storage scan.
+                if (includeStorage) {
+                    String signals = store.liveSensors().toString();
+                    ui.post(() -> {
+                        if (ticket == summaryGeneration && viewBursts && direct && !isDestroyed())
+                            web.evaluateJavascript("window.strapSensors(" + signals + ")", null);
+                    });
                 }
-                ui.postDelayed(summaryTick, sensorTab ? 5000 : 3000);
+                String snap = store.localSnapshot(span, includeStorage);
+                boolean complete = snap != null;
+                if (!complete && includeStorage) {
+                    snap = store.localSnapshot(span, false);
+                }
+                String update = snap == null ? "" : "window.strapLocal(JSON.parse(" + quote(snap) + "))";
+                String script = complete ? update : (update.isEmpty() ? "" : update + ",")
+                        + "window.strapSummaryFailure(" + quote(store.healthSummary())
+                        + "," + quote(store.sensorSummary()) + ")";
+                ui.post(() -> deliverSummary(ticket, script, complete));
+            } catch (RuntimeException | JSONException unavailable) {
+                ui.post(() -> deliverSummary(ticket, "window.strapSummaryFailure('','')", false));
+            }
+        });
+    }
+
+    // At most one optional scan. The next local snapshot never waits for it.
+    private void refreshChart() {
+        long now = SystemClock.elapsedRealtime();
+        if (chartPending || sensorTab || now < nextChartAt) return;
+        chartPending = true;
+        nextChartAt = now + 10_000;
+        int span = PERIODS[period], ticket = chartGeneration;
+        CHART_IO.execute(() -> {
+            String result;
+            try { result = PixelStore.get(this).chartSnapshot(span); }
+            catch (RuntimeException unavailable) { result = null; }
+            String chart = result;
+            ui.post(() -> {
+                chartPending = false;
+                if (ticket != chartGeneration || !visible || !ready || isDestroyed() || sensorTab) return;
+                if (chart == null) {
+                    nextChartAt = 0;
+                    web.evaluateJavascript("window.strapChart(null)", null);
+                } else {
+                    web.evaluateJavascript("window.strapChart(JSON.parse(" + quote(chart) + "))", null);
+                }
             });
+        });
+    }
+
+    private void deliverSummary(int ticket, String script, boolean complete) {
+        if (ticket != summaryGeneration || !visible || !ready || isDestroyed()) return;
+        ui.removeCallbacks(storageTimeout);
+        // The SQLite worker returning is not evidence that the page painted.
+        // Wait for this specific view's acknowledgement, never queue more
+        // snapshots behind an unresponsive renderer.
+        ui.postDelayed(renderTimeout, 12_000);
+        web.evaluateJavascript("window.strapViewAck((" + script + "))", result -> {
+            if (ticket != summaryGeneration || !visible || !ready || isDestroyed()) return;
+            ui.removeCallbacks(renderTimeout);
+            // The title callback is only a fast path. Reconcile against the
+            // actual panel on each completed foreground snapshot, also on resume.
+            if ("1".equals(result) || "2".equals(result)) {
+                rejectedSnapshots = 0;
+                displayNotice.setVisibility(View.GONE);
+                if (sensorTab != "2".equals(result)) {
+                    selectSensor("2".equals(result));
+                    return;
+                }
+                if (!complete) nextChartAt = 0;
+                else refreshChart();
+            } else {
+                nextChartAt = 0;
+                if (++rejectedSnapshots >= 2 && SystemClock.elapsedRealtime() >= nextAutoReload) {
+                    recoverDisplay(false);
+                    return;
+                }
+                notice("Local view did not refresh. Tap to reload.");
+            }
+            ui.postDelayed(summaryTick, sensorTab ? 5000 : 3000);
         });
     }
 
     private void showRecorderStatus() {
         if (ready && !isDestroyed()) {
             web.evaluateJavascript("window.strapRecorderStatus(" + quote(recorderStatus)
-                    + ");window.strapDirect(" + direct + ")", null);
+                    + ");window.strapDirect(" + direct + "," + client.paired() + ")", null);
         }
     }
 
@@ -631,7 +828,12 @@ public final class MainActivity extends Activity implements RecorderService.View
         nextChartAt = 0;
         offlineFailures = 0;
         reconnectPending = false;
-        web.onResume();
+        if (web == null) recoverDisplay(false);
+        if (web != null) web.onResume();
+        if (!ready && web != null) {
+            ui.removeCallbacks(renderTimeout);
+            ui.postDelayed(renderTimeout, 15_000);
+        }
         RecorderService.attach(this);
         refreshSummary();
         resumeMac();
@@ -639,27 +841,30 @@ public final class MainActivity extends Activity implements RecorderService.View
 
     @Override protected void onStop() {
         visible = false;
+        chartGeneration++;
         viewBursts = false;
         RecorderService.detach(this);
         generation++;
         summaryGeneration++;
         ui.removeCallbacks(tick);
         ui.removeCallbacks(summaryTick);
+        ui.removeCallbacks(storageTimeout);
+        ui.removeCallbacks(renderTimeout);
         syncing = false;
         reconnectPending = false;
         client.stop();
         if (modeDialog != null) modeDialog.dismiss();
         if (strapDialog != null) strapDialog.dismiss();
         if (pairingDialog != null) pairingDialog.dismiss();
+        if (connectionDialog != null) connectionDialog.dismiss();
         if (ready) web.evaluateJavascript("window.strapStatus('',false)", null);
-        web.onPause();
+        if (web != null) web.onPause();
         super.onStop();
     }
 
     @Override protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
-        if (web.getParent() instanceof ViewGroup) ((ViewGroup)web.getParent()).removeView(web);
-        web.destroy();
+        discardDisplay();
         super.onDestroy();
     }
 }
