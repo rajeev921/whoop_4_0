@@ -40,8 +40,9 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.HttpsURLConnection;
 
 /**
- * The selected Drive helper is independent of paired upload sessions.
- * All transports use the same sealed format and one bounded worker.
+ * Uploads sealed frames straight to Drive with single-use links issued in
+ * advance by the paired Mac. Frames the Mac already verified in Drive are not
+ * sent twice, so the links are kept for time away from the Mac.
  */
 final class DriveBackup {
     private static final int MAX_ROWS = 8192;
@@ -50,6 +51,15 @@ final class DriveBackup {
     private static final int MAX_PLAIN = 24 * 1024 * 1024;
     private static final int MAX_COMPRESSED = 4 * 1024 * 1024;
     private static final int MAX_EXPIRED_RETRIES = 3;
+    // Away from the Mac send a file once it is full, or after an hour. While
+    // the Mac is syncing, its own verified backup normally comes first.
+    static final long HOLD = 3600, MAC_HOLD = 3 * 3600, MAC_NEAR = 900;
+    private static final int BACKLOG_ROWS = 6 * MAX_ROWS;
+    private static final int MAX_DEAD_LINKS = 24;
+    // macBase only grows, and only from a restored Drive copy. An upload may
+    // start after it. It is never permission to delete a frame here.
+    static final String AFTER = "SELECT max(uploaded,coalesce((SELECT macBase FROM phone_drive " +
+            "WHERE slot=1 AND source=(SELECT source FROM state)),0)) FROM drive_progress";
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final PixelStore store;
     private final Context app;
@@ -73,6 +83,8 @@ final class DriveBackup {
     private int failures;
     private boolean savedQuota;
     private long lastSuccess;
+    // Upload worker only. A manual request sends everything and skips the hold.
+    private boolean flush;
     // Immutable snapshots for diagnostics only. No response text or upload URL.
     private volatile long[] outcome = {0, 0, 0};
 
@@ -81,9 +93,12 @@ final class DriveBackup {
         app = context.getApplicationContext();
         network = context.getSystemService(ConnectivityManager.class);
         quota = context.getSharedPreferences("drive-backoff", Context.MODE_PRIVATE);
-        mode=Mode.restore(quota.getBoolean("taskerEnabled",false),quota.getBoolean("automateEnabled",false));
-        independent=active() && quota.getBoolean("taskerReceipt",false);
-        next=active()?quota.getLong("taskerNext",0):0;
+        // The helper apps paused direct uploads and never completed a backup.
+        if (Mode.restore(quota.getBoolean("taskerEnabled",false),
+                quota.getBoolean("automateEnabled",false))!=Mode.MAC)
+            quota.edit().putBoolean("taskerEnabled",false).putBoolean("automateEnabled",false)
+                    .putBoolean("taskerReceipt",false).remove("taskerNext").commit();
+        mode=Mode.MAC;
         worker.execute(this::start);
     }
 
@@ -168,6 +183,36 @@ final class DriveBackup {
                 upload(1);
             }
         });
+    }
+
+    /** Send everything the Mac has not verified yet. A Drive quota hold stays. */
+    void backUpNow() {
+        worker.execute(()->{
+            // Between two files of a backlog the next one already has a timer.
+            boolean paced=retry.pacing();
+            if (retry.at!=0 && !paced && !retry.retryManual()) return;
+            flush=true;
+            if (!paced) upload(1);
+        });
+    }
+
+    /** Clocks that moved backwards must never postpone a backup. */
+    static boolean held(long covered, boolean near, long current) {
+        return covered>0 && covered<=current && current-covered < (near ? MAC_HOLD : HOLD);
+    }
+
+    static boolean near(long lastMac, long current) {
+        return lastMac>0 && lastMac<=current && current-lastMac<MAC_NEAR;
+    }
+
+    /** Last time a Drive copy moved forward, by this phone or by the Mac. */
+    private long covered(SQLiteDatabase db, long after) {
+        long current=now(), at=quota.getLong("baseAt",0);
+        if (after>quota.getLong("base",0)) {
+            at=current;
+            quota.edit().putLong("base",after).putLong("baseAt",at).apply();
+        }
+        return at;
     }
 
     long retryAt() { return retry.at; }
@@ -278,6 +323,15 @@ final class DriveBackup {
         }
         boolean retryLocal() {
             if (at==0 || (reason!=Reason.LOCAL && reason!=Reason.TASKER)) return false;
+            generation++;
+            at=0;
+            return true;
+        }
+        boolean pacing() { return at!=0 && reason==null; }
+        /** The owner asked. Only limits set by Drive itself still apply. */
+        boolean retryManual() {
+            if (at==0 || reason==null || reason==Reason.RATE || reason==Reason.DAILY
+                    || reason==Reason.SERVICE) return false;
             generation++;
             at=0;
             return true;
@@ -409,31 +463,49 @@ final class DriveBackup {
             SQLiteDatabase db = store.getWritableDatabase();
             String slot, target;
             byte[] key;
-            long after, expiry;
-            try (Cursor row = db.rawQuery("SELECT id,url,secret,uploaded,expires FROM " +
-                    "drive_slots,drive_progress WHERE url IS NOT NULL AND expires>? " +
-                    "ORDER BY expires DESC,drive_slots.rowid DESC LIMIT 1",
-                    new String[]{Long.toString(now() + 60)})) {
-                if (!row.moveToFirst()) {
-                    status = "\nDrive · waiting for Mac upload slots";
-                    return;
-                }
-                slot = row.getString(0);
-                target = row.getString(1);
-                key = row.getBlob(2);
-                after = row.getLong(3);
-                expiry = row.getLong(4);
-            }
-            try (Cursor pending = db.rawQuery("SELECT 1 FROM frames WHERE seq>? LIMIT 1 OFFSET ?",
-                    new String[]{Long.toString(after), Integer.toString(minimum - 1)})) {
-                if (!pending.moveToFirst()) {
-                    status = "\nDrive · scheduled every 15 min";
-                    return;
-                }
-            }
-            if (!online()) {
-                retry(Reason.OFFLINE, 0, 0);
+            long after = PixelStore.scalar(db, AFTER), expiry;
+            long covered = covered(db, after);
+            boolean near = near(store.lastMacSync(), now());
+            if (!pending(db, after, 1)) {
+                flush = false;
+                status = "\nDrive · all saved frames are backed up";
                 return;
+            }
+            // A full file goes out at once away from the Mac. The rest of a
+            // backlog waits for the next full file, so no link is half used.
+            if (!flush && (!pending(db, after, minimum) || held(covered, near, now())
+                    && !pending(db, after, near ? BACKLOG_ROWS : MAX_ROWS))) {
+                status = near ? "\nDrive · Mac is backing up, phone on standby"
+                        : "\nDrive · next direct upload within about an hour";
+                return;
+            }
+            for (int dead = 0; ; dead++) {
+                try (Cursor row = db.rawQuery("SELECT id,url,secret,expires FROM drive_slots " +
+                        "WHERE url IS NOT NULL AND expires>? ORDER BY expires DESC,rowid DESC LIMIT 1",
+                        new String[]{Long.toString(now() + 60)})) {
+                    if (!row.moveToFirst()) {
+                        flush = false;
+                        status = "\nDrive · waiting for Mac upload slots";
+                        return;
+                    }
+                    slot = row.getString(0);
+                    target = row.getString(1);
+                    key = row.getBlob(2);
+                    expiry = row.getLong(3);
+                }
+                if (!online()) {
+                    retry(Reason.OFFLINE, 0, 0);
+                    return;
+                }
+                // Drive can end an unused session early. Ask before spending
+                // several megabytes of mobile data on it.
+                if (usable(target)) break;
+                spend(db, slot);
+                store.stats.count(RecorderStats.Count.DRIVE_SPENDS);
+                if (dead + 1 >= MAX_DEAD_LINKS) {
+                    retry(Reason.EXPIRED, 0, 60);
+                    return;
+                }
             }
             status = "\nDrive · encrypting local frames";
             Chunk chunk = seal(store.source(), key, after, store::cloudBatch);
@@ -444,7 +516,7 @@ final class DriveBackup {
             }
             // Spend once *before* opening the socket. On a lost response the
             // original frames are sent to a different slot on the next attempt.
-            db.execSQL("UPDATE drive_slots SET secret=NULL,url=NULL WHERE id=?", new Object[]{slot});
+            spend(db, slot);
             store.stats.count(RecorderStats.Count.DRIVE_SPENDS);
             status = "\nDrive · uploading encrypted frames";
             int code = send(target, chunk.body);
@@ -460,6 +532,10 @@ final class DriveBackup {
             outcome = new long[]{lastSuccess, code, Reason.SUCCESS.id};
             clearHold();
             status = "\nUpload confirmed by Drive";
+            quota.edit().putLong("base", chunk.through).putLong("baseAt", lastSuccess).apply();
+            // A request ends with its backlog. New frames always keep arriving,
+            // so waiting for an empty queue would skip the hold for good.
+            flush &= chunk.more;
             if (chunk.more) retry.continueBacklog(worker, () -> upload(1));
         } catch (ExpiredSession stale) {
             // Stale session URLs can outlive their usable server-side lifetime.
@@ -479,6 +555,17 @@ final class DriveBackup {
             retry(error instanceof IOException || error instanceof JSONException ?
                     Reason.CONNECTION : Reason.LOCAL, 0, 0);
         }
+    }
+
+    private static boolean pending(SQLiteDatabase db, long after, int rows) {
+        try (Cursor c = db.rawQuery("SELECT 1 FROM frames WHERE seq>? LIMIT 1 OFFSET ?",
+                new String[]{Long.toString(after), Integer.toString(rows - 1)})) {
+            return c.moveToFirst();
+        }
+    }
+
+    private static void spend(SQLiteDatabase db, String slot) {
+        db.execSQL("UPDATE drive_slots SET secret=NULL,url=NULL WHERE id=?", new Object[]{slot});
     }
 
     interface Page {
@@ -668,6 +755,41 @@ final class DriveBackup {
         if (!hash(payload).equalsIgnoreCase(new JSONObject(body).getString("sha256Checksum"))) {
             throw new IOException("Upload receipt unavailable");
         }
+    }
+
+    private static boolean usable(String target) throws IOException {
+        return usable((HttpsURLConnection)checkUrl(target).toURL().openConnection());
+    }
+
+    /** Empty status query. It sends no recording and does not use up the link.
+     * False only for a link that is certainly finished. After an unclear reply
+     * the upload itself decides, so this check can never drain the links. */
+    static boolean usable(HttpsURLConnection http) throws IOException {
+        try {
+            http.setInstanceFollowRedirects(false);
+            http.setUseCaches(false);
+            http.setConnectTimeout(15000);
+            http.setReadTimeout(20000);
+            http.setRequestMethod("PUT");
+            http.setDoOutput(true);
+            http.setRequestProperty("Content-Range", "bytes */*");
+            http.setFixedLengthStreamingMode(0);
+            http.getOutputStream().close();
+            int code = http.getResponseCode();
+            // 308 without a range is an open, empty session.
+            if (code == 308) return http.getHeaderField("Range") == null;
+            // Finished or gone. Neither can take a new file.
+            if (code == 200 || code == 201 || code == 404 || code == 410) return false;
+            String body = "";
+            InputStream error = http.getErrorStream();
+            if (error != null) {
+                try { body = MacClient.read(error, 8192); }
+                catch (IOException ignored) { } // preserve HTTP status
+            }
+            UploadFailure failure = new UploadFailure(code, body, http.getHeaderField("Retry-After"));
+            if (failure.reason == Reason.REJECTED || failure.reason == Reason.ACCESS) return true;
+            throw failure;
+        } finally { http.disconnect(); }
     }
 
     static int send(String target, byte[] payload) throws IOException, JSONException {

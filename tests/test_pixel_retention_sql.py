@@ -49,6 +49,29 @@ class PixelCleanup(unittest.TestCase):
             self.assertEqual(db.execute('SELECT ack,verified,through,macBase FROM state,phone_drive')
                              .fetchone(), (103, 0, 0, 0))
 
+    def test_direct_upload_starts_after_the_verified_mac_copy(self):
+        folder = Path(__file__).resolve().parents[1] / 'mobile/android/src/local/straplab/phone'
+        after = statement('AFTER', (folder/'DriveBackup.java').read_text())
+        archive = (folder/'PhoneArchive.java').read_text()
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.executescript("""
+                CREATE TABLE state(source); INSERT INTO state VALUES('test');
+                CREATE TABLE drive_progress(uploaded INTEGER); INSERT INTO drive_progress VALUES(50);
+            """)
+            db.execute(statement('STATE', archive))
+            start = lambda: db.execute(after).fetchone()[0]
+            self.assertEqual(start(), 50)
+            db.execute("INSERT INTO phone_drive(slot,source) VALUES(1,'test')")
+            self.assertEqual(start(), 50)
+            # A stale Mac status reports zero. The start must not move back.
+            for reported, expected in ((90, 90), (0, 90), (70, 90), (95, 95)):
+                db.execute(statement('MAC_BASE', archive), (reported, reported))
+                self.assertEqual(start(), expected)
+            db.execute('UPDATE drive_progress SET uploaded=120')
+            self.assertEqual(start(), 120)
+            db.execute("UPDATE phone_drive SET source='other',macBase=999")
+            self.assertEqual(start(), 120)
+
     def test_hourly_tasker_retention_without_mac(self):
         source = (Path(__file__).resolve().parents[1] /
                   'mobile/android/src/local/straplab/phone/PhoneArchive.java').read_text()

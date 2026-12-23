@@ -265,7 +265,8 @@ final class PixelSync {
 
         boolean sameGrant(HistoryReader.Grant current) {
             return history == null ? current == null : history.sameArchive(current)
-                    && history.cursor == current.cursor && history.pending == current.pending;
+                    && history.cursor == current.cursor && history.pending == current.pending
+                    && history.across == current.across;
         }
 
         boolean unchanged(long localAck, long localVerified, long remote, long boundary,
@@ -292,12 +293,14 @@ final class PixelSync {
             macVerified = data.has("macVerified") ? integer(data.get("macVerified")) : 0;
             since = data.has("since") ? integer(data.get("since")) : 0;
             check(since <= System.currentTimeMillis() + 300000);
-            JSONObject plan = data.optJSONObject("history");
+            // A position past the enrolled wrap comes under its own name, so
+            // that older versions of this app keep syncing without it.
+            JSONObject plan = data.optJSONObject("historyLater");
+            if (plan == null) plan = data.optJSONObject("history");
             history = plan == null ? null : new HistoryReader.Grant(since,
-                    Math.toIntExact(integer(plan.get("limit"))),
-                    Math.toIntExact(integer(plan.get("cursor"))),
-                    Math.toIntExact(integer(plan.get("pending"))),
-                    Math.toIntExact(integer(plan.get("wrap"))), 0, 0);
+                    integer(plan.get("limit")), integer(plan.get("cursor")),
+                    integer(plan.get("pending")), Math.toIntExact(integer(plan.get("wrap"))), 0, 0,
+                    Boolean.TRUE.equals(plan.opt("across")));
             after = integer(data.get("after"));
             // An empty exchange can learn the Mac's actual durable Drive
             // import. The phone never sends or fabricates that acknowledgment.

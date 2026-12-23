@@ -108,7 +108,8 @@ class PixelHistoryImport(unittest.TestCase):
                 self.assertNotIn('history', self.send())
         self.assertEqual(self.db.execute("SELECT count(*) FROM pixel_history_sources").fetchone(), (0,))
         self.save_plan()
-        self.assertEqual(self.send()['history'], dict(limit=90, cursor=100, pending=0, wrap=3))
+        self.assertEqual(self.send()['history'], dict(limit=90, cursor=100, pending=0,
+                                                        wrap=3, across=True))
         self.assertEqual(self.db.execute("SELECT * FROM pixel_history_sources").fetchall(),
                          [(SOURCE, self.since, 90, 3)])
         (self.base / 'standard-only').touch()
@@ -375,7 +376,8 @@ class PixelHistoryImport(unittest.TestCase):
         duplicate = self.row(2, sample(self.now - 120))
         broken = [self.row(i + 1, sample(self.now - 120 + i, i + 1)) for i in range(1, 51)]
         cases = [
-            ([second], marker(2, wrap=4)), ([second], marker(2, start=90)),
+            ([second], marker(2, wrap=2)), ([second], marker(2, wrap=5)),
+            ([second], marker(2, start=90)), ([second], marker(2, start=131072)),
             ([second], marker(2, stop=100)), ([second], marker(2, stop=115)),
             ([second], marker(2, stop=114)),
             ([self.row(2, event(self.now), 'history-event')], marker(1, stop=114)),

@@ -14,36 +14,76 @@ import local.straplab.phone.RecorderStats.Count;
 /** One authenticated, post-ownership history session. No commands are exposed
  * to the UI or the network. A write failure always starts a fresh range read. */
 final class HistoryReader {
-    private static final int CAPACITY = 131072;
+    static final int CAPACITY = 131072;
     private static final long PHASE_TIMEOUT = 15_000;
-    static final class Grant {
-        final long since;
-        final int limit, cursor, pending, wrap, previous, next;
 
-        Grant(long since, int limit, int cursor, int pending, int wrap, int previous, int next) {
-            if (since < 1577836800000L || limit <= 0 || cursor <= limit || cursor >= CAPACITY
-                    || wrap < 0 || (pending != 0 && (pending <= cursor || pending >= CAPACITY
-                    || pending - cursor > 14)) || ((previous != 0 || next != 0)
-                    && (previous <= limit || next <= previous || next - previous > 14 || next >= CAPACITY))) {
+    /** The strap restarts at page 0 with the next wrap number after CAPACITY
+     * pages. Every position here is wrap * CAPACITY + page. A saved value
+     * below CAPACITY is a page of the enrolled wrap, as older versions wrote. */
+    static final class Grant {
+        final long since, limit, cursor, pending, previous, next;
+        final int wrap;
+        final boolean across; // this Mac can also import batches after a restart
+
+        Grant(long since, long limit, long cursor, long pending, int wrap, long previous, long next) {
+            this(since,limit,cursor,pending,wrap,previous,next,false);
+        }
+
+        Grant(long since, long limit, long cursor, long pending, int wrap, long previous, long next,
+              boolean across) {
+            if (since < 1577836800000L || wrap < 0 || limit <= 0 || cursor <= 0 || pending < 0
+                    || previous < 0 || next < 0 || (previous == 0) != (next == 0))
+                throw new IllegalArgumentException("Invalid history enrollment");
+            this.since = since;
+            this.wrap = wrap;
+            this.across = across;
+            this.limit = absolute(limit,wrap);
+            this.cursor = absolute(cursor,wrap);
+            this.pending = pending == 0 ? 0 : absolute(pending,wrap);
+            this.previous = previous == 0 ? 0 : absolute(previous,wrap);
+            this.next = next == 0 ? 0 : absolute(next,wrap);
+            if (this.limit >= (wrap + 1L) * CAPACITY || this.cursor <= this.limit
+                    || (pending != 0 && (this.pending <= this.cursor || this.pending - this.cursor > 14))
+                    || (previous != 0 && (this.previous <= this.limit || this.next <= this.previous
+                    || this.next - this.previous > 14))) {
                 throw new IllegalArgumentException("Invalid history enrollment");
             }
-            this.since = since;
-            this.limit = limit;
-            this.cursor = cursor;
-            this.pending = pending;
-            this.wrap = wrap;
-            this.previous = previous;
-            this.next = next;
+        }
+
+        static long absolute(long value, int wrap) {
+            long base = (long)wrap * CAPACITY;
+            return value >= base ? value : base + value;
+        }
+
+        /** The saved form: a page of the enrolled wrap, or absolute after it. */
+        static long stored(long position, int wrap) {
+            long page = position - (long)wrap * CAPACITY;
+            return page >= 0 && page < CAPACITY ? page : position;
         }
 
         boolean sameArchive(Grant other) {
             return other != null && since == other.since && limit == other.limit && wrap == other.wrap;
         }
 
-        boolean accepts(int page) {
-            return page > limit && page < CAPACITY && (page == cursor || page == pending
-                    || page == previous || page == next);
+        boolean accepts(long position) {
+            return position > limit && (position == cursor || position == pending
+                    || position == previous || position == next);
         }
+
+        boolean allowsEnd(long stop) { return across || stop < (wrap + 1L) * CAPACITY; }
+    }
+
+    /** {start, stop} of a batch from its 40-byte proof marker, or null. The
+     * strap's end holds the wrap of its newest page. That can be one more than
+     * the wrap of a batch still waiting behind the restart, so it only checks
+     * the position counted forward from the start. */
+    static long[] span(byte[] marker, int wrap) {
+        if (marker.length != 40) return null;
+        long first = u32(marker,0), page = u32(marker,25), start = Grant.absolute(first,wrap);
+        if (page >= CAPACITY || Grant.stored(start,wrap) != first) return null;
+        long stop = start + Math.floorMod(page - start,(long)CAPACITY);
+        long ahead = u32(marker,29) - stop / CAPACITY;
+        return ahead == 0 || ahead == 1 ? new long[]{start,stop} : null;
     }
 
     static final class Item {
@@ -71,16 +111,16 @@ final class HistoryReader {
 
     static final class Batch {
         final Grant grant;
-        final int start, stop;
+        final long start, stop;
         final List<Item> items;
 
-        Batch(Grant grant, int start, int stop, List<Item> records, byte[] end, long received) {
+        Batch(Grant grant, long start, long stop, List<Item> records, byte[] end, long received) {
             this.grant = grant;
             this.start = start;
             this.stop = stop;
             List<Item> copy = new ArrayList<>(records);
             byte[] marker = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(start).putInt(records.size()).put(end).array();
+                    .putInt((int)Grant.stored(start,grant.wrap)).putInt(records.size()).put(end).array();
             copy.add(new Item("history-end", marker, received));
             items = Collections.unmodifiableList(copy);
         }
@@ -105,11 +145,11 @@ final class HistoryReader {
     private Phase phase = Phase.CLOCK;
     private final List<Item> items = new ArrayList<>();
     final Grant grant;
-    private int expected, sequence, cursor, samples, events;
-    private long checkedHead;
+    private int expected, sequence, samples, events;
+    private long cursor, checkedHead;
     private long deadline, ready;
     private byte[] replay;
-    private int replayStart;
+    private long replayStart;
     private Batch pending;
     private boolean handedOff;
     private String message = "History · checking strap clock";
@@ -222,19 +262,27 @@ final class HistoryReader {
                 && Math.abs(u32(b,9)*1000 - received) <= 5000) {
             enter(Phase.RANGE,now);
         } else if (code == 34 && b[8] == 1 && b.length == 80) {
-            long head = u32(b,18);
-            int position = (int)u32(b,22);
-            if (u32(b,26) != grant.wrap || u32(b,30) != CAPACITY || head >= CAPACITY
-                    || position > head || (cursor != 0 ? position != cursor : !grant.accepts(position))) {
+            long head = u32(b,18), page = u32(b,22), wrap = u32(b,26);
+            long position = head < CAPACITY && page < CAPACITY && u32(b,30) == CAPACITY
+                    ? locate(head,page,wrap) : 0;
+            if (position == 0) {
                 pause(Count.RANGE_CHANGED,"range changed · sync with Mac",30_000);
-            } else if (position == head) {
+            } else if (page == head) {
                 pause(Count.CAUGHT_UP,"caught up",300_000);
             } else {
                 cursor = position;
-                checkedHead = head;
+                checkedHead = position + Math.floorMod(head - page,(long)CAPACITY);
                 enter(Phase.REQUEST,now);
             }
         } else invalid();
+    }
+
+    // The reply's one wrap number belongs to the head. A cursor on a later page
+    // than the head still waits in the wrap before it. Only a position this
+    // archive already knows is accepted.
+    private long locate(long head, long page, long wrap) {
+        long position = (page > head ? wrap - 1 : wrap) * CAPACITY + page;
+        return (cursor != 0 ? position == cursor : grant.accepts(position)) ? position : 0;
     }
 
     // Caller passes only complete checksum-verified frames, in transport order.
@@ -292,14 +340,23 @@ final class HistoryReader {
     }
 
     private void finish(byte[] end, long received, long now) {
-        int stop = (int)u32(end,17);
-        int pages = stop - cursor;
-        if (items.isEmpty() || stop <= cursor || stop > checkedHead || stop >= CAPACITY || u32(end,21) != grant.wrap
+        // The end's wrap is the newest page's, not this batch's. The head may
+        // have moved a little since the range was read.
+        long page = u32(end,17), wrap = u32(end,21);
+        long stop = cursor + Math.floorMod(page - cursor,(long)CAPACITY);
+        long pages = stop - cursor, ahead = wrap - stop / CAPACITY;
+        if (items.isEmpty() || stop <= cursor || stop > checkedHead || page >= CAPACITY
+                || ahead < 0 || ahead > 1 || wrap < checkedHead / CAPACITY
+                || wrap > (checkedHead + 1024) / CAPACITY
                 || pages > 14 || samples > pages * 10
                 || (events == 0 && samples <= 50 && pages > 5)
                 || (events > 0 && pages > items.size())) {
             invalid(!items.isEmpty() && stop > cursor && stop > checkedHead ?
                     Count.HEAD_EXCEEDED : Count.OTHER_INVALID);
+            return;
+        }
+        if (!grant.across && wrap != grant.wrap) { // an older Mac also rejects this end
+            pause(Count.RANGE_CHANGED,"update the Mac to continue · retained on strap",1_800_000);
             return;
         }
         long[] last = {-1,-1};

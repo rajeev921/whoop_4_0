@@ -29,47 +29,21 @@ function latestPoint(series, source) {
 const macPulseTime = () => latestPoint(data?.hr, 'Mac')?.t;
 window.strapMacCurrent = () => online && recent(data?.now, 75) && recent(macPulseTime(), 30);
 
-// Both panels stay mounted. Only previews depend on visibility. The native
-// recorder persists every frame regardless of the visible dashboard.
+// Both reports stay mounted. Only previews depend on visibility. The native
+// recorder persists every frame regardless of the visible screen.
 const dashboards = [
-    {tab:el('healthTab'), panel:el('healthPanel'), tabs:el('tabs'), chart:el('primary'), metric:'hr'},
-    {tab:el('sensorTab'), panel:el('sensorPanel'), tabs:el('sensorTabs'), chart:el('sensorPrimary'), metric:'battery'}
+    {tabs:el('tabs'), chart:el('primary'), metric:'hr'},
+    {tabs:el('sensorTabs'), chart:el('sensorPrimary'), metric:'battery'}
 ];
 let activeView = dashboards[0];
 const sensorVisible = () => !document.hidden && activeView === dashboards[1];
 // Piggyback on the existing local snapshot acknowledgement. A missed WebView
 // title notification must not keep waveform delivery off after a tab change.
-window.strapViewAck = ok => ok === true ? (activeView === dashboards[1] ? 2 : 1) : 0;
+// A main screen that could not be drawn answers 0, which brings the app's own
+// Record and Stop buttons back.
+let drawFailed = false;
+window.strapViewAck = ok => ok === true && !drawFailed ? (activeView === dashboards[1] ? 2 : 1) : 0;
 const healthVisible = () => !document.hidden && activeView === dashboards[0];
-function selectView(next) {
-    if (activeView === next) return;
-    activeView = next;
-    for (const view of dashboards) {
-        view.panel.hidden = view !== next;
-        view.tab.tabIndex = view === next ? 0 : -1;
-        view.tab.setAttribute('aria-selected', String(view === next));
-    }
-    // The local WebView observes this title to skip unused waveform JSON.
-    document.title = next === dashboards[1] ? 'Strap Lab · Sensor' : 'Strap Lab · Health';
-    if (data) {
-        draw();
-        if (sensorVisible()) drawArchiveWaves();
-    }
-    ageReadings();
-    window.scrollTo(0, 0);
-}
-for (const view of dashboards) {
-    view.tab.onclick = () => selectView(view);
-    view.tab.onkeydown = event => {
-        const key = event.key;
-        if (!['ArrowLeft','ArrowRight','Home','End'].includes(key)) return;
-        event.preventDefault();
-        const next = key === 'Home' ? dashboards[0] : key === 'End' ? dashboards[1] :
-            dashboards.find(other => other !== view);
-        selectView(next);
-        next.tab.focus();
-    };
-}
 for (const [k,[name]] of Object.entries({...metrics, ...extraMetrics})) {
     const view = k === 'hr' || k === 'rr' ? dashboards[0] : dashboards[1];
     const button = document.createElement('button');
@@ -93,15 +67,6 @@ function draw() {
 }
 el('axis').onclick = cycleAxis;
 window.addEventListener('resize', () => { if (data) draw(); });
-const themeBtn = el('themeToggle');
-if (themeBtn) {
-    themeBtn.onclick = () => {
-        const root = document.documentElement;
-        const dark = root.dataset.theme === 'dark' ||
-            (!root.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches);
-        root.dataset.theme = dark ? 'light' : 'dark';
-    };
-}
 const hubBar = el('hubBar'), healthRoot = el('healthPanel');
 const hubPane = {today: 0, fitness: 2, sleep: 1, vitals: 0};
 let hubDefaultApplied = true;
@@ -490,7 +455,7 @@ function showTrace(host, burst, motion, cycle=false) {
         host.lastBurst = null;
         return;
     }
-    if (!sensorVisible() || (!cycle && host.lastBurst === burst)) return;
+    if (!sensorVisible() || el('legacy').hidden || (!cycle && host.lastBurst === burst)) return;
     const wave = burst.wave;
     const options = motion ? axes.filter(k => k.endsWith('_all') ?
         ['x','y','z'].every(axis => wave[k[0]+axis]?.length > 1) : wave[k]?.length > 1)
@@ -868,8 +833,7 @@ function renderSync(snap) {
         (r?.ownDrive ? '<small>Independent backup · ' +
             (restored ? 'download verified ' + restored +
             ' · through frame ' + number(r.cloudThrough) : 'awaiting first restore') + '</small>' :
-            '<small>' + (r?.enrolled ? 'Start your Automate flow or Tasker profile, then open the time menu → Drive backup.' :
-            'Connect once to the paired Mac to enroll independent Drive backup.') + '</small>') +
+            '<small>Uploads by itself, about hourly away from the Mac. No other app needed.</small>') +
         (scheduled ? '<small>' + scheduled + '</small>' : '') +
         (!r?.ownDrive && count(r?.uploadSlots) ? '<small>' + (r.uploadSlots ?
             number(r.uploadSlots)+' unused upload links on this phone' :
@@ -900,6 +864,8 @@ function renderSync(snap) {
 
 let wellness = null;
 let wellnessVersion, lastOverview, savedAssessment = false;
+// The day, source and score chosen here also feed the main screens.
+let overview = null;
 let phoneClock;
 // PixelWellness keys days by LocalDate. A WebView can fall back to another
 // locale, so never use the display order or punctuation as a database key.
@@ -1159,6 +1125,7 @@ function refreshOverview() {
         Math.floor((localData?.lastPulse?.t || 0)/60)];
     if(lastOverview && version.every((v,i)=>v===lastOverview[i]))return;
     const trends=dailyTrends(today,wellness?.days,mac,useMac,liveActivity);
+    overview={w,current,useMac,day,activity,stress,trends};
     const week=el('pixelWeek');
     const observed=(w?.days || []).filter(d=>d.observedMin>0);
     const nights=(w?.days || []).filter(d=>valid(d.restMin)&&!d.provisional);
@@ -1196,6 +1163,7 @@ function refreshOverview() {
         reason:native.recoveryReason || 'Waiting for a qualifying rest today.'} : day===liveActivity ?
         {value:'Pending',detail:'updating',reason:'Refreshing overnight measurements on this phone.'} :
         recoveryStatus(day,day.baselineNights ?? w?.baselineNights,night);
+    Object.assign(overview,{recovery,duration});
     const recPct=valid(day.recovery)?day.recovery:valid(recovery.progress)?recovery.progress*100/3:null;
     const sleepPct=valid(duration)?Math.min(100,duration*100/480):null;
     const cardioPct=valid(activity.cardio)?Math.min(100,activity.cardio):null;
@@ -1619,6 +1587,7 @@ function ageReadings() {
         (directLight && !recent(directLight.t, burstLifetime))) refreshBursts();
     syncState();
     showDirect();
+    window.strapTick?.();
 }
 // Only the visual freshness labels use this timer. Resume immediately on
 // return, even after a lock longer than the entire selected chart window.

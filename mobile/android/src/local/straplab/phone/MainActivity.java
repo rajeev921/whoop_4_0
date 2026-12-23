@@ -35,6 +35,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -49,8 +50,10 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Predicate;
 
 import javax.net.ssl.SSLException;
 
@@ -74,18 +77,22 @@ public final class MainActivity extends Activity implements RecorderService.View
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable tick = () -> sync(null, false);
     private WebView web;
-    private LinearLayout root;
+    private LinearLayout root, bar;
     private TextView displayNotice;
     private long nextAutoReload;
     private int rejectedSnapshots;
     private final Runnable renderTimeout = () -> recoverDisplay(false);
-    private final Runnable storageTimeout = () -> notice("Waiting for local readings. Tap to refresh.");
+    private final Runnable storageTimeout = () -> {
+        accepted = false;
+        updateBar();
+        notice("Waiting for local readings. Tap to refresh.");
+    };
     private Button macButton, strapButton, periodButton;
     private MacClient client;
     private String recorderStatus = "";
     private AlertDialog strapDialog, modeDialog;
     private final Runnable summaryTick = this::refreshSummary;
-    private AlertDialog pairingDialog, connectionDialog;
+    private AlertDialog pairingDialog, connectionDialog, confirmDialog;
     private int period;
     private boolean ready, visible, syncing, direct, manualSync, starting, reconnectPending;
     private boolean sensorTab;
@@ -93,6 +100,13 @@ public final class MainActivity extends Activity implements RecorderService.View
     private long nextChartAt;
     private boolean chartPending;
     private int chartGeneration;
+    private final Runnable viewTick = this::refreshView;
+    private String viewName; // The view the page's title names, if any.
+    private boolean viewPending;
+    private int viewGeneration;
+    // The page took a snapshot, and drew its own controls from strapNative.
+    private boolean accepted, pageControls;
+    private String sentNative = "", appVersion, workoutState;
     private int offlineFailures;
     private RecordingMode pendingPermission;
     private volatile int generation, summaryGeneration;
@@ -111,19 +125,16 @@ public final class MainActivity extends Activity implements RecorderService.View
         }
         period = Arrays.binarySearch(PERIODS, prefs.getInt("periodSeconds", 21600));
         if (period < 0) period = 2;
+        try { appVersion = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (PackageManager.NameNotFoundException unknown) { appVersion = ""; }
 
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(darkMode() ? PAPER_DARK : PAPER);
-        LinearLayout bar = new LinearLayout(this);
+        bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER);
         bar.setPadding(dp(10),dp(8),dp(10),dp(6));
-        macButton = button(bar, 1, true, v -> {
-            nextChartAt = 0;
-            refreshSummary();
-            if (client.paired()) sync(null, true);
-            else enterCode();
-        });
+        macButton = button(bar, 1, true, v -> syncNow());
         strapButton = button(bar, 1.35f, false, v -> {
             if (direct) RecorderService.stopRecording();
             else chooseRecording();
@@ -142,6 +153,39 @@ public final class MainActivity extends Activity implements RecorderService.View
         if (Build.VERSION.SDK_INT >= 30) edgeToEdge(root);
         buttons();
         initRenderer();
+        // API 36 no longer calls onBackPressed. Older versions ignore this callback without a manifest opt-in.
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() { back(); }
+
+    // The page closes its own screens first. A page that never answers must not trap Back.
+    private void back() {
+        if (!ready || web == null) {
+            leave();
+            return;
+        }
+        boolean[] settled = {false};
+        Runnable unanswered = () -> {
+            settled[0] = true;
+            leave();
+        };
+        ui.postDelayed(unanswered, 1000);
+        web.evaluateJavascript("!!(window.strapBack&&window.strapBack())", result -> {
+            if (settled[0]) return;
+            settled[0] = true;
+            ui.removeCallbacks(unanswered);
+            if (!"true".equals(result)) leave();
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void leave() {
+        if (visible && !isDestroyed()) super.onBackPressed();
     }
 
     private boolean darkMode() {
@@ -196,6 +240,49 @@ public final class MainActivity extends Activity implements RecorderService.View
         for (Button b : new Button[]{macButton,strapButton,periodButton}) {
             b.setAlpha(b.isEnabled() ? 1f : .52f);
         }
+        sendNative();
+    }
+
+    // The native bar stands in whenever the page cannot be trusted to control recording.
+    private void updateBar() {
+        bar.setVisibility(ready && accepted && pageControls ? View.GONE : View.VISIBLE);
+    }
+
+    private void sendNative() {
+        if (!ready || isDestroyed()) return;
+        String state;
+        try {
+            state = new JSONObject().put("version", appVersion).put("paired", client.paired())
+                    .put("connected", client.connected()).put("syncing", syncing)
+                    .put("recording", direct).put("period", PERIODS[period])
+                    .put("workout", workoutState == null ? JSONObject.NULL : workoutState).toString();
+        } catch (JSONException impossible) {
+            return;
+        }
+        if (state.equals(sentNative)) return;
+        sentNative = state;
+        WebView page = web;
+        page.evaluateJavascript("typeof window.strapNative==='function'&&(window.strapNative(JSON.parse("
+                + quote(state) + ")),true)", result -> {
+            if (page != web || isDestroyed()) return;
+            pageControls = "true".equals(result);
+            if (!pageControls) sentNative = "";
+            updateBar();
+        });
+    }
+
+    private void keepScreen() {
+        if (visible && ready && "live".equals(workoutState) && "workouts".equals(viewName)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
+    private void workoutChanged(String state) {
+        workoutState = state;
+        keepScreen();
+        sendNative();
     }
 
     private void notice(String text) {
@@ -208,7 +295,14 @@ public final class MainActivity extends Activity implements RecorderService.View
         generation++;
         summaryGeneration++;
         chartGeneration++;
+        viewGeneration++;
         viewBursts = ready = syncing = reconnectPending = false;
+        accepted = pageControls = false;
+        sentNative = "";
+        viewName = null;
+        updateBar();
+        keepScreen();
+        ui.removeCallbacks(viewTick);
         ui.removeCallbacks(tick);
         ui.removeCallbacks(summaryTick);
         ui.removeCallbacks(renderTimeout);
@@ -225,6 +319,8 @@ public final class MainActivity extends Activity implements RecorderService.View
     // a pairing code. Bound retries if a bad page repeatedly fails to load.
     private void recoverDisplay(boolean manual) {
         if (!visible || isDestroyed()) return;
+        accepted = false;
+        updateBar();
         long now = SystemClock.elapsedRealtime();
         if (!manual && now < nextAutoReload) {
             notice("Dashboard unavailable. Tap to reload.");
@@ -261,9 +357,10 @@ public final class MainActivity extends Activity implements RecorderService.View
         // or permission to control recording is exposed to the WebView.
         web.setWebChromeClient(new WebChromeClient() {
             @Override public void onReceivedTitle(WebView w, String title) {
-                if (w == web && !isDestroyed() && ("Strap Lab · Sensor".equals(title)
-                        || "Strap Lab · Health".equals(title))) {
-                    selectSensor("Strap Lab · Sensor".equals(title));
+                ViewRequest.Title named = ViewRequest.title(title);
+                if (w == web && !isDestroyed() && named != null) {
+                    selectView(named.view);
+                    selectSensor(named.sensor);
                 }
             }
         });
@@ -277,6 +374,13 @@ public final class MainActivity extends Activity implements RecorderService.View
                 return true;
             }
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
+                if (w == web && request.isForMainFrame() && request.hasGesture()) {
+                    ViewRequest.Action action = ViewRequest.action(request.getUrl().toString());
+                    // Posted because an action may destroy the WebView that is calling us.
+                    if (action != null) ui.post(() -> {
+                        if (w == web && ready && visible && !isDestroyed()) act(action);
+                    });
+                }
                 return true;
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest request) {
@@ -294,6 +398,8 @@ public final class MainActivity extends Activity implements RecorderService.View
                     showRecorderStatus();
                     RecorderService.replayCharge(MainActivity.this);
                     refreshSummary();
+                    refreshView();
+                    keepScreen();
                 }
                 IO.execute(() -> {
                     String saved = client.cached();
@@ -349,6 +455,7 @@ public final class MainActivity extends Activity implements RecorderService.View
     private void listen() {
         client.start(() -> ui.post(() -> {
             if (!visible || isDestroyed()) return;
+            sendNative();
             if (pairingDialog != null) pairingDialog.setMessage(pairMessage());
             if (!syncing && !client.paired() && !client.awaitingReceipt()) {
                 message("Tap Pair Mac for first-time setup on trusted Wi-Fi.", false);
@@ -478,7 +585,7 @@ public final class MainActivity extends Activity implements RecorderService.View
             }
             reconnectPending = false;
             message(text, false);
-            if (manualSync) Toast.makeText(this, "Mac sync failed. See Sensor for details.", Toast.LENGTH_LONG).show();
+            if (manualSync) Toast.makeText(this, "Mac sync failed. See Device, Storage and backup.", Toast.LENGTH_LONG).show();
             buttons();
             int wait = delay >= 0 ? delay : Math.min(60000, 15000 << Math.min(2, offlineFailures++));
             schedule(wait);
@@ -498,31 +605,101 @@ public final class MainActivity extends Activity implements RecorderService.View
             if (item.getItemId() == 12) {
                 DriveConsent.start(this);
             } else if (item.getItemId() == 11) recoverDisplay(true);
-            else if (item.getItemId() == 10) {
-                if (client.paired()) showConnection();
-                else enterCode();
-            }
-            else {
-                period = item.getItemId() - 1;
-                chartGeneration++;
-                nextChartAt = 0;
-                offlineFailures = 0;
-                getPreferences(MODE_PRIVATE).edit().putInt("periodSeconds",PERIODS[period]).apply();
-                buttons();
-                refreshSummary();
-                if (client.paired()) sync(null, false);
-            }
+            else if (item.getItemId() == 10) openConnection();
+            else selectPeriod(item.getItemId() - 1);
             return true;
         });
         options.show();
     }
 
-    void backupMode(DriveBackup.Mode mode) {
-        DriveConsent.show(this,"See Sensor → Sync & storage for backup status.");
+    private void selectPeriod(int index) {
+        period = index;
+        chartGeneration++;
+        nextChartAt = 0;
+        offlineFailures = 0;
+        getPreferences(MODE_PRIVATE).edit().putInt("periodSeconds",PERIODS[period]).apply();
+        buttons();
+        refreshSummary();
+        if (client.paired()) sync(null, false);
+    }
+
+    private void syncNow() {
+        nextChartAt = 0;
+        refreshSummary();
+        if (client.paired()) sync(null, true);
+        else enterCode();
+    }
+
+    private void openConnection() {
+        if (client.paired()) showConnection();
+        else enterCode();
+    }
+
+    private void act(ViewRequest.Action action) {
+        switch (action.kind) {
+            case RECORD: chooseRecording(); break;
+            case STOP:
+                if (direct) confirm("Stop recording?",
+                        "This phone stops collecting from the strap until you record again.",
+                        "Stop recording", RecorderService::stopRecording);
+                break;
+            case SYNC: syncNow(); break;
+            case CONNECTION: openConnection(); break;
+            case BACKUP: DriveConsent.start(this); break;
+            case RELOAD: recoverDisplay(true); break;
+            case PERIOD: selectPeriod(Arrays.binarySearch(PERIODS, action.number)); break;
+            case WORKOUT_START: changeWorkout(store -> store.workoutStart(action.type)); break;
+            case WORKOUT_PAUSE: changeWorkout(PixelStore::workoutPause); break;
+            case WORKOUT_RESUME: changeWorkout(PixelStore::workoutResume); break;
+            // A short workout is discarded, so success is that none remains open.
+            case WORKOUT_FINISH:
+                changeWorkout(store -> {
+                    store.workoutFinish();
+                    return !store.workoutOpen();
+                });
+                break;
+            case WORKOUT_SET: changeWorkout(store -> store.workoutSet(action.number)); break;
+            case WORKOUT_TYPE: changeWorkout(store -> store.workoutType(action.id, action.type)); break;
+            case WORKOUT_KEEP: changeWorkout(store -> store.workoutKeep(action.id)); break;
+            case WORKOUT_DISMISS: changeWorkout(store -> store.workoutDismiss(action.id)); break;
+            case WORKOUT_DELETE:
+                confirm("Delete this workout?",
+                        "Its saved summary is removed from this phone and cannot be restored.",
+                        "Delete", () -> changeWorkout(store -> store.workoutDelete(action.id)));
+                break;
+        }
+    }
+
+    private void confirm(String title, String message, String accept, Runnable confirmed) {
+        if (!visible || confirmDialog != null) return;
+        AlertDialog prompt = new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton(accept, (d, which) -> confirmed.run()).create();
+        confirmDialog = prompt;
+        prompt.setOnDismissListener(d -> { if (confirmDialog == prompt) confirmDialog = null; });
+        prompt.show();
+    }
+
+    private void changeWorkout(Predicate<PixelStore> change) {
+        LOCAL_IO.execute(() -> {
+            boolean changed;
+            try { changed = change.test(PixelStore.get(this)); }
+            catch (RuntimeException unavailable) { changed = false; }
+            boolean saved = changed;
+            ui.post(() -> {
+                if (!saved && visible) Toast.makeText(this, "Workout not updated.", Toast.LENGTH_SHORT).show();
+                refreshSummary();
+                reloadView();
+            });
+        });
+    }
+
+    void backUpNow() {
+        DriveConsent.show(this,"Backup requested. See Device, Storage and backup for progress.");
         LOCAL_IO.execute(()->{
-            try { PixelStore.get(this).backupMode(mode); }
+            try { PixelStore.get(this).backUpNow(); }
             catch (RuntimeException unavailable) {
-                ui.post(()->DriveConsent.show(this,"Storage unavailable. Please reconnect Drive."));
+                ui.post(()->DriveConsent.show(this,"Storage unavailable. Please try again."));
             }
         });
     }
@@ -665,9 +842,55 @@ public final class MainActivity extends Activity implements RecorderService.View
         refreshSummary();
     }
 
+    private void selectView(String name) {
+        if (Objects.equals(viewName, name)) return;
+        viewName = name;
+        keepScreen();
+        if (name != null) {
+            reloadView();
+            return;
+        }
+        viewGeneration++;
+        ui.removeCallbacks(viewTick);
+        // Only the plain page draws the period chart, so it is due again now.
+        nextChartAt = 0;
+        if (ready && visible) refreshChart();
+    }
+
+    private void reloadView() {
+        viewGeneration++;
+        refreshView();
+    }
+
+    // One load at a time. A result for a view that was left is dropped.
+    private void refreshView() {
+        ui.removeCallbacks(viewTick);
+        if (viewPending || viewName == null || !visible || !ready || isDestroyed()) return;
+        viewPending = true;
+        String name = viewName;
+        int ticket = viewGeneration;
+        CHART_IO.execute(() -> {
+            String result;
+            try { result = PixelStore.get(this).view(name); }
+            catch (RuntimeException unavailable) { result = null; }
+            String json = result;
+            ui.post(() -> {
+                viewPending = false;
+                if (ticket != viewGeneration) {
+                    refreshView();
+                    return;
+                }
+                if (!visible || !ready || isDestroyed()) return;
+                if (json != null) web.evaluateJavascript("window.strapView(JSON.parse(" + quote(json) + "))", null);
+                ui.postDelayed(viewTick, json == null ? 5000 : 60_000);
+            });
+        });
+    }
+
     private void refreshSummary() {
         ui.removeCallbacks(summaryTick);
         if (!visible || !ready || isDestroyed()) return;
+        sendNative();
         ui.removeCallbacks(storageTimeout);
         ui.removeCallbacks(renderTimeout);
         ui.postDelayed(storageTimeout, 12_000);
@@ -688,6 +911,10 @@ public final class MainActivity extends Activity implements RecorderService.View
                             web.evaluateJavascript("window.strapSensors(" + signals + ")", null);
                     });
                 }
+                String workout = !store.workoutOpen() ? null : store.workoutLive() ? "live" : "paused";
+                ui.post(() -> {
+                    if (ticket == summaryGeneration && !isDestroyed()) workoutChanged(workout);
+                });
                 String snap = store.localSnapshot(span, includeStorage);
                 boolean complete = snap != null;
                 if (!complete && includeStorage) {
@@ -707,7 +934,7 @@ public final class MainActivity extends Activity implements RecorderService.View
     // At most one optional scan. The next local snapshot never waits for it.
     private void refreshChart() {
         long now = SystemClock.elapsedRealtime();
-        if (chartPending || sensorTab || now < nextChartAt) return;
+        if (chartPending || sensorTab || viewName != null || now < nextChartAt) return;
         chartPending = true;
         nextChartAt = now + 10_000;
         int span = PERIODS[period], ticket = chartGeneration;
@@ -718,7 +945,8 @@ public final class MainActivity extends Activity implements RecorderService.View
             String chart = result;
             ui.post(() -> {
                 chartPending = false;
-                if (ticket != chartGeneration || !visible || !ready || isDestroyed() || sensorTab) return;
+                if (ticket != chartGeneration || !visible || !ready || isDestroyed() || sensorTab
+                        || viewName != null) return;
                 if (chart == null) {
                     nextChartAt = 0;
                     web.evaluateJavascript("window.strapChart(null)", null);
@@ -744,6 +972,8 @@ public final class MainActivity extends Activity implements RecorderService.View
             if ("1".equals(result) || "2".equals(result)) {
                 rejectedSnapshots = 0;
                 displayNotice.setVisibility(View.GONE);
+                accepted = true;
+                updateBar();
                 if (sensorTab != "2".equals(result)) {
                     selectSensor("2".equals(result));
                     return;
@@ -751,6 +981,8 @@ public final class MainActivity extends Activity implements RecorderService.View
                 if (!complete) nextChartAt = 0;
                 else refreshChart();
             } else {
+                accepted = false;
+                updateBar();
                 nextChartAt = 0;
                 if (++rejectedSnapshots >= 2 && SystemClock.elapsedRealtime() >= nextAutoReload) {
                     recoverDisplay(false);
@@ -836,12 +1068,17 @@ public final class MainActivity extends Activity implements RecorderService.View
         }
         RecorderService.attach(this);
         refreshSummary();
+        refreshView();
+        keepScreen();
         resumeMac();
     }
 
     @Override protected void onStop() {
         visible = false;
         chartGeneration++;
+        viewGeneration++;
+        ui.removeCallbacks(viewTick);
+        keepScreen();
         viewBursts = false;
         RecorderService.detach(this);
         generation++;
@@ -857,6 +1094,7 @@ public final class MainActivity extends Activity implements RecorderService.View
         if (strapDialog != null) strapDialog.dismiss();
         if (pairingDialog != null) pairingDialog.dismiss();
         if (connectionDialog != null) connectionDialog.dismiss();
+        if (confirmDialog != null) confirmDialog.dismiss();
         if (ready) web.evaluateJavascript("window.strapStatus('',false)", null);
         if (web != null) web.onPause();
         super.onStop();

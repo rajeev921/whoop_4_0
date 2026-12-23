@@ -33,7 +33,7 @@ final class PixelWellness {
 
     static final class Bin {
         final long t;
-        int seconds, weight, sum, motion, moving, paired, pairs;
+        int seconds, weight, sum, motion, moving, paired, pairs, active;
         boolean historyMotion, macMotion;
 
         // Only supplement a missing motion window. Never overwrite usable phone
@@ -122,7 +122,7 @@ final class PixelWellness {
         static final class Entry {
             Double rate;
             int[] limits;
-            int weight;
+            int weight, active;
         }
 
         interface WeightReader { void read(List<Bin> dirty, int[] limits); }
@@ -141,6 +141,7 @@ final class PixelWellness {
                 Entry slot = entry(b.t);
                 if (slot.limits == limits) {
                     b.weight = slot.weight;
+                    b.active = slot.active;
                     continue;
                 }
                 dirty.add(b);
@@ -155,6 +156,7 @@ final class PixelWellness {
                 Entry slot = slots.get(i);
                 if (dirty.get(i).weight < 0) continue;  // Retry missing source samples.
                 slot.weight = dirty.get(i).weight;
+                slot.active = dirty.get(i).active;
                 slot.limits = limits;
             }
         }
@@ -381,6 +383,8 @@ final class PixelWellness {
         long start, end;
         int observedMin, dayMotionMin, motionMin, historyMotionMin, macMotionMin, baselineNights, nextBaselineNights;
         int hrvWindows, respWindows;
+        // {block time, HRV, breathing or NaN} for the windows behind the night's figures.
+        final List<double[]> vitals = new ArrayList<>();
         Integer restMin, rawMin, recovery;
         double[] recoveryInputs;
         Double rhr, hrv, resp, cardio;
@@ -419,6 +423,7 @@ final class PixelWellness {
     long stressAt, lastStressAt;
     int stressWindows;
     String stressReason = "";
+    final List<double[]> stressToday = new ArrayList<>(); // {window end, score}
 
     private static int lowerBound(List<Bin> bins, long target) {
         int lo = 0, hi = bins.size();
@@ -459,7 +464,7 @@ final class PixelWellness {
         }
         priorDays.addAll(days.subList(days.size() - 14, days.size() - 7));
         days.subList(0, days.size() - 7).clear();
-        stress(bins, now);
+        stress(bins, now, today.atStartOfDay(zone).toEpochSecond());
     }
 
     /** Raw clocks define rest boundaries. The user's coaching plan does not
@@ -1140,6 +1145,7 @@ final class PixelWellness {
                 // until a late merge or backfill invalidates its source.
                 Double value = respiratory.estimate(b);
                 if (value != null) resp.add(value);
+                day.vitals.add(new double[]{b.t, b.hrv, value == null ? Double.NaN : value});
             }
         }
         day.restMin = main.seconds / 60;
@@ -1184,7 +1190,7 @@ final class PixelWellness {
                 + 5 * x[3], 100));
     }
 
-    private void stress(List<Bin> bins, long now) {
+    private void stress(List<Bin> bins, long now, long midnight) {
         long current = now / BIN * BIN - BIN;
         Bin latest = bins.isEmpty() ? null : bins.get(bins.size() - 1);
         List<Bin> quiet = new ArrayList<>();
@@ -1206,7 +1212,9 @@ final class PixelWellness {
 
         for (int i = quiet.size() - 1; i >= 4; --i) {
             Bin b = quiet.get(i);
-            if (b.t + BIN < now - 86400) break;
+            boolean recent = b.t + BIN >= now - 86400;
+            // Past the last estimate, continue only to list today's windows.
+            if (b.t < midnight && (!recent || lastStress != null)) break;
             if (quiet.get(i - 4).t < b.t - 86400) continue;
             List<Double> hr = new ArrayList<>(), hrv = new ArrayList<>();
             for (int j = lowerBound(quiet, b.t - 86400); j < i; ++j) {
@@ -1214,15 +1222,15 @@ final class PixelWellness {
                 hrv.add(quiet.get(j).hrv);
             }
             double score = tenth(clamp(1 + .45 * z(b.pulse(), hr, 5) - .35 * z(b.hrv, hrv, 8), 3));
+            if (b.t >= midnight) stressToday.add(0, new double[]{b.t + BIN, score});
             if (b.t == current) {
                 stress = score;
                 stressAt = b.t + BIN;
                 stressHistory = b.historyMotion;
-            } else {
+            } else if (lastStress == null && recent) {
                 lastStress = score;
                 lastStressAt = b.t + BIN;
                 lastStressHistory = b.historyMotion;
-                break;
             }
         }
     }

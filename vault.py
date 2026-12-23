@@ -14,6 +14,7 @@ import subprocess
 import time
 
 import ownership
+import protocol as p
 import retention
 
 LIMIT = 20000
@@ -89,7 +90,7 @@ def _validate_history(db, since):
     for source, start, boundary, wrap, ack in db.execute("""SELECT h.*,s.ack
             FROM pixel_history_sources h LEFT JOIN pixel_sources s USING(source)"""):
         check(isinstance(source, str) and re.fullmatch('[a-f0-9]{32}', source)
-              and start == since and type(boundary) is int and 0 < boundary < 131072
+              and start == since and type(boundary) is int and 0 < boundary < p.PAGES
               and type(wrap) is int and 0 <= wrap <= 0xffffffff and ack is not None,
               'Invalid phone history binding')
     check(not db.execute("""SELECT 1 FROM packets p
@@ -103,23 +104,32 @@ def _validate_history(db, since):
           'Unbound phone history packet')
     # A proof belongs only to the generation containing its original marker.
     # Its samples may span earlier generations, checked below on full replay.
-    from pixel_sync import _history_values
+    from pixel_sync import _history_values, follows, plausible_advance
+    ends = {}
     for fields in db.execute("""
             SELECT b.*,h.boundary,h.wrap,p.channel,p.kind,p.raw,p.received
             FROM pixel_history_batches b LEFT JOIN pixel_packets x USING(source,seq)
             LEFT JOIN packets p ON p.id=x.packet_id LEFT JOIN pixel_history_sources h
-            ON h.source=b.source"""):
+            ON h.source=b.source ORDER BY b.source,b.seq"""):
         source, seq, start, stop, wrap, samples, boundary, bound_wrap, channel, kind, raw, received = fields
         check(channel == 'history-end' and kind == 'pixel-history-end'
               and isinstance(raw, bytes) and len(raw) == 40, 'Missing phone history marker')
         _history_values(channel, raw, since, received)
-        first, count = struct.unpack_from('<II', raw)
-        end, cycle = struct.unpack_from('<II', raw, 25)
-        check((start, stop, wrap) == (first, end, cycle) and wrap == bound_wrap
-              and boundary < start < stop < 131072 and stop - start <= 14
-              and 1 <= count <= 256 and seq > count and type(samples) is int
-              and 0 <= samples <= min(128, (stop - start) * 10) and 0 <= count - samples <= 128,
+        count = struct.unpack_from('<I', raw, 4)[0]
+        check(all(type(v) is int for v in (start, stop, wrap)) and 0 <= min(start, stop)
+              and max(start, stop) < p.PAGES and type(bound_wrap) is int
+              and p.marker_span(raw, bound_wrap) == p.span(start, stop, wrap),
               'Invalid phone history proof')
+        begin, close = p.span(start, stop, wrap)
+        bound = p.absolute(boundary, bound_wrap)
+        check(plausible_advance(close - bound, received - since)
+              and bound < begin < close <= begin + 14
+              and 1 <= count <= 256 and seq > count and type(samples) is int
+              and 0 <= samples <= min(128, (close - begin) * 10) and 0 <= count - samples <= 128,
+              'Invalid phone history proof')
+        check(source not in ends or follows(ends[source][0], close, received - ends[source][1]),
+              'Invalid phone history proof')
+        ends[source] = close, received
         # Check the portion already present here, including the whole batch
         # when this generation spans the marker and all of its records.
         n, seen, events = _batch_counts(db, source, seq, count)

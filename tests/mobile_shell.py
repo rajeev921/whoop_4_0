@@ -32,17 +32,24 @@ def synthetic(folder):
         store.close()
 
 
+REPORTS = {'Health': ('Today', 'Full report, every reading', 'Full report'),
+           'Sensor': ('Device', 'All sensor readings', 'All sensor readings')}
+
+
 def check_view(page, active):
-    for name in ('Health', 'Sensor'):
-        selected = name == active
-        tab = page.get_by_role('tab', name=name, exact=True)
-        assert tab.is_visible()
-        assert tab.get_attribute('aria-selected') == str(selected).lower()
-        assert page.locator('#' + name.lower() + 'Panel').is_visible() == selected
+    """The two complete reports are detail pages of Today and Device."""
+    tab, _, title = REPORTS[active]
+    assert page.locator('#partTitle').inner_text() == title
+    assert page.get_by_role('tab', name=tab, exact=True).get_attribute('aria-selected') == 'true'
+    for name in REPORTS:
+        assert page.locator('#' + name.lower() + 'Panel').is_visible() == (name == active)
 
 
 def switch(page, name):
-    page.get_by_role('tab', name=name, exact=True).click()
+    tab, link, _ = REPORTS[name]
+    page.get_by_role('tab', name=tab, exact=True).click()
+    assert page.locator('#view').is_visible() and not page.locator('#legacy').is_visible()
+    page.get_by_role('button', name=link, exact=True).click()
     check_view(page, name)
     assert page.title() == 'Strap Lab · ' + name
 
@@ -71,7 +78,8 @@ def verify_report_views(page, report):
     assert page.locator('svg[aria-label="Beat intervals over time"]').is_visible()
     page.evaluate('scrollTo(0, document.documentElement.scrollHeight)')
     assert page.evaluate('scrollY > 0')
-    assert abs(page.locator('#viewTabs').bounding_box()['y']) <= 1
+    bar = page.locator('nav.tabs').bounding_box()
+    assert abs(bar['y'] + bar['height'] - page.viewport_size['height']) <= 1
     switch(page, 'Sensor')
     assert page.locator('#sensorReport .archiveTitle').inner_text() == 'Mac archive · 6h'
     for selector in ('#inventory', '#pairs', '#battery', '#phoneLink',
@@ -686,6 +694,7 @@ def verify_synced_days(browser, path, report):
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.context.set_offline(True)
         page.goto(path.as_uri())
+        switch(page, 'Health')
         assert page.evaluate("""([d,phoneFirst])=>{
             window.sec=Date.UTC(2030,11,15,12)/1000;
             Date.now=()=>sec*1000;
@@ -762,6 +771,7 @@ def verify_phone_first(browser, path, report):
         });
     }""")
     page.goto(path.as_uri())
+    switch(page, 'Health')
     assert page.evaluate("""() => {
         window.sec=Date.UTC(2030,11,15,12)/1000;
         Date.now=()=>sec*1000;
@@ -880,6 +890,7 @@ def verify_phone_power(browser, path):
     page.on('pageerror', lambda e: errors.append(str(e)))
     page.context.set_offline(True)
     page.goto(path.as_uri())
+    switch(page, 'Health')
     switch(page, 'Sensor')
     assert page.locator('#pixelPower').is_hidden()
     assert page.evaluate("""() => {
@@ -1068,6 +1079,7 @@ def verify(browser, folder):
     page.on('request', lambda r: requests.append(r.resource_type))
     page.context.set_offline(True)
     page.goto(path.as_uri(), wait_until='networkidle')
+    switch(page, 'Health')
     check_view(page, 'Health')
     assert page.locator('#phoneEmpty').is_visible()
     assert not page.locator('#phoneReport').is_visible()
@@ -1078,15 +1090,19 @@ def verify(browser, folder):
     assert 'Cardio 40' in page.locator('#healthSummary').inner_text()
     check_health(page)
     assert not page.locator('#recorderStatus').is_visible()
-    page.locator('#healthTab').press('ArrowRight')
-    check_view(page, 'Sensor')
+    tabs = page.locator('nav.tabs button')
+    tabs.first.press('End')
+    assert tabs.last.get_attribute('aria-selected') == 'true'
+    assert page.evaluate("document.querySelector('#app').shadowRoot.activeElement.dataset.tab") == 'device'
+    switch(page, 'Sensor')
     assert 'Recording paused' in page.locator('#recorderStatus').inner_text()
     assert '18 unsent' in page.locator('#pixelSummary').inner_text()
     assert not page.locator('#healthSummary').is_visible()
     page.evaluate("strapRecorderStatus(''); strapLocal({verified:0,totalFrames:0})")
     assert not page.locator('#pixelSummary').is_visible()
-    page.locator('#sensorTab').press('Home')
-    check_view(page, 'Health')
+    tabs.last.press('ArrowRight')
+    assert tabs.first.get_attribute('aria-selected') == 'true'
+    switch(page, 'Health')
     assert not page.locator('#healthSummary').is_visible()
     switch(page, 'Sensor')
     assert not page.locator('#inventory').is_visible()
@@ -1364,6 +1380,7 @@ def verify(browser, folder):
     assert not page.locator('#direct').is_visible()
     verify_freshness(page, report)
     page.goto(path.as_uri(), wait_until='networkidle')
+    switch(page, 'Health')
     verify_offline_metrics(page, report)
     assert not errors, errors
     assert requests == ['document', 'document'], requests

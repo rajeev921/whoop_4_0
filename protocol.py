@@ -11,6 +11,45 @@ NOTIFY = (RESPONSE, EVENT, DATA)
 CONTROL = {7: b'\0', 11: b'\0', 34: b'\0', 26: b'\0', 35: b'\0', 22: b'\0', 3: b'\1', 63: b'\1'}
 
 
+# The strap numbers history pages 0..PAGES-1 and then restarts at page 0 with
+# the next wrap number. Compare positions only as wrap * PAGES + page.
+PAGES = 131072
+
+
+def absolute(value, wrap):
+    """Read a saved position. Values below PAGES are pages of the enrolled wrap."""
+    return value if value >= wrap * PAGES else wrap * PAGES + value
+
+
+def stored(position, wrap):
+    """Keep the original page form for the enrolled wrap, absolute after it."""
+    page = position - wrap * PAGES
+    return page if 0 <= page < PAGES else position
+
+
+def marker_span(raw, wrap):
+    """Absolute ends of a phone batch from its proof marker, or None.
+
+    The phone writes the start in stored() form. The strap's own end holds a
+    page and the wrap of its newest page, which can be one more than the wrap
+    of a batch still waiting behind the restart. It only checks the result.
+    """
+    first = int.from_bytes(raw[:4], 'little')
+    page = int.from_bytes(raw[25:29], 'little')
+    newest = int.from_bytes(raw[29:33], 'little')
+    start = absolute(first, wrap)
+    if page >= PAGES or stored(start, wrap) != first:
+        return None
+    stop = start + (page - start) % PAGES
+    return (start, stop) if newest - stop // PAGES in (0, 1) else None
+
+
+def span(start, stop, wrap):
+    """Absolute ends of a saved batch row, which keeps the wrap of its stop."""
+    end = wrap * PAGES + stop
+    return end - (stop - start) % PAGES, end
+
+
 def _build_crc8_table():
     table = []
     for i in range(256):

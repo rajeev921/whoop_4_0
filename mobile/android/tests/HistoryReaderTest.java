@@ -8,6 +8,7 @@ public final class HistoryReaderTest {
     private static final long MS = 1_798_000_000_000L;
     private static final HistoryReader.Grant ACCESS =
             new HistoryReader.Grant(MS-3600_000,80,100,105,3,0,0);
+    private static final int N = HistoryReader.CAPACITY;
     private static final PulseDecoder parser = new PulseDecoder();
 
     private static void check(boolean pass) {
@@ -45,13 +46,17 @@ public final class HistoryReaderTest {
     }
 
     private static void begin(HistoryReader h,int position,int head,long now) {
+        begin(h,position,head,3,now);
+    }
+
+    private static void begin(HistoryReader h,int position,int head,int wrap,long now) {
         expect(h,254,11,now);
         byte[] clock=reply(11,254,24);
         put(clock,9,MS/1000);
         h.response(frame(clock),MS,now);
         expect(h,255,34,now+200);
         byte[] range=reply(34,255,80);
-        put(range,18,head); put(range,22,position); put(range,26,3); put(range,30,131072);
+        put(range,18,head); put(range,22,position); put(range,26,wrap); put(range,30,131072);
         h.response(frame(range),MS,now+250);
         if (h.paused()) return;
         expect(h,0,22,now+400);
@@ -71,9 +76,11 @@ public final class HistoryReaderTest {
         return frame(b);
     }
 
-    private static void end(HistoryReader h,int position,long now) {
+    private static void end(HistoryReader h,int position,long now) { end(h,position,3,now); }
+
+    private static void end(HistoryReader h,int position,int wrap,long now) {
         byte[] b=new byte[32]; b[4]=49; b[6]=2;
-        put(b,17,position); put(b,21,3);
+        put(b,17,position); put(b,21,wrap);
         h.data(frame(b),MS,now);
     }
 
@@ -96,7 +103,7 @@ public final class HistoryReaderTest {
         h.verified(b,true,now);
         byte[] receipt=h.poll(2,now);
         check(receipt != null && receipt[6]==23 && receipt[7]==1);
-        check(PulseDecoder.u32(receipt,8)==b.stop && PulseDecoder.u32(receipt,12)==3);
+        check(PulseDecoder.u32(receipt,8)==b.stop%N && PulseDecoder.u32(receipt,12)==b.stop/N);
         check(parser.frames(receipt).size()==1 && h.poll(3,now+1000)==null);
         return receipt;
     }
@@ -285,6 +292,96 @@ public final class HistoryReaderTest {
         for (HistoryReader.Item item:b.items) check(item.bpm==null && item.rr==null);
     }
 
+    private static HistoryReader.Grant edge(long previous,long next,boolean across) {
+        return new HistoryReader.Grant(MS-3600_000,80,N-30,0,3,previous,next,across);
+    }
+
+    private static void counterRestart() {
+        // Page form from older versions and absolute form are one position.
+        HistoryReader.Grant old = new HistoryReader.Grant(MS-3600_000,80,100,105,3,110,114);
+        check(old.cursor==3L*N+100 && old.next==3L*N+114 && old.accepts(3L*N+110) && !old.accepts(110));
+        check(old.sameArchive(new HistoryReader.Grant(MS-3600_000,3L*N+80,4L*N+5,0,3,0,0,true)));
+        for (long[] bad : new long[][]{{80,80,0},{80,100,99},{80,100,115},{4L*N,4L*N+5,0},{80,N-5,4L*N+10}}) {
+            try {
+                new HistoryReader.Grant(MS-3600_000,bad[0],bad[1],bad[2],3,0,0,true);
+                throw new AssertionError("Invalid grant accepted");
+            } catch (IllegalArgumentException expected) { }
+        }
+        // Counters seen on the strap: every wrap number is the newest page's,
+        // also on the end of a batch still waiting before the restart.
+        {
+            HistoryReader h = new HistoryReader(edge(N-13,N-8,true));
+            begin(h,N-8,1122,4,0);
+            for (int i=0;i<50;i++) h.data(sample(i),MS,550);
+            end(h,N-3,4,600);
+            HistoryReader.Batch b = h.takeBatch();
+            check(b.start==4L*N-8 && b.stop==4L*N-3);
+            check(h.verified(b,true,650) && h.poll(2,700)[6]==23);
+            h.response(frame(reply(23,0,13)),MS,800);
+            start(h,900);
+            for (int i=50;i<100;i++) h.data(sample(i),MS,950);
+            end(h,2,4,1000);
+            b = h.takeBatch();
+            byte[] marker = b.items.get(50).raw;
+            check(b.start==4L*N-3 && b.stop==4L*N+2 && PulseDecoder.u32(marker,0)==N-3);
+            h.verified(b,true,1050);
+            byte[] receipt = h.poll(3,1100);
+            check(PulseDecoder.u32(receipt,8)==2 && PulseDecoder.u32(receipt,12)==4);
+            h.response(frame(reply(23,0,13)),MS,1200);
+            start(h,1300);
+            for (int i=100;i<150;i++) h.data(sample(i),MS,1350);
+            end(h,7,4,1400);
+            b = h.takeBatch();
+            check(b.stop==4L*N+7);
+            marker = b.items.get(50).raw;
+            check(PulseDecoder.u32(marker,0)==4L*N+2
+                    && Arrays.equals(HistoryReader.span(marker,3),new long[]{4L*N+2,4L*N+7}));
+            // The proof stays exact however far the newest page has moved.
+            put(marker,29,5);
+            check(HistoryReader.span(marker,3)[1]==4L*N+7);
+            for (int wrong : new int[]{3,6}) {
+                put(marker,29,wrong);
+                check(HistoryReader.span(marker,3)==null);
+            }
+        }
+        // Exact edge, then a fresh session from page 0. A lost receipt replays.
+        HistoryReader h = new HistoryReader(edge(4L*N-5,4L*N,true));
+        begin(h,0,40,4,0);
+        for (int i=0;i<50;i++) h.data(sample(i),MS,500);
+        end(h,5,4,600);
+        check(h.takeBatch().start==4L*N);
+        h = new HistoryReader(edge(4L*N-5,4L*N,true));
+        begin(h,N-5,40,4,0);
+        for (int i=0;i<50;i++) h.data(sample(i),MS,500);
+        end(h,0,4,600);
+        check(h.takeBatch().stop==4L*N);
+        // Skipped wrap, backward, unknown page, and a page outside the buffer.
+        for (int[] range : new int[][]{{N-8,200,5},{N-8,200,3},{N-8,200,2},{N-9,200,4},{7,200,4},{N-8,N,3},{N,200,4}}) {
+            h = new HistoryReader(edge(N-15,N-8,true));
+            begin(h,range[0],range[1],range[2],0);
+            check(h.paused() && h.poll(2,500)==null);
+        }
+        for (int[] stop : new int[][]{{2,3},{2,5},{N,3},{N-3,3},{N-3,5},{N-1,4},{N-8,3},{20,4}}) {
+            h = new HistoryReader(edge(N-15,N-8,true));
+            begin(h,N-8,200,4,0);
+            for (int i=0;i<100;i++) h.data(sample(i),MS,500);
+            end(h,stop[0],stop[1],600);
+            check(h.paused() && h.takeBatch()==null && h.poll(2,900)==null);
+        }
+        // An older Mac rejects any end with the next wrap. Keep it on the strap.
+        h = new HistoryReader(edge(N-15,N-8,false));
+        begin(h,N-8,N-2,3,0);
+        batch(h,50,N-3,600);
+        check(h.takeBatch().stop==4L*N-3);
+        for (int[] stop : new int[][]{{N-8,N-3},{N-3,2}}) {
+            h = new HistoryReader(edge(N-15,stop[0],false));
+            begin(h,stop[0],200,4,0);
+            for (int i=0;i<50;i++) h.data(sample(i),MS,500);
+            end(h,stop[1],4,600);
+            check(h.paused() && h.takeBatch()==null && h.retryDelay()>300_000);
+        }
+    }
+
     private static void framing() {
         PulseDecoder d=new PulseDecoder();
         byte[] raw=new byte[1928]; raw[4]=43; raw[5]=10;
@@ -337,6 +434,7 @@ public final class HistoryReaderTest {
         interruptedAndIrregular();
         invalid();
         mixedAndContact();
+        counterRestart();
         framing();
         System.out.println("HistoryReader tests passed");
     }

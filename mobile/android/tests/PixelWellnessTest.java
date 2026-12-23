@@ -168,13 +168,15 @@ public final class PixelWellnessTest {
         PixelWellness.Derived.WeightReader read = (dirty, zones) -> {
             check(dirty.size() <= 128 && !dirty.isEmpty(), "bounded SQL batch");
             calls[0]++;
-            for (PixelWellness.Bin b : dirty) b.weight = 300;
+            for (PixelWellness.Bin b : dirty) { b.weight = 300; b.active = 120; }
         };
         cache.weights(bins, limits, read);
         check(calls[0] == 16, "batch cold week");
         bins.get(42).weight = 0;
+        bins.get(42).active = 0;
         cache.weights(bins, limits, read);
-        check(calls[0] == 16 && bins.get(42).weight == 300, "warm week needs no queries");
+        check(calls[0] == 16 && bins.get(42).weight == 300 && bins.get(42).active == 120,
+                "warm week needs no queries");
         long changed = bins.get(42).t;
         cache.invalidate(changed);
         cache.weights(bins, limits, (dirty, zones) -> {
@@ -779,6 +781,26 @@ public final class PixelWellnessTest {
         w = new PixelWellness(bins, BERLIN, now, b -> null);
         check(w.stress == null && w.lastStress == null && w.stressReason.contains("3/4"),
                 "baseline excludes current block");
+        check(w.stressToday.isEmpty(), "no score without a baseline");
+        bins.clear();
+        for (int i = 10; i > 0; --i) bins.add(bin(now - i*300, 65));
+        bins.add(latest);
+        latest.hrv = 35.;
+        latest.motion = 0;
+        w = new PixelWellness(bins, BERLIN, now + 300, b -> null);
+        check(w.stressToday.size() == 6 && w.stressToday.get(0)[0] == now - 1500
+                && w.stressToday.get(5)[0] == now && w.stressToday.get(5)[1] == w.lastStress
+                && w.lastStressAt == now, "every scored window today, in order, beside the saved estimate");
+        long midnight = DATE.atStartOfDay(BERLIN).toEpochSecond();
+        bins.clear();
+        for (long t = midnight - 3000; t < midnight + 600; t += 300) bins.add(bin(t, 65));
+        w = new PixelWellness(bins, BERLIN, midnight + 600, b -> null);
+        check(w.stressToday.size() == 2 && w.stressToday.get(0)[0] == midnight + 300,
+                "yesterday's windows are baseline only");
+        PixelWellness.Day night = today(nights(DATE, 1), DATE);
+        check(night.vitals.size() == night.hrvWindows && night.respWindows == night.hrvWindows
+                && night.vitals.get(0)[0] == night.start && night.vitals.get(0)[1] == 35
+                && night.vitals.get(0)[2] == 12, "night vitals are the summary's own windows");
     }
 
     public static void main(String[] args) {

@@ -14,7 +14,7 @@ final class PixelMetrics {
     static final int HISTORY = 1, MAC = 2, COMPACT = 8, STANDARD = 9;
     static final int SOURCES = STANDARD + 1;
     static final int[] DEFAULT_ZONES = {100, 120, 140, 160, 180};
-    private static final int[] WEIGHTS = {0, 1, 2, 3, 5, 8};
+    static final int[] WEIGHTS = {0, 1, 2, 3, 5, 8};
     int seconds, active, weight, sum, pairs;
     private double squared, previous;
     private long last;

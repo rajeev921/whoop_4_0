@@ -132,3 +132,7 @@ StrapLab*.prf.xml
 *.zip
 *.log
 *.jsonl
+!/tests/test_history_wrap.py
+!/tests/test_workout_sql.py
+!/tests/mobile_design.py
+!/tests/design_fixture.js

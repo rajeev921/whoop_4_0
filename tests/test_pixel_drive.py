@@ -131,6 +131,20 @@ class PixelDriveTests(unittest.TestCase):
         self.assertTrue(pixel_drive.needs_reserve(self.base))
         self.assertEqual(self.refresh()['issued'], 12)
 
+    def test_direct_file_may_skip_frames_the_mac_already_has(self):
+        self.register()
+        self.drive.bodies['b'*32+'.slp'] = self.seal_rows(self.row(1), self.row(2))
+        self.assertEqual(self.refresh()['imported'], 2)
+        self.assertEqual(self.register(rows=[self.row(3), self.row(4)])['ack'], 4)
+        # No phone file holds 3 and 4. The Mac got them through local sync.
+        self.drive.bodies['c'*32+'.slp'] = self.seal_rows(self.row(5), self.row(6))
+        report = self.refresh()
+        self.assertEqual((report['imported'], report['deferred'], report['invalid']), (2, 0, 0))
+        # A real hole is held, never skipped.
+        self.drive.bodies['d'*32+'.slp'] = self.seal_rows(self.row(8))
+        report = self.refresh()
+        self.assertEqual((report['imported'], report['deferred'], self.register()['ack']), (0, 1, 6))
+
     def test_quota_only_defers_future_links_after_successful_inventory(self):
         self.register()
         limit = drive_api.DriveRateLimit('quota')

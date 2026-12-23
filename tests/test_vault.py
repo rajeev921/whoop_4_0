@@ -146,6 +146,29 @@ class VaultTests(unittest.TestCase):
         self.assertEqual((recover['fromPixel'],recover['packets']), (2,7))
         self.assertEqual(self.db.execute('SELECT ack FROM pixel_sources').fetchone()[0],5)
 
+    def test_recovery_joins_phone_files_around_the_mac_copy(self):
+        self.run_cycle()
+        source = self.request['source']
+        derived = hmac.digest(self.key, b'pixel-v1:' + source.encode(), 'sha256')
+        def upload(*seqs):
+            rows = []
+            for seq in seqs:
+                row = next((r for r in self.request['rows'] if r[0] == seq), None)
+                if row is None:
+                    row = self.request['rows'][-1].copy()
+                    row[0], row[1] = seq, row[1] + seq * 1000
+                rows.append(row)
+            body = json.dumps(dict(v=1, source=source, rows=rows)).encode()
+            self.drive.items[f'{seqs[0]:032x}.slp'] = source.encode() + vault.crypt(
+                self.base/'Vault', 'seal', derived, gzip.compress(body))
+        # The phone sent 1-2, the Mac alone backed up to 5, then the phone left.
+        upload(1, 2)
+        upload(6, 7)
+        path = self.base/'joined.sqlite'
+        self.assertEqual(vault.restore(self.base, self.drive, self.key, path)['fromPixel'], 2)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute('SELECT ack FROM pixel_sources').fetchone()[0], 7)
+
     def test_no_prune_if_missing_or_corrupt(self):
         self.run_cycle(reclaim=False)
         self.drive.corrupt = True

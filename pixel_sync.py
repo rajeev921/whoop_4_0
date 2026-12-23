@@ -25,6 +25,7 @@ ACQUIRE_SECONDS = 120
 HISTORY_INTERVAL = 1800
 HISTORY_LAG = 300
 HISTORY_RETRY = 180
+HISTORY_HOLD = 6 * 3600
 MAC_WINDOW = 120
 MAX_ID = 2**63 - 1
 CHANNELS = {'hr': p.HR, 'battery': p.BATTERY, 'data': p.DATA, 'response': p.RESPONSE}
@@ -124,17 +125,44 @@ def _history_values(name, raw, since, received):
     return kind, values
 
 
-def _batch_proof(db, source, seq, raw):
-    start, count = struct.unpack_from('<II', raw)
-    stop, wrap = struct.unpack_from('<II', raw, 25)
-    pages = stop - start
+def plausible_advance(pages, seconds):
+    """Bound a position by collection time, at twice the measured page rate.
+
+    This alone cannot exclude one extra wrap once a collection is about 11
+    days old. follows() compares neighbouring proofs for that.
+    """
+    return pages <= 1024 + .25 * max(0, seconds)
+
+
+def follows(previous, last, seconds):
+    """Whether a batch end can come next after the same phone's earlier one.
+
+    An unread page survives for one buffer, so the cursor cannot pass a whole
+    buffer between two batches unless the phone stayed away for days.
+    """
+    return -p.PAGES // 2 < last - previous < p.PAGES or seconds > 3 * 86400 and last > previous
+
+
+def _batch_proof(db, source, seq, raw, received):
+    count = struct.unpack_from('<I', raw, 4)[0]
     binding = db.execute("SELECT since,boundary,wrap FROM pixel_history_sources WHERE source=?",
                          (source,)).fetchone()
-    if (not binding or binding[0] != ownership.cutoff(db) or start <= binding[1]
-            or wrap != binding[2]):
-        raise ValueError('History source was not enrolled for this range')
-    if not (0 < start < stop < 131072 and 1 <= pages <= 14 and 1 <= count <= 256):
+    ends = p.marker_span(raw, binding[2]) if binding else None
+    if binding and not ends:
         raise ValueError('Invalid batch range')
+    start, stop = ends or (0, 0)
+    pages = stop - start
+    if (not binding or binding[0] != ownership.cutoff(db)
+            or start <= (boundary := p.absolute(binding[1], binding[2]))
+            or not plausible_advance(stop - boundary, received - binding[0])):
+        raise ValueError('History source was not enrolled for this range')
+    if not (1 <= pages <= 14 and 1 <= count <= 256):
+        raise ValueError('Invalid batch range')
+    prior = db.execute("""SELECT b.start,b.stop,b.wrap,p.received FROM pixel_history_batches b
+        JOIN pixel_packets x USING(source,seq) JOIN packets p ON p.id=x.packet_id
+        WHERE b.source=? AND b.seq<? ORDER BY b.seq DESC LIMIT 1""", (source, seq)).fetchone()
+    if prior and not follows(p.span(*prior[:3])[1], stop, received - prior[3]):
+        raise ValueError('History batch skips a whole buffer')
     records = db.execute("""SELECT p.channel,p.raw FROM pixel_packets x JOIN packets p
         ON x.packet_id=p.id WHERE x.source=? AND x.seq>=? AND x.seq<? ORDER BY x.seq""",
                          (source, seq-count, seq)).fetchall()
@@ -153,7 +181,7 @@ def _batch_proof(db, source, seq, raw):
             raise ValueError('Broken history batch')
         last[b[5]] = index
     db.execute("INSERT INTO pixel_history_batches VALUES(?,?,?,?,?,?)",
-               (source, seq, start, stop, wrap, len(samples)))
+               (source, seq, start % p.PAGES, stop % p.PAGES, stop // p.PAGES, len(samples)))
 
 
 def proven_extension(db, since, wrap, spans):
@@ -161,7 +189,8 @@ def proven_extension(db, since, wrap, spans):
 
     Only the original shorter body (including events) can prove a prefix.
     For a compacted replay, re-hash those same bytes with the *replay's*
-    arrival time and check the archived phone digest and any fingerprint. Nothing
+    arrival time and check the archived phone digest and any fingerprint. Spans
+    are absolute positions and wrap is the enrolled wrap. Nothing
     here acknowledges data, issues commands or modifies the proof tables.
     """
     if len(spans) != 2 or spans[0][1] >= spans[1][1]:
@@ -170,8 +199,12 @@ def proven_extension(db, since, wrap, spans):
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {'pixel_packets', 'pixel_sources', 'pixel_history_sources'} <= tables:
         return False
-    markers = db.execute("""SELECT source,seq,start,stop,samples FROM pixel_history_batches
-        WHERE wrap=? AND start=? ORDER BY seq""", (wrap, start)).fetchall()
+    turn, page = divmod(start, p.PAGES)
+    markers = [(source, seq, *p.span(first, stop, cycle), samples)
+               for source, seq, first, stop, cycle, samples in db.execute(
+                   """SELECT source,seq,start,stop,wrap,samples FROM pixel_history_batches
+                      WHERE wrap IN (?,?) AND start=? ORDER BY seq""", (turn, turn + 1, page))]
+    markers = [m for m in markers if m[2] == start]
     if (sorted({tuple(r[2:]) for r in markers}) != spans
             or len({r[0] for r in markers}) != 1):
         return False
@@ -179,7 +212,7 @@ def proven_extension(db, since, wrap, spans):
     binding = db.execute("""SELECT h.boundary,s.verified,s.ack FROM pixel_history_sources h
         JOIN pixel_sources s USING(source) WHERE h.source=? AND h.since=? AND h.wrap=?""",
                          (source, since, wrap)).fetchone()
-    if not binding or start <= binding[0] or markers[-1][1] > binding[2]:
+    if not binding or start <= p.absolute(binding[0], wrap) or markers[-1][1] > binding[2]:
         return False
     high = db.execute("SELECT v FROM meta WHERE k='mac_verified_packet_id'").fetchone()
     records = """SELECT p.channel,p.raw,p.received,x.digest,p.id,p.fingerprint FROM pixel_packets x
@@ -197,8 +230,8 @@ def proven_extension(db, since, wrap, spans):
                 return False
             channel, raw, received, digest, _, _ = marker
             _history_values(channel, raw, since, received)
-            first, count = struct.unpack_from('<II', raw)
-            if (first != start or struct.unpack_from('<II', raw, 25) != (stop, wrap)
+            count = struct.unpack_from('<I', raw, 4)[0]
+            if (p.marker_span(raw, wrap) != (start, stop)
                     or retention._phone_digest(received, channel, raw) != digest
                     or not 1 <= count <= 256 or seq-count <= (bodies[-1][0] if bodies else 0)
                     or sizes.setdefault(stop, count) != count):
@@ -267,12 +300,17 @@ def _history_grant(base, db, pin, since, source):
                 or not all(_integer(plan.get(k), 1) for k in ('limit','cursor','backedUp'))
                 or not _integer(plan.get('wrap')) or plan['wrap'] > 2**31 - 1):
             return None
-        pending = plan.get('pending')
-        if pending is not None and not (_integer(pending, plan['cursor'] + 1)
-                                        and pending < 131072 and pending - plan['cursor'] <= 14):
+        pending, wrap = plan.get('pending'), plan['wrap']
+        if any(p.stored(p.absolute(v, wrap), wrap) != v
+               for v in (plan['limit'], plan['cursor'], pending or 1)):
+            return None
+        cursor = p.absolute(plan['cursor'], wrap)
+        if pending is not None and not (_integer(pending, 1)
+                                        and 1 <= p.absolute(pending, wrap) - cursor <= 14):
             return None
         if (plan.get('since') == since and plan.get('archive_after') is True
-                and not plan.get('finished') and plan['limit'] < plan['cursor'] < 131072):
+                and not plan.get('finished') and plan['limit'] < p.PAGES
+                and p.absolute(plan['limit'], wrap) < cursor):
             return dict(limit=plan['limit'], cursor=plan['cursor'],
                         pending=plan.get('pending') or 0, wrap=plan['wrap'])
     except (OSError, KeyError, ValueError, TypeError):
@@ -366,7 +404,7 @@ def _import(db, source, packets, *, drive_replay=False):
         elif channel == 'history-event':
             stamp = int.from_bytes(raw[8:12], 'little')
         elif channel == 'history-end':
-            _batch_proof(db, source, seq, raw)
+            _batch_proof(db, source, seq, raw, received)
         elif retention.overlap(db, kind, stamp, margin, raw):
             kind, vals = 'pixel-overlap', '{}'
         cursor = db.execute("""INSERT INTO packets(received,t,kind,channel,raw,vals,wave,fingerprint)
@@ -441,6 +479,16 @@ def _history_available(db, now):
     if (not isinstance(plan, dict) or plan.get('archive_after') is not True or plan.get('finished')
             or plan.get('since') is None or plan['since'] != ownership.cutoff(db)):
         return False
+    held = db.execute("SELECT v FROM meta WHERE k='history_hold'").fetchone()
+    if held:
+        # The last range read could not be matched to the archive. Taking the
+        # strap again only interrupts the phone, so look again a few times a day.
+        try:
+            hold = json.loads(held[0])
+            if hold['cursor'] == plan.get('cursor') and 0 <= now - hold['at'] < HISTORY_HOLD:
+                return False
+        except (TypeError, ValueError, KeyError):
+            pass  # A damaged hint must not stop the sync itself.
     standard = None
     for (value,) in db.execute("""SELECT vals FROM packets WHERE t BETWEEN ? AND ?
                AND kind IN ('battery','vendor-battery','event') ORDER BY t DESC LIMIT 50""",
@@ -628,7 +676,10 @@ def sync(base: Path, request: dict) -> dict:
         reply = dict(v=1, ack=ack, verified=verified, macVerified=min(mac_verified, safe),
                      since=math.ceil(since*1000), role=role, rows=rows, after=after, more=more)
         if grant:
-            reply['history'] = grant
+            # Apps before 1.41 reject a whole reply holding a later position.
+            # They ignore the second name and keep live sync working.
+            later = max(grant['cursor'], grant['pending']) >= p.PAGES
+            reply['historyLater' if later else 'history'] = dict(grant, across=True)
         return reply
 
 

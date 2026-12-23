@@ -15,7 +15,8 @@ final class LiveGuard {
     private long healthySince, pulseSince = -1;
     private long compactTick, compactAt;
     private boolean compactAdvancing;
-    private int firmwareAttempts, verifiedThrough;
+    private int firmwareAttempts;
+    private long verifiedThrough;
     private double level;
     private boolean vendor, motionSeen, opticalSeen;
     private long stableSince, radioFaults;
@@ -138,7 +139,7 @@ final class LiveGuard {
     boolean measurementStalled(long now) { return now - lastMeasurement >= 60_000; }
     boolean pulseStalled(long now) { return now - lastPulse >= 60_000; }
 
-    void historyVerified(long now, int stop, boolean recentPulse) {
+    void historyVerified(long now, long stop, boolean recentPulse) {
         if (stop <= verifiedThrough) return; // lost receipt or replay
         verifiedThrough = stop;
         lastMeasurement = now;

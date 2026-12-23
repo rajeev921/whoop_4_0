@@ -107,11 +107,11 @@ Open **Pixel baseline** for the seven previous wake dates and the individual rea
 
 If the first 30 minutes leave the end of the main rest uncertain, the phone can check for gradual waking over the next hour. It requires a continuous sequence of five-minute blocks with usable pulse and movement above the quiet range, including 20 consecutive minutes of stronger movement. Missing motion, a gap or a return to quiet stops this check. A later history import can supply missing evidence. This check can confirm the existing end time without adding sleep minutes.
 
-To keep uploading with the Mac off, complete [independent backup setup](BACKUPS.md#independent-pixel-backup). Start your private [Automate flow](AUTOMATE.md) or Tasker profile, authorize the existing account in that app, then open the time menu in Strap Lab and choose **Drive backup → Automate** or **Tasker**, then **Enable**. Check **Sensor → Sync & storage → Pixel to Google Drive** for the most recent download verification. The Mac card tracks separate progress. In Mac links mode, one-use upload links can run out or expire. Reconnecting to the paired Mac replenishes these when quota permits.
+To keep uploading with the Mac off, sync with the paired Mac now and then so the phone holds enough upload links. No other app is needed. Open the time menu and choose **Drive backup → Back up now** for an immediate upload. See [independent backup](BACKUPS.md#independent-pixel-backup).
 
 ## Privacy
 
-Open **Sensor → Recording, privacy and wellness** to review how data moves. Recordings use private app storage. Pairing enables two-way sync. Optional independent backups upload encrypted frames to a separate private folder in the same Drive and may use mobile data for uploads and readbacks. Without verified backups, originals can fill local storage and recording can pause. Mac exports contain unencrypted data. Keep them private.
+Open **Sensor → Recording, privacy and wellness** to review how data moves. Recordings use private app storage. Pairing enables two-way sync. The phone uploads encrypted frames to a private folder in your Drive and may use mobile data. Without verified backups, originals can fill local storage and recording can pause. Mac exports contain unencrypted data. Keep them private.
 
 ## Recover a Bluetooth gap
 
@@ -128,7 +128,7 @@ Historical summaries can supply pulse and beat intervals. They cannot recreate m
 - **Pixel** collects pulse and beat intervals, battery, and supported optical and motion frames. High-rate capture depends on a matching firmware response, signal, available storage and charge. The phone calculates a rolling pulse average, interval-based HRV, time at or above 100 bpm and an experimental daily cardio score locally. Lost or stale signals are marked. The last synced Mac report is available offline.
 - **Mac** provides fallback recording and history retrieval. A phone performing its own recovery keeps priority. With older phones, the Mac can request a two-minute window on return after an outage, then allow at least three minutes of phone recording between catch-up windows. Once caught up, the normal check interval is 30 minutes. Live high-rate data missed during a disconnect cannot be reconstructed from historical summaries. Only the Mac runs the full dashboard analyses. Vitals, Sleep, Training, Stress and Weekly trends remain estimates subject to the limits in [Daily monitoring](COACH.md).
 - **Both** save locally first. On the same private Wi-Fi the Mac connects out to port 28445 on the Pixel. The Pixel validates the Mac's private certificate and DNS name before sending its credential. Android sends original frames in sequence. The Mac checks identity, time, type and payload, commits with SQLite FULL durability and acknowledges the contiguous prefix. The return path contains Mac pulse, RR and battery observations plus a cursor. Origin tracking and retries prevent a loop. The Mac sends the detailed report separately on request. The Pixel does not keep a second copy of the Mac's raw waveforms.
-- **Drive** receives encrypted uploads from each device. The Pixel can upload over mobile data. Automate or Tasker handles its own Drive consent. Strap Lab never receives a Google token. See [Backup and recovery](BACKUPS.md) for time limits, retention and restore checks.
+- **Drive** receives encrypted uploads from each device. The Pixel can upload over mobile data. It uses single-use links from the paired Mac and never receives a Google token. See [Backup and recovery](BACKUPS.md) for time limits, retention and restore checks.
 
 ## Handoff and troubleshooting
 
@@ -146,7 +146,7 @@ Use a signed APK from the private Phone directory. Open [Pair Android.command](P
 
 ## Build and verification
 
-The builder in `mobile/build.py` expects JDK, OpenSSL 3, Android platform and build tools 36, the existing collection boundary and the Mac's private Phone directory. Keep the signer and server keys there. The APK contains the public trust anchor, DNS identity and collection cutoff. It contains no health database, Google credentials, signing key or pairing credential. The WebView is offline. Automate or Tasker transfers encrypted archives. The legacy one-use link uploader uses system trust for the Google upload endpoint.
+The builder in `mobile/build.py` expects JDK, OpenSSL 3, Android platform and build tools 36, the existing collection boundary and the Mac's private Phone directory. Keep the signer and server keys there. The APK contains the public trust anchor, DNS identity and collection cutoff. It contains no health database, Google credentials, signing key or pairing credential. The WebView is offline. The one-use link uploader uses system trust for the Google upload endpoint.
 
 Radio-free tests cover consent, packet fixtures, lease handoff, replay, SQL rollback, UI rendering, upload grants and encryption. The optional `python3 -B tests/pixel_interop.py --archive` compares four live reports locally through temporary TLS clients with an isolated synthetic sync database. Run these synthetic recorder checks from the source checkout with a local JDK.
 

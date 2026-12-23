@@ -139,6 +139,15 @@ public final class PixelSyncTest {
         check(!empty.unchanged(2, 1, 20, 10, null));
         HistoryReader.Grant grant = new HistoryReader.Grant(1600000000000L, 10, 20, 0, 1, 0, 0);
         check(!empty.unchanged(2, 1, 20, 0, grant));
+        JSONObject placed = new JSONObject(valid).put("since", 1600000000000L)
+                .put("history", new JSONObject("{\"limit\":10,\"cursor\":20,\"pending\":0,\"wrap\":1}"));
+        HistoryReader.Grant older = new PixelSync.Reply(req, placed.toString(), 2).history;
+        check(!older.across && older.cursor == 131092 && older.sameArchive(grant));
+        placed.remove("history");
+        placed.put("historyLater", new JSONObject(
+                "{\"limit\":10,\"cursor\":262150,\"pending\":0,\"wrap\":1,\"across\":true}"));
+        HistoryReader.Grant later = new PixelSync.Reply(req, placed.toString(), 2).history;
+        check(later.across && later.cursor == 262150 && later.sameArchive(older));
         check(!reply.more && reply.ack == 2 && reply.verified == 1 && reply.macVerified == 70);
         check(reply.rows.size() == 2 && reply.rows.get(0).rr[0] == 800.5);
         check(reply.rows.get(0).rrSource == 2);

@@ -28,7 +28,7 @@ public final class DriveBackupTest {
         if (!pass) throw new AssertionError();
     }
 
-    private static final class FakeUpload extends HttpsURLConnection {
+    private static class FakeUpload extends HttpsURLConnection {
         final String body;
         final int code;
         boolean closed;
@@ -143,6 +143,53 @@ public final class DriveBackupTest {
         } finally { worker.shutdownNow(); }
     }
 
+    private static void directSchedule() throws Exception {
+        long now = 1_000_000;
+        check(DriveBackup.near(now - 899, now) && !DriveBackup.near(now - 900, now));
+        check(!DriveBackup.near(0, now) && !DriveBackup.near(now + 5, now));
+        check(DriveBackup.held(now - 3599, false, now) && !DriveBackup.held(now - 3600, false, now));
+        check(DriveBackup.held(now - 3600, true, now) && !DriveBackup.held(now - 10800, true, now));
+        // Never covered, or a clock that moved back, is due at once.
+        check(!DriveBackup.held(0, true, now) && !DriveBackup.held(now + 1, true, now));
+        ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1);
+        try {
+            for (DriveBackup.Reason reason : DriveBackup.Reason.values()) {
+                DriveBackup.Retry hold = new DriveBackup.Retry();
+                hold.schedule(timers, 60, () -> { }, reason);
+                check(!hold.pacing());
+                boolean limit = reason == DriveBackup.Reason.RATE || reason == DriveBackup.Reason.DAILY
+                        || reason == DriveBackup.Reason.SERVICE;
+                check(hold.retryManual() == !limit && (hold.at == 0) == !limit);
+            }
+            // A backlog's own one minute pace is already the fastest path.
+            DriveBackup.Retry pace = new DriveBackup.Retry();
+            pace.continueBacklog(timers, () -> { });
+            check(pace.pacing() && !pace.retryManual());
+            check(!new DriveBackup.Retry().pacing() && !new DriveBackup.Retry().retryManual());
+        } finally { timers.shutdownNow(); }
+        for (int code : new int[]{308, 200, 201, 404, 410, 400, 401, 403, 408}) {
+            FakeUpload http = new FakeUpload("", code) {
+                public String getHeaderField(String key) { return null; }
+            };
+            boolean finished = code == 200 || code == 201 || code == 404 || code == 410;
+            check(DriveBackup.usable(http) == !finished && http.closed);
+            check(http.getRequestMethod().equals("PUT") && !http.getInstanceFollowRedirects());
+            check("bytes */*".equals(http.getRequestProperty("Content-Range")));
+        }
+        FakeUpload partial = new FakeUpload("", 308) {
+            public String getHeaderField(String key) { return key.equals("Range") ? "bytes=0-9" : null; }
+        };
+        check(!DriveBackup.usable(partial));
+        for (int code : new int[]{429, 500, 503}) {
+            try {
+                DriveBackup.usable(new FakeUpload("", code));
+                throw new AssertionError("failed status query accepted");
+            } catch (DriveBackup.UploadFailure stopped) {
+                check(stopped.code == code && stopped.after == 119);
+            }
+        }
+    }
+
     private static JSONObject open(byte[] body, byte[] key) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
@@ -155,6 +202,7 @@ public final class DriveBackupTest {
 
     public static void main(String[] args) throws Exception {
         failures();
+        directSchedule();
         final String base = "https://www.googleapis.com/upload/drive/v3/files";
         final String slot = base + "?upload_id=synthetic_1&fields=id%2Csha256Checksum&uploadType=resumable";
         DriveBackup.checkUrl(slot);

@@ -91,7 +91,7 @@ The Pixel dashboard opens on **Health**. Select **Sensor** for battery, coverage
 
 ## Full system requirements
 
-The Pixel records first. The Mac can take over when awake and in range, calculate detailed reports and exchange readings over trusted Wi-Fi. Both devices can upload to the same personal Drive. [Independent Pixel backup](BACKUPS.md#independent-pixel-backup) requires one paired enrollment and a private [Automate flow](AUTOMATE.md) or Tasker profile with Drive access. Confirm the first phone download verification before relying on Mac-off cleanup. The older one-use links still need periodic renewal by the Mac.
+The Pixel records first. The Mac can take over when awake and in range, calculate detailed reports and exchange readings over trusted Wi-Fi. Both devices can upload to the same personal Drive. [The Pixel uploads by itself](BACKUPS.md#independent-pixel-backup) with one-use links it receives during paired sync, so it can keep backing up away from the Mac until those links run out. No helper app is needed.
 
 **Before pairing**, review what leaves each device. Enrolled devices exchange readings automatically. Mac backups can include journal entries. Pixel uploads may use mobile data. Downloaded HTML and CSV files are unencrypted. Anyone who obtains an export can read it. Never post recordings, diagnostic captures, credentials or dashboard links in an issue. Use the synthetic demo for bug reports.
 
@@ -104,7 +104,7 @@ The Pixel records first. The Mac can take over when awake and in range, calculat
 
 **Where setup stops today.** `./setup.sh` prepares two Python environments, the recorder, the phone bridge and the encryption helper. It starts no services. There is no guided command to create the first strap selection, database, Drive binding and archive key together. Replacement Mac registration requires an already paired phone, a verified archive and [explicit permission for background controls](RUN-OFFLINE.md#permission-to-control-the-strap). `./start.sh` only opens a running dashboard. Never use another person's recovery files, credentials or installer to fill these gaps.
 
-Once configured, background jobs attempt uploads about every 15 minutes. The Pixel keeps original frames for at least 24 hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
+Once configured, the Mac backs up about every 15 minutes. The Pixel uploads by itself about once an hour away from the Mac and stands by while the Mac is backing up. The Pixel keeps original frames for at least 24 hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
 
 ### Measurements and limits
 

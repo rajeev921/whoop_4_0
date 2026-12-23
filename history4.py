@@ -33,6 +33,7 @@ class Recovery:
         self.retry_at = None
         self.missing_phone_edge = None
         self.next_edge_check = 0
+        self.positions = None
         self.ready_at = 0
         self.command = 7
         self.deadline = 0
@@ -53,6 +54,15 @@ class Recovery:
                                              limit=self.plan['limit'],
                                              cleared=self.plan['cleared'],
                                              backedUp=self.plan.get('backedUp',0))
+        if self.positions:
+            # Eight storage counters from the last range reply. No readings.
+            self.state['historyProgress']['range'] = self.positions
+
+    def _absolute(self, value):
+        return p.absolute(value, self.plan['wrap'])
+
+    def _stored(self, position):
+        return p.stored(position, self.plan['wrap'])
 
     def _write_plan(self, plan):
         # The caller owns the transaction. A nested connection context
@@ -139,25 +149,75 @@ class Recovery:
         else:
             self.pause('firmware, clock or response mismatch')
 
+    def _locate(self, positions):
+        """Absolute (cursor, head), or None if this range cannot follow ours.
+
+        The reply's one wrap number belongs to the head. A cursor on a later
+        page than the head is still waiting in the wrap before it.
+        """
+        _, _, head, page, wrap, pages, _, _ = positions
+        if pages != p.PAGES or head >= pages or page >= pages:
+            return None
+        # The phone may have moved the strap's cursor since. Its last proof can
+        # be slightly ahead of the cursor if a receipt did not arrive.
+        known = max(self._absolute(self.plan['cursor']), self._phone_end() - 1024)
+        turn = known // pages
+        cursor = (wrap - (page > head)) * pages + page
+        if not turn * pages <= cursor < known + pages:
+            return None
+        return cursor, wrap * pages + head
+
+    def _phone_end(self):
+        """End of the furthest archived phone batch, or 0."""
+        db = self.store.db
+        if not db.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
+                             AND name='pixel_history_batches'""").fetchone():
+            return 0
+        # Within the newest wrap, only the batch that opened it began before it.
+        for side in ('stop>start ORDER BY start DESC',
+                     f'start>={p.PAGES - 14} AND stop<start ORDER BY stop DESC'):
+            row = db.execute("""SELECT start,stop,wrap FROM pixel_history_batches
+                WHERE wrap=(SELECT max(wrap) FROM pixel_history_batches) AND """ + side + " LIMIT 1").fetchone()
+            if row:
+                return p.span(*row)[1]
+        return 0
+
+    def _hold(self, held):
+        """Tell the phone link whether taking the strap for history can help."""
+        db = self.store.db
+        if held:
+            with db:
+                db.execute("INSERT OR REPLACE INTO meta VALUES('history_hold',?)",
+                           (json.dumps(dict(cursor=self.plan['cursor'], at=time.time())),))
+        elif db.execute("SELECT 1 FROM meta WHERE k='history_hold'").fetchone():
+            with db:
+                db.execute("DELETE FROM meta WHERE k='history_hold'")
+
     def check_range(self, positions):
         plan = self.plan
-        _, _, head, cursor, wrap, pages, _, _ = positions
-        if wrap != plan['wrap'] or pages != 131072 or not (
-                0 < cursor <= head < pages and plan['limit'] <= head
-                and (cursor <= plan['limit'] or plan.get('archive_after'))):
+        self.positions = list(positions)
+        located = self._locate(positions)
+        limit = self._absolute(plan['limit'])
+        if located is None or not (0 < located[0] and limit <= located[1]
+                                   and (located[0] <= limit or plan.get('archive_after'))):
+            self._hold(True)
             self.pause('unexpected storage range')
+            self.retry_at = time.monotonic() + 1800
             return
-        pending = plan.get('pending')
+        cursor, head = located
+        pending = self._absolute(plan['pending']) if plan.get('pending') else None
         if pending and cursor == pending:
             updated = dict(plan)
-            confirmed_new = self._confirm_plan(updated, cursor)
+            confirmed_new = self._confirm_plan(updated, plan['pending'])
             self.save(updated)
             plan.clear()
             plan.update(updated)
             self.accepted = False
             self.report('Saving new history' if confirmed_new else 'Releasing pre-reset history')
-        elif cursor != plan['cursor']:
+        elif cursor != self._absolute(plan['cursor']):
             if not self._reconcile_phone(cursor):
+                if self.missing_phone_edge is None:
+                    self._hold(True)
                 self.pause('waiting for verified Pixel history' if self.missing_phone_edge is not None
                            else 'cursor did not match readback')
                 return
@@ -174,8 +234,9 @@ class Recovery:
             self.save(updated)
             plan.clear()
             plan.update(updated)
+        self._hold(False)
         self.checked_head = head
-        self.state['strapStorage'] = dict(pages=pages, checked=time.time(),
+        self.state['strapStorage'] = dict(pages=p.PAGES, checked=time.time(),
                                           outstanding=head-cursor)
         if head == cursor:
             self.pause('end of transfer')
@@ -202,18 +263,43 @@ class Recovery:
         self.next_edge_check = now + 5
         # This is only a wakeup. A new range read and full chain validation
         # are still required. Never acknowledge or advance on this hint.
+        wrap, page = divmod(self.missing_phone_edge, p.PAGES)
         return self.store.db.execute(
-            'SELECT 1 FROM pixel_history_batches WHERE wrap=? AND start=? LIMIT 1',
-            (self.plan['wrap'], self.missing_phone_edge)).fetchone() is not None
+            """SELECT 1 FROM pixel_history_batches WHERE start=?
+               AND (wrap=? AND stop>start OR wrap=? AND stop<start) LIMIT 1""",
+            (page, wrap, wrap + 1)).fetchone() is not None
+
+    @staticmethod
+    def _phone_spans(db, low, high):
+        """Distinct phone batches overlapping absolute positions low..high."""
+        found = []
+        # A batch across the edge is stored under the wrap where it ended.
+        for wrap in range(low // p.PAGES, high // p.PAGES + 2):
+            base = wrap * p.PAGES
+            # Second case: a batch that began at the end of the previous wrap.
+            for start, stop, count in db.execute(
+                    """SELECT DISTINCT start,stop,samples FROM pixel_history_batches
+                       WHERE wrap=? AND (start>=? AND start<? OR start>=?)""",
+                    (wrap, low - 13 - base, high - base, p.PAGES - 14)):
+                if not all(type(v) is int for v in (start, stop, count)):
+                    return None
+                if not (0 <= start < p.PAGES and 0 <= stop < p.PAGES):
+                    return None
+                first, last = p.span(start, stop, wrap)
+                if first < high and last > low:
+                    found.append((first, last, count))
+        return sorted(found)
 
     def _reconcile_phone(self, cursor):
         """Account for already archived phone batches up to this range read only."""
         plan = self.plan
-        previous, pending = plan['cursor'], plan.get('pending')
+        previous, pending = self._absolute(plan['cursor']), plan.get('pending')
         if 'pendingEventDigest' in plan or not (
                 self.active and plan.get('archive_after') is True and plan.get('backedUp')
-                and 0 < plan['limit'] < previous < cursor):
+                and 0 < self._absolute(plan['limit']) < previous < cursor):
             return False
+        if type(pending) is int and pending:
+            pending = self._absolute(pending)
         # A Mac write may have reached the strap immediately before handoff.
         # Only a complete post-boundary pending batch can bridge that edge.
         if pending and not (type(pending) is int and previous < pending < cursor
@@ -238,15 +324,13 @@ class Recovery:
             position, samples = pending or previous, 0
             # The importer validates each original batch in one transaction
             # and caps its span at 14 pages. Include overlaps at both ends.
-            rows = db.execute("""SELECT DISTINCT start,stop,samples FROM pixel_history_batches
-                                 WHERE wrap=? AND start>=? AND start<? AND stop>?
-                                 ORDER BY start,stop,samples""",
-                              (plan['wrap'], previous - 13, cursor, previous))
+            rows = self._phone_spans(db, previous, cursor)
+            if rows is None:
+                return False
             for start, group in groupby(rows, key=lambda row: row[0]):
                 spans = [tuple(row) for row in group]
                 for _, stop, count in spans:
-                    if not (all(type(v) is int for v in (start, stop, count))
-                            and 1 <= stop - start <= 14 and stop <= cursor
+                    if not (1 <= stop - start <= 14 and stop <= cursor
                             and 0 <= count <= min(128, (stop - start) * 10)):
                         return False
                 if len(spans) > 1:
@@ -268,8 +352,8 @@ class Recovery:
                 self._wait_for_phone(position)
                 return False
             updated = dict(plan)
-            confirmed_new = self._confirm_plan(updated, pending) if pending else None
-            updated.update(cursor=cursor, backedUp=updated['backedUp'] + samples)
+            confirmed_new = self._confirm_plan(updated, plan['pending']) if pending else None
+            updated.update(cursor=self._stored(cursor), backedUp=updated['backedUp'] + samples)
             self._write_plan(updated)
         plan.clear()
         plan.update(updated)
@@ -281,7 +365,8 @@ class Recovery:
     @staticmethod
     def _confirm_plan(plan, cursor):
         plan.pop('pendingEventDigest', None)
-        n = plan.pop('pendingCount',(cursor-plan['cursor'])*10)
+        pages = p.absolute(cursor, plan['wrap']) - p.absolute(plan['cursor'], plan['wrap'])
+        n = plan.pop('pendingCount', pages*10)
         new = plan.pop('pendingNew',0)
         plan.update(cursor=cursor, pending=None, cleared=plan['cleared']+n-new,
                     backedUp=plan.get('backedUp',0)+new)
@@ -333,7 +418,7 @@ class Recovery:
         """One reviewed Mac position only. Never extend the general page bound."""
         plan = self.plan
         if (plan.get('archive_after') is not True or not plan.get('backedUp')
-                or plan.get('pending') is not None or previous <= plan['limit']
+                or plan.get('pending') is not None or previous <= self._absolute(plan['limit'])
                 or not self.started or not self.requested or wrap != plan['wrap']
                 or self.state.get('firmware') != '41.17.4.0'):
             return False
@@ -353,7 +438,7 @@ class Recovery:
             return False
         known = set(db.execute("""SELECT DISTINCT substr(raw,5,1),substr(raw,7,2),length(raw)
                                   FROM history_aux WHERE t>=?""", (self.store.since,)))
-        digest = hashlib.sha256(struct.pack('<I', previous) + self.end)
+        digest = hashlib.sha256(struct.pack('<I', previous % p.PAGES) + self.end)
         seen = set()
         last, sequence = self.store.since, None
         for raw, received in self.side:
@@ -387,22 +472,37 @@ class Recovery:
         return False
 
     def receipt(self):
-        cursor, wrap = struct.unpack('<II', self.end)
-        if self.checked_head is None or cursor > self.checked_head:
-            self.pause('end outside checked range')
+        page, wrap = struct.unpack('<II', self.end)
+        plan = self.plan
+        previous = self._absolute(plan.get('pending') or plan['cursor'])
+        limit = self._absolute(plan['limit'])
+        # The end's wrap is the newest page's, not this batch's. Count forward
+        # from the known start and use the wrap only as a check. The head may
+        # have moved a little since the range was read.
+        cursor = previous + (page - previous) % p.PAGES
+        head = self.checked_head
+        reason = None
+        if head is None or cursor > head:
+            reason = 'end outside checked range'
+        elif (page >= p.PAGES or wrap - cursor // p.PAGES not in (0, 1)
+                or not head // p.PAGES <= wrap <= (head + 1024) // p.PAGES):
+            reason = 'unrecognized batch end'
+        if reason:
+            rejected = dict(page=page, wrap=wrap, previous=previous, head=head,
+                            samples=len(self.batch), events=len(self.side))
+            self.pause(reason)
+            self.state['historyProgress']['rejected'] = rejected
             self.retry_at = time.monotonic() + 30
             return
-        plan = self.plan
-        previous = plan.get('pending') or plan['cursor']
         pages = cursor - previous
         # Page count describes log and event storage too. Mixed blocks need
         # not have a fixed number of sensor samples per page.
-        old_mixed = (bool(self.side) and cursor <= plan['limit']
+        old_mixed = (bool(self.side) and cursor <= limit
                      and not plan.get('backedUp'))
         # On this strap an event block can occupy 13 or 14 pages. A
         # pre-reset receipt cannot cover more pages than received frames.
         count = len(self.batch)
-        reviewed = previous > plan['limit'] and pages == 17 and count == 0 and len(self.side) == 50
+        reviewed = previous > limit and pages == 17 and count == 0 and len(self.side) == 50
         if (plan.get('pendingEventDigest') or (self.replay and self.replay[0] == 'events')) and not reviewed:
             self.pause('event archive changed during verification')
             return
@@ -414,11 +514,11 @@ class Recovery:
         if count > 50:
             # Never extend the old owner's or transition path.
             if not (plan.get('archive_after') and plan.get('backedUp')
-                    and previous > plan['limit']):
+                    and previous > limit):
                 self.pause('unrecognized large batch')
                 return
             maximum = 14
-        if previous > plan['limit']:
+        if previous > limit:
             # Keep even short and event-only spans representable by the
             # phone grant and the reconciliation chain after a handoff.
             if not reviewed and (not 1 <= pages <= 14 or count > pages * 10):
@@ -450,12 +550,12 @@ class Recovery:
                     self.retry_at = time.monotonic() + 30
                     return
                 last[layout] = index
-        if wrap != plan['wrap'] or not 1 <= pages <= maximum:
+        if not 1 <= pages <= maximum:
             self.pause(f'cursor jump {pages} pages, {len(self.batch)} samples, {len(self.side)} events')
             return None
         # Preserve the old owner's verified layout only before the boundary.
         # New short pages can also result from a dropped whole notification.
-        short_v24 = (cursor <= plan['limit'] and count == pages * 9
+        short_v24 = (cursor <= limit and count == pages * 9
                      and all(b[5] == 24 for b,_ in self.batch))
         if not reviewed and (self.replay or count > 50 or (
                 not old_mixed and count != pages * 10 and not short_v24)):
@@ -467,7 +567,7 @@ class Recovery:
             if not self.accepted:
                 self.pause('missing receipt confirmation')
                 return
-            confirmed_new = self._confirm_plan(updated, previous)
+            confirmed_new = self._confirm_plan(updated, plan['pending'])
         if old_mixed:
             # Data-channel type 48 uses the event clock offset verified on
             # 58 live frames. Only free old event-only pages below the
@@ -483,20 +583,20 @@ class Recovery:
         for raw, when in self.batch:
             stamp = struct.unpack_from('<I', raw, 11)[0]
             if stamp >= self.store.since:
-                if cursor <= plan['limit'] or stamp > when + 5:
+                if cursor <= limit or stamp > when + 5:
                     self.pause('time outside verified window')
                     return
                 recent.append((raw, when))
-            elif recent or updated.get('backedUp') or previous > plan['limit']:
+            elif recent or updated.get('backedUp') or previous > limit:
                 self.pause('clock moved before reset')
                 return
         aux = []
-        if cursor > plan['limit']:
+        if cursor > limit:
             for raw, when in self.side:
                 stamp = struct.unpack_from('<I',raw,8)[0]
                 if self.store.since <= stamp <= when+5:
                     aux.append((raw,when))
-                elif stamp >= self.store.since or previous > plan['limit']:
+                elif stamp >= self.store.since or previous > limit:
                     self.pause('event clock outside ownership window')
                     return
             # A log-only transfer cannot define a new ownership window.
@@ -504,7 +604,8 @@ class Recovery:
                 self.pause('missing ownership transition')
                 return
             if updated.get('archive_after'):
-                updated.update(pending=cursor, pendingNew=len(recent), pendingCount=count)
+                updated.update(pending=self._stored(cursor), pendingNew=len(recent),
+                               pendingCount=count)
                 if reviewed:
                     updated['pendingEventDigest'] = self.event_digest
             else:
@@ -546,14 +647,15 @@ class Recovery:
                 self.report('Ownership boundary · receipts off')
                 return
         else:
-            updated.update(pending=cursor,pendingNew=len(recent),pendingCount=count)
+            updated.update(pending=self._stored(cursor), pendingNew=len(recent),
+                           pendingCount=count)
             self.save(updated)
             plan.clear()
             plan.update(updated)
             if confirmed_new is not None:
                 self.accepted = False
                 self.report('Saving new history' if confirmed_new else 'Releasing pre-reset history')
-        if (recent or aux) and not self.verify_saved(recent+aux,cursor):
+        if (recent or aux) and not self.verify_saved(recent+aux, self._stored(cursor)):
             self.pause('archive verification failed')
             return
         self.event_readback = reviewed

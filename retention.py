@@ -39,17 +39,19 @@ def _past_pending(plan, saved):
 
     The recorder commits data before saving its next pending cursor. Allow
     for that entire 14-page interval even when the previous plan was idle.
-    Never compare page positions across wraps or ownership boundaries.
+    Compare absolute positions only, within one enrolled archive.
     """
     if not saved or any(plan.get(k) != saved.get(k) for k in ('since', 'limit', 'wrap')):
         return False
-    cursor = saved.get('cursor')
+    cursor, wrap = saved.get('cursor'), plan.get('wrap')
     end = cursor if saved.get('pending') is None else saved['pending']
-    return (type(plan.get('wrap')) is int and saved.get('archive_after') is True
-            and saved.get('backedUp') and not saved.get('finished')
-            and type(cursor) is int and type(end) is int
-            and plan['limit'] < cursor <= end <= cursor + 14
-            and end + 14 <= plan['cursor'] < 131072)
+    if any(type(v) is not int for v in (wrap, cursor, end)):
+        return False
+    limit, cursor, end, current = (p.absolute(v, wrap) for v in (
+        plan['limit'], cursor, end, plan['cursor']))
+    return bool(saved.get('archive_after') is True
+                and saved.get('backedUp') and not saved.get('finished')
+                and limit < cursor <= end <= cursor + 14 and end + 14 <= current)
 
 
 def _guards(db, since, saved):
@@ -64,7 +66,9 @@ def _guards(db, since, saved):
     plan = json.loads(meta.get('history4', '{}'))
     active = (plan.get('since') == since and plan.get('archive_after') is True
               and not plan.get('finished') and plan.get('backedUp')
-              and plan.get('cursor', 0) > plan.get('limit', 0))
+              and type(plan.get('wrap')) is int
+              and p.absolute(plan.get('cursor', 0), plan['wrap'])
+              > p.absolute(plan.get('limit', 0), plan['wrap']))
     # Even a settled plan can predate an unconfirmed batch. A process may
     # have exited between saving the rows and publishing its pending cursor.
     history = bool(active and _past_pending(plan, saved))
@@ -93,9 +97,11 @@ def _phone_history_verified(db, packet, high, tables, plan):
     if not plan or not {'pixel_packets', 'pixel_sources', 'pixel_history_sources',
                         'pixel_history_batches'} <= tables:
         return False
-    row = db.execute("""SELECT x.seq,b.seq,b.start,b.stop,b.wrap,p.raw,
+    row = db.execute("""SELECT x.seq,b.seq,b.start,b.stop,b.wrap,h.boundary,h.wrap,p.raw,
              EXISTS(SELECT 1 FROM pixel_history_batches next
-               WHERE next.source=x.source AND next.wrap=b.wrap AND next.start=b.stop
+               WHERE next.source=x.source AND next.start=b.stop
+                 AND next.wrap IN (b.wrap,b.wrap+1)
+                 AND next.wrap=b.wrap+(next.stop<next.start)
                  AND next.seq>b.seq AND next.seq<=s.verified)
         FROM pixel_packets x JOIN pixel_sources s USING(source)
         JOIN pixel_history_sources h ON h.source=x.source
@@ -103,20 +109,23 @@ def _phone_history_verified(db, packet, high, tables, plan):
         JOIN pixel_packets m ON m.source=b.source AND m.seq=b.seq
         JOIN packets p ON p.id=m.packet_id
         WHERE x.packet_id=? AND b.seq BETWEEN x.seq+1 AND x.seq+256
-          AND h.since=? AND h.wrap=b.wrap AND h.boundary<b.start
+          AND h.since=?
           AND p.id<=? AND p.channel='history-end' AND p.kind='pixel-history-end'
           AND b.seq<=s.verified AND s.verified<=s.ack
         ORDER BY b.seq LIMIT 1""", (packet, plan['since'], high)).fetchone()
     if not row:
         return False
-    seq, marker, start, stop, wrap, raw, later = row
-    if (wrap != plan.get('wrap') or not isinstance(raw, bytes) or len(raw) != 40
+    seq, marker, start, stop, wrap, boundary, enrolled, raw, later = row
+    begin, end = p.span(start, stop, wrap)
+    if (enrolled != plan['wrap'] or begin <= p.absolute(boundary, enrolled)
+            or not isinstance(raw, bytes) or len(raw) != 40
             or p.frame(raw[12:-4]) != raw[8:] or raw[12] != 49 or raw[14] != 2):
         return False
-    first, count = struct.unpack_from('<II', raw)
-    return (first == start and struct.unpack_from('<II', raw, 25) == (stop, wrap)
-            and 1 <= marker-seq <= count <= 256 and 1 <= stop-start <= 14
-            and (stop <= plan['cursor'] or (later and start >= (plan.get('pending') or 0))))
+    count = struct.unpack_from('<I', raw, 4)[0]
+    return (p.marker_span(raw, enrolled) == (begin, end)
+            and 1 <= marker-seq <= count <= 256 and 1 <= end-begin <= 14
+            and (end <= p.absolute(plan['cursor'], enrolled) or (
+                later and begin >= p.absolute(plan.get('pending') or 0, enrolled))))
 
 
 def _phone_digest(received, channel, raw):

@@ -1,4 +1,5 @@
 """Build the same read-only phone UI for the local web viewer and Android."""
+import json
 from pathlib import Path
 
 
@@ -41,18 +42,16 @@ def page():
     monitor = _sections('monitor.html')
     coach_html, coach_js = _coach()
     css = (HERE / 'shell.css').read_text(encoding='utf-8')
+    screens = 'const DESIGN_CSS=' + json.dumps((HERE / 'design.css').read_text(encoding='utf-8')) + ';\n'
+    screens += (HERE / 'design.js').read_text(encoding='utf-8')
     js = (HERE / 'shell.js').read_text(encoding='utf-8')
     views = ('let data;const portableData=true;\n' + ''.join(
         monitor[k] for k in ('format', 'metrics', 'inventoryJS', 'draw', 'console', 'drain')))
     head = '<!doctype html>\n' + monitor['head'] + '<title>Strap Lab</title>' + monitor['layout']
-    logo = monitor['logo']
     pulse = '<article>' + monitor['pulse'] + '</article>'
     waves, night, pairs = monitor['waves'], monitor['night'], monitor['pairs']
     retained, inventory, power = monitor['retained'], monitor['inventory'], monitor['power']
-    output = (head + TABS + logo + '<div class="hdr-right"><small id="localDate"></small>'
-            + '<button id="themeToggle" type="button" class="theme-btn" aria-label="Switch color theme">'
-            + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7.5 7.5 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></button></div></header>'
-            + HEALTH + '<section class="console" id="pulseConsole">' + pulse + '</section>'
+    output = (head + SCREENS + HEALTH + '<section class="console" id="pulseConsole">' + pulse + '</section>'
             + '<section class="hero"><div id="tabs" class="tags"></div><div id="primary"></div></section>'
             + coach_html + '<div id="research" hidden>' + night + '</div></details>'
             + '<footer>Personal wellness estimates only. Measurements cannot diagnose illness or guide treatment.</footer></section>'
@@ -60,28 +59,26 @@ def page():
             + SENSOR_ARCHIVE + '<div id="sensorEvidence" hidden>' + pairs + '</div>'
             + '<section class="console" id="console" hidden>' + waves + '</section>'
             + SENSOR_DETAILS + power + retained + '</div>'
-            + PRIVACY + '<footer>*Motion scales are experimental.</footer></section></main>'
+            + PRIVACY + '<footer>*Motion scales are experimental.</footer></section></div></div></main>'
             + '<style>' + css + '</style><script>\n(()=>{\n"use strict";\n'
-            + views + coach_js + js + '\n})();\n</script>\n'
+            + views + coach_js + js + screens + '\n})();\n</script>\n'
             + '<!--PHONE_CLIENT--></body></html>')
     if any(token in output for token in ('<form', '/api/', 'fetch(', 'Authorization:', 'data-control')):
         raise ValueError('Phone viewer included a Mac control or network client')
     return output
 
 
-TABS = """
-<div id="viewTabs" role="tablist" aria-label="Dashboard">
- <button id="healthTab" type="button" role="tab" aria-selected="true" aria-controls="healthPanel">
-  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 21 3.4 12.2a5.6 5.6 0 0 1 8-7.9l.6.7.6-.7a5.6 5.6 0 0 1 8 7.9Z"/></svg>Health
- </button>
- <button id="sensorTab" type="button" role="tab" aria-selected="false" aria-controls="sensorPanel" tabindex="-1">
-  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11v2m4-7v12m5-15v18m5-14v10m4-7v4"/></svg>Sensor
- </button>
-</div>
+# The main screens are drawn by design.js inside this element. The two older
+# reports keep every reading and open from Today, Trends and Device.
+SCREENS = """
+<div id="app"><div id="legacy" hidden>
+<header><button id="partBack" type="button" aria-label="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+<h1 id="partTitle"></h1><small id="localDate"></small></header>
+<div id="partActions"></div>
 """
 
 HEALTH = """
-<section id="healthPanel" role="tabpanel" aria-labelledby="healthTab" tabindex="0" data-hub="today">
+<section id="healthPanel" aria-labelledby="partTitle" data-hub="today">
  <div id="hubBar" class="m3-hubs" role="group" aria-label="Health sections">
   <button type="button" data-hub="today" aria-pressed="true">Today</button>
   <button type="button" data-hub="fitness" aria-pressed="false">Fitness</button>
@@ -162,7 +159,7 @@ HEALTH = """
 """
 
 SENSOR = """
-<section id="sensorPanel" role="tabpanel" aria-labelledby="sensorTab" tabindex="0" hidden>
+<section id="sensorPanel" aria-labelledby="partTitle" hidden>
  <section id="strapOverview">
   <div class="dawn">
    <div class="row"><h1>Strap status</h1><small id="strapState">Recording off</small></div>
@@ -244,10 +241,10 @@ PRIVACY = """
  <p>Strap Lab is independent and unaffiliated with WHOOP. Use only a strap you own or are authorized to use. Treat estimates as personal wellness trends. They cannot diagnose illness or guide medical treatment.</p>
  <p><b>Standard</b> reads Bluetooth heart rate, beat intervals and battery when available. <b>Allow controls</b> also permits firmware queries and high-rate stream changes. Extra sensors can increase battery use and interrupt another connection. Stop recording before changing modes.</p>
  <p><b>Strap history</b> can download automatically in Allow controls mode, even away from the Mac. This requires an enrolled strap, supported firmware and a recording start time synced from the Mac. The phone verifies each saved batch before acknowledging it. This may free the strap’s copy. History can fill gaps in pulse readings. It cannot restore missed high-rate waveforms.</p>
- <p>Green dots show recent phone signals. Live pulse expires after 6 seconds, waveforms after 10 seconds and battery after 3 minutes. Opening Sensor starts the live waveform preview. Recording continues on either tab. Health shows the last available pulse with its source and age. Readings 30 seconds or older are marked stale. The Raw pairs chart counts complete matching motion and optical frames by second.</p>
+ <p>Green dots show recent phone signals. Live pulse expires after 6 seconds, waveforms after 10 seconds and battery after 3 minutes. Opening Device starts the live waveform preview. Recording continues on every screen. Today shows the last available pulse with its source and age. Readings 30 seconds or older are marked stale. Workouts use the pulse already saved on this phone. A suggested workout comes from pulse and movement and counts only after you confirm it. The Raw pairs chart counts complete matching motion and optical frames by second.</p>
  <p>RR is the interval between beats. Five-minute HRV uses filtered RMSSD from at least 60 adjacent beat pairs. If a current estimate is unavailable, the phone can show the last qualifying HRV or quiet stress window from the past 24 hours with its original time.</p>
  <p>Pixel activity and cardio include the current partial window. The phone checks completed five-minute windows across the whole day for lower pulse and quieter movement. After an apparent wake, it looks for up to 30 minutes of follow-up evidence before confirming a separate rest. Quiet rest can include awake time. Recovery needs at least three hours of main rest, HRV, breathing and resting pulse, plus three earlier qualifying nights. Stress needs quiet periods with movement data. The Mac report estimates stages separately and can give different results.</p>
  <p>Readings and saved reports use private app storage. Pairing enables automatic two-way sync over trusted Wi-Fi, including raw phone readings. <b>Sync Mac</b> refreshes the Mac report. Phone recording and strap history run independently.</p>
- <p>For independent backup, enroll once with the paired Mac and authorize the private Automate flow or Tasker profile. Select the same helper under <b>Drive backup</b> in the time menu. While recording, Strap Lab schedules hourly checks. The Pixel can upload and download encrypted recordings over mobile data. It compares the downloaded originals again before removing raw frames older than 24 hours. Without verification the phone keeps its recordings and can run out of space. Mac HTML reports and CSV exports are unencrypted. Keep them private.</p>
+ <p>Strap Lab uploads encrypted recordings to your Google Drive by itself. No other app is needed. The paired Mac hands the phone single-use upload links in advance. Near the Mac, the Mac's checked backup covers new recordings first. Away from it, the phone uploads about once an hour over Wi-Fi or mobile data. If the links run out, recordings stay on the phone until it sees the Mac again. The phone removes raw frames older than 24 hours only after the Mac has downloaded and checked the Drive copy. Mac HTML reports and CSV exports are unencrypted. Keep them private.</p>
 </details>
 """
