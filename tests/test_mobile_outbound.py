@@ -121,6 +121,35 @@ class Outbound(unittest.TestCase):
                 self.assertEqual(json.loads(gzip.decompress(payload) if verb == b'SYNCZ' else payload), reply)
                 self.assertEqual(sent['progress'], dict(phoneThrough=42, macThrough=5))
 
+    def test_workout_copy_is_offered_once_and_never_delays_sync(self):
+        self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
+        request = dict(v=1, source='a'*32, after=42, mode='off', rows=[])
+        plain = json.dumps(request).encode()
+        rows = json.dumps(dict(request, workouts=dict(rows=[[1, 1]]))).encode()
+        sent, clock = {}, [50.0]
+        with patch('pixel_sync.sync', side_effect=lambda *_: dict(ack=5, macVerified=0, verified=0)) as sync, \
+                patch('pixel_sync.workouts', side_effect=[OSError(), dict(rev=0), dict(rev=1), ValueError(),
+                                                         dict(rev=1)]) as copy, \
+                patch.object(outbound.time, 'monotonic', side_effect=lambda: clock[0]):
+            for wait, body, expected in ((0, plain, None), (599, plain, None), (1, plain, dict(rev=0)),
+                                         (5, plain, None), (5, rows, dict(rev=1)), (5, rows, None),
+                                         (599, plain, None), (1, plain, dict(rev=1))):
+                clock[0] += wait
+                code, payload = self.exchange(b'SYNC', body, sent)
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(payload).get('workouts'), expected)
+            self.assertEqual(copy.call_count, 5)
+            for call in sync.call_args_list:
+                self.assertEqual(call.args, (self.root, request))
+
+    def test_a_large_workout_page_never_blocks_the_recordings(self):
+        self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
+        body = json.dumps(dict(v=1, source='a'*32, after=42, mode='off', rows=[], workouts=dict(want=0))).encode()
+        with patch('pixel_sync.sync', side_effect=lambda *_: dict(ack=5, macVerified=0, verified=0)), \
+                patch('pixel_sync.workouts', return_value=dict(rev=0, rows=['x'*outbound.MAX_REPORT])):
+            code, payload = self.exchange(b'SYNC', body, {})
+        self.assertEqual((code, json.loads(payload)), (200, dict(ack=5, macVerified=0, verified=0)))
+
     def test_only_bounded_pixel_cleanup_counters_reach_status(self):
         self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
         request = dict(v=1, source='a'*32, after=42, mode='off', rows=[])

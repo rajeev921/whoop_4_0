@@ -104,6 +104,97 @@ class PixelTests(unittest.TestCase):
         self.assertEqual(self.send()['ack'], 1)
         self.assertEqual(self.send(source='b'*32)['ack'], 0)
 
+    def workout(self, rev, key=1, start=None, end=600, state='done', reps=5):
+        start = self.now - 3600 if start is None else start
+        return [rev, key, 'Run', start, None if end is None else start + end, state,
+                [[start+60, start+90]], [dict(reps=reps, at=start+30)], dict(avg=120)]
+
+    def test_workouts_are_copied_without_touching_recordings(self):
+        self.send(self.row(1), self.row(2))
+        ask = lambda **kw: sync.workouts(self.base, 'a'*32, kw)
+        before = [self.db.execute(q).fetchall() for q in
+                  ('SELECT * FROM packets', 'SELECT * FROM pixel_sources')]
+        self.assertEqual(sync.workouts(self.base, 'a'*32), dict(rev=0))
+        self.assertEqual(ask(rows=[self.workout(3), self.workout(5, 2, end=None, state='live')]), dict(rev=5))
+        # A replay, also one with other content, never replaces a held change.
+        self.assertEqual(ask(rows=[self.workout(3, reps=9)]), dict(rev=5))
+        self.assertEqual(ask(rows=[self.workout(5, 2), self.workout(6, 1, reps=7), [7, 2]]), dict(rev=7))
+        rows = self.db.execute('SELECT id,rev,at,body FROM pixel_workouts ORDER BY id').fetchall()
+        self.assertEqual([r[:3] for r in rows], [(1, 6, 3), (2, 7, 3)])
+        self.assertEqual(json.loads(rows[0][3])[5][0]['reps'], 7)
+        self.assertIsNone(rows[1][3])
+        self.assertEqual(before, [self.db.execute(q).fetchall() for q in
+                                  ('SELECT * FROM packets', 'SELECT * FROM pixel_sources')])
+        # Nothing from before the collection start is stored.
+        self.assertEqual(ask(rows=[self.workout(8, 3, start=int(self.start)-60)]), dict(rev=8))
+        self.assertEqual(self.db.execute('SELECT body FROM pixel_workouts WHERE id=3').fetchone(), (None,))
+
+    def test_bad_workouts_change_nothing(self):
+        self.send(self.row(1))
+        good = self.workout(1)
+        bad = [dict(rows=[good, good]), dict(rows=good), dict(rows=[[1]]), dict(rows=[good], x=1),
+               dict(want=-1), dict(want=True), [], dict(rows=[[True, 1]])]
+        for part in bad:
+            with self.subTest(part=str(part)[:60]), self.assertRaises(ValueError):
+                sync.workouts(self.base, 'a'*32, part)
+        with self.assertRaises(ValueError):
+            sync.workouts(self.base, 'b'*32, dict(rows=[good]))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM pixel_workouts').fetchone(), (0,))
+
+    def test_one_unreadable_workout_keeps_its_copy_and_never_stops_the_next(self):
+        self.send(self.row(1))
+        good = self.workout(1)
+        ask = lambda *rows: sync.workouts(self.base, 'a'*32, dict(rows=list(rows)))['rev']
+        body = lambda key: self.db.execute('SELECT body FROM pixel_workouts WHERE id=?', (key,)).fetchone()[0]
+        self.assertEqual(ask(good), 1)
+        saved, rev = body(1), 1
+        for row in (good[:-1], [0, 1, None], self.workout(0, state='live'), self.workout(0, end=None),
+                    self.workout(0, end=-1), good[:-1] + [dict(x=float('nan'))],
+                    good[:-1] + [dict(x='x'*sync.MAX_WORKOUT)]):
+            with self.subTest(row=str(row)[:60]):
+                self.assertEqual(ask([rev+1, *row[1:]], self.workout(rev+2, 2, reps=rev)), rev+2)
+                self.assertEqual((body(1), json.loads(body(2))[5][0]['reps']), (saved, rev))
+                rev += 2
+        # An unreadable row without an earlier copy leaves nothing behind.
+        self.assertEqual(ask([rev+1, 9, None]), rev+1)
+        self.assertIsNone(body(9))
+        # A phone clock ahead of the Mac loses nothing.
+        self.assertEqual(ask(self.workout(rev+2, 1, start=self.now+4000)), rev+2)
+        self.assertEqual(json.loads(body(1))[1], self.now+4000)
+
+    def test_a_busy_archive_gives_up_soon(self):
+        self.send(self.row(1))
+        self.db.execute('BEGIN IMMEDIATE')
+        began = time.monotonic()
+        with self.assertRaises(sync.sqlite3.OperationalError):
+            sync.workouts(self.base, 'a'*32, dict(rows=[self.workout(1)]))
+        self.assertLess(time.monotonic() - began, 2)
+        self.db.execute('ROLLBACK')
+
+    def test_new_phone_gets_finished_workouts_of_earlier_phones(self):
+        for i, source in enumerate('abc', 1):
+            self.send(self.row(1), source=source*32)
+            if source != 'c':
+                rows = [self.workout(n, n, reps=10*i+n) for n in range(1, 5)]
+                rows[1][3:6] = [rows[1][3], None, 'live']
+                rows[2] = [3, 3]
+                sync.workouts(self.base, source*32, dict(rows=rows))
+        with patch.object(sync, 'WORKOUT_REPLY', 300):
+            got, want, pages = [], 0, 0
+            while True:
+                reply = sync.workouts(self.base, 'c'*32, dict(want=want))
+                got += reply['rows']
+                # A change from an earlier phone must not shift the next page.
+                sync.workouts(self.base, 'a'*32, dict(rows=[self.workout(10+pages, 9, reps=99)]))
+                self.assertGreater(reply['next'], want)
+                want, pages = reply['next'], pages + 1
+                if not reply['more']:
+                    break
+        self.assertGreater(pages, 1)
+        self.assertEqual(reply['rev'], 0)
+        self.assertEqual([row[5][0]['reps'] for row in got], [21, 24, 11, 14, 99])
+        self.assertEqual(sync.workouts(self.base, 'b'*32, dict(want=0))['rows'][0][5][0]['reps'], 11)
+
     def test_rejects_malformed_control_history_and_bad_clocks(self):
         for row in (self.row(2, 'battery', bytes([101])), self.row(2, 'hr', bytes([16, 65])),
                     self.row(2, 'data', p.command(26)), self.row(2, 'event', p.command(26)),

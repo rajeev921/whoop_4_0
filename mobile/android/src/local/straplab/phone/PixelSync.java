@@ -24,6 +24,7 @@ final class PixelSync {
         private int count;
         boolean comparison, audit, rests, power, powerDetails, driveAware;
         long nextCheck, nextPower;
+        long workouts = WorkoutCopy.UNKNOWN; // last workout change the Mac holds
         private final HashSet<String> reported = new HashSet<>();
         private List<String> pending;
 
@@ -33,6 +34,7 @@ final class PixelSync {
                 count = 0;
                 comparison = audit = rests = power = powerDetails = driveAware = false;
                 nextCheck = nextPower = 0;
+                workouts = WorkoutCopy.UNKNOWN;
                 reported.clear();
                 pending = null;
             }
@@ -86,6 +88,7 @@ final class PixelSync {
     static final class Request {
         final long sentThrough, previousAck, after;
         final long recoverable;
+        final JSONObject workouts;
         final byte[] body;
 
         Request(String source, String mode, long ack, long after, List<Frame> frames) {
@@ -121,8 +124,17 @@ final class PixelSync {
         Request(String source, String mode, long ack, long after, List<Frame> frames,
                 List<String> used, boolean historyReady, long[] storage, JSONArray check,
                 JSONArray power, long recoverable, Boolean ownDrive, Frame liveProof) {
+            this(source,mode,ack,after,frames,used,historyReady,storage,check,power,recoverable,
+                    ownDrive,liveProof,null);
+        }
+
+        Request(String source, String mode, long ack, long after, List<Frame> frames,
+                List<String> used, boolean historyReady, long[] storage, JSONArray check,
+                JSONArray power, long recoverable, Boolean ownDrive, Frame liveProof,
+                JSONObject workouts) {
             if (recoverable!=0 && (!frames.isEmpty() || recoverable<=ack)) throw new IllegalArgumentException();
             this.recoverable=recoverable;
+            this.workouts=workouts;
             if (!source.matches("[a-f0-9]{32}") || !mode.matches("off|live|claim|standby")
                     || ack < 0 || after < 0 || frames.size() > LIMIT || used.size() > LIMIT) {
                 throw new IllegalArgumentException();
@@ -141,6 +153,7 @@ final class PixelSync {
             }
             if (check != null) buffer.append(",\"phoneCheck\":").append(check);
             if (power != null) buffer.append(",\"powerCheck\":").append(power);
+            if (workouts != null) buffer.append(",\"workouts\":").append(workouts);
             if (storage != null) {
                 if (!validStorage(storage)) throw new IllegalArgumentException();
                 buffer.append(",\"rrSources\":true,\"storage\":[");
@@ -259,6 +272,7 @@ final class PixelSync {
         final JSONObject drive;
         final boolean usedAccepted, comparison, audit, rests, power, powerDetails;
         final JSONArray movement;
+        final JSONObject workouts;
         final HistoryReader.Grant history;
         final boolean more;
         final List<Observation> rows = new ArrayList<>();
@@ -286,6 +300,7 @@ final class PixelSync {
             audit = comparison && Integer.valueOf(1).equals(data.opt("recoveryModel"));
             rests = audit && Integer.valueOf(1).equals(data.opt("restModel"));
             movement = comparison ? data.optJSONArray("movement") : null;
+            workouts = data.optJSONObject("workouts");
             usedAccepted = Boolean.TRUE.equals(data.opt("usedAccepted"));
             check(role.matches("mac|pixel|wait"));
             ack = integer(data.get("ack"));

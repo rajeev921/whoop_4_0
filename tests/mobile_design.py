@@ -198,7 +198,8 @@ def verify_live(browser, folder):
     # An identical snapshot keeps every card. A changed one replaces only its own.
     phone.draw('strapLocal({...S})')
     assert page.evaluate("cards.every(c => c.isConnected)")
-    phone.draw('strapLocal({...S, now:S.now+1, activeMin:88})')
+    # Same second. A later one would make the app refuse the next live snapshot as old.
+    phone.draw('strapLocal({...S, activeMin:88})')
     assert '88 min' in phone.text()
     assert page.evaluate("cards.filter(c => !c.isConnected).length") == 1
     # Touching a chart reads out one point and holds the redraw.

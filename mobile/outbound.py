@@ -19,6 +19,7 @@ else:
 PORT = 28445
 MAX_REPORT = 2 * 1024 * 1024
 MAX_SYNC = 512 * 1024
+WORKOUT_OFFER = 600
 SYNC = re.compile(rb'SYNC(Z)? ([0-9a-f]{64}) ([1-9][0-9]{0,5})\n')
 REQUEST = re.compile(rb'REPORT(Z)? ([0-9a-f]{64}) (300|3600|21600|86400|604800) (-|[0-9]{10})\n')
 ADDRESS = 'pixel-ip'
@@ -460,6 +461,7 @@ def exchange(line, stream, pairing, sent=None):
         check = request.pop('phoneCheck', None)
         power = request.pop('powerCheck', None)
         used = request.pop('used', [])
+        workouts = request.pop('workouts', None)
         autonomous = request.pop('ownDrive', None)
         if autonomous is not None and type(autonomous) is not bool:
             return 400, b''
@@ -484,6 +486,16 @@ def exchange(line, stream, pairing, sent=None):
             sent['progress'] = dict(phoneThrough=request['after'], macThrough=response['ack'])
             if storage is not None:
                 sent['progress']['pixelStorage'] = storage
+        # A refused or lost workout part stops the phone's copy until the Mac
+        # names its last change again. A failure here never holds back an ACK.
+        clock = time.monotonic()
+        if workouts is not None or sent is None or clock - sent.get('workouts', -math.inf) >= WORKOUT_OFFER:
+            if sent is not None:
+                sent['workouts'] = clock
+            try:
+                response['workouts'] = pixel_sync.workouts(bridge.BASE, request['source'], workouts)
+            except Exception:
+                pass
         # A stale Drive check may delay cleanup. It must not delay local sync.
         try:
             data = json.loads((bridge.BASE/'Vault/status.json').read_bytes())
@@ -514,6 +526,8 @@ def exchange(line, stream, pairing, sent=None):
             # The offline queue stays intact during an unavailable Drive session.
             pass
         payload = json.dumps(response, separators=(',', ':'), allow_nan=False).encode()
+        if len(payload) > MAX_REPORT and response.pop('workouts', None):
+            payload = json.dumps(response, separators=(',', ':'), allow_nan=False).encode()
         if len(payload) > MAX_REPORT:
             return 503, b''
         if zipped:

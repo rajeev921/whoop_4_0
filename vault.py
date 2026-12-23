@@ -21,7 +21,8 @@ LIMIT = 20000
 MAX_IMAGE = 160 * 1024**2
 BLOB = re.compile(r'([0-9]{12})-([0-9a-f]{64})[.]slv')
 SMALL = ('meta', 'notes', 'logbook', 'imported', 'external', 'pixel_history_sources')
-TABLES = ('packets', 'history_aux', 'pixel_packets', 'pixel_sources', 'pixel_history_batches') + SMALL
+TABLES = ('packets', 'history_aux', 'pixel_packets', 'pixel_sources', 'pixel_history_batches',
+          'pixel_workouts') + SMALL
 
 
 def check(ok, message='Archive verification failed'):
@@ -207,12 +208,16 @@ def snapshot(base, prev, count=LIMIT):
                     db.execute("""INSERT INTO pixel_history_batches SELECT b.*
                         FROM main.pixel_packets x CROSS JOIN src.pixel_history_batches b
                         WHERE b.source=x.source AND b.seq=x.seq""")
+                elif name == 'pixel_workouts':
+                    # Changes made since the previous generation, once each.
+                    db.execute("""INSERT INTO pixel_workouts SELECT * FROM src.pixel_workouts
+                        WHERE at>? AND at<=?""", (low, top))
                 elif name == 'pixel_sources':
                     # A prefix cannot claim a later part of the same snapshot.
                     db.execute("""INSERT INTO pixel_sources SELECT source,
                         coalesce((SELECT seq FROM src.pixel_packets p WHERE p.source=s.source
                         AND p.packet_id<=? ORDER BY p.seq DESC LIMIT 1),0),0
-                        FROM src.pixel_sources s""", (top,))
+                        FROM src.pixel_sources s ORDER BY s.rowid""", (top,))
                 else:
                     db.execute(f'INSERT INTO {name} SELECT * FROM src.{name}')
             db.execute('CREATE TABLE segment(v,n,parent,lo,hi,a,b,stamp)')
@@ -280,6 +285,13 @@ def verify_live(db, remote, prev, hi, aux):
         while page := archived.fetchmany(128):
             check(live.fetchmany(len(page)) == page, 'Drive restore does not match local rows')
         check(live.fetchone() is None)
+    if 'pixel_workouts' in tables(remote):
+        # A later change replaces the row here and goes into a later generation.
+        for source, key, rev, at, body in remote.execute('SELECT * FROM pixel_workouts'):
+            check(prev[2] < at <= hi, 'Workout outside its generation')
+            kept = db.execute('SELECT rev,at,body FROM pixel_workouts WHERE source=? AND id=?',
+                              (source, key)).fetchone()
+            check(kept and (kept == (rev, at, body) or kept[0] > rev), 'Workout copy changed')
     if 'pixel_history_sources' in tables(remote):
         # A newer source may have registered since the snapshot. All bindings
         # and proofs in this generation must still match their originals.
@@ -561,7 +573,8 @@ def restore(base, drive, key, destination=None, *, finalize=None, include_pixel=
                         target += '(rowid,fingerprint,t,received,raw)'
                     rows = remote.execute(f'SELECT {fields} FROM {table}')
                     params = ','.join('?'*len(rows.description))
-                    out.executemany(f'INSERT INTO {target} VALUES({params})', rows)
+                    verb = 'INSERT OR REPLACE' if table == 'pixel_workouts' else 'INSERT'
+                    out.executemany(f'{verb} INTO {target} VALUES({params})', rows)
                 verify_live(out, remote, prev, info[1], info[2])
                 prev = info[0], name, info[1], info[2]
                 if finalize is not None:

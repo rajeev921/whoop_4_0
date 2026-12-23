@@ -24,6 +24,12 @@ Before each upload an empty status query checks the link. Drive can end an unuse
 
 An upload never permits deletion on the phone. Raw frames older than 24 hours are removed only after the Mac has downloaded and checked the Drive copy.
 
+## Workouts
+
+Since 1.43 the Mac keeps a second copy of the phone's workout list: type, times, pauses, sets and the saved figures. The phone numbers every change and sends only those the Mac does not hold. The Mac stores them beside the recordings, and the Drive segment with the next recordings carries each change once, sealed and verified like the rest. The Mac needs the matching software. An older Mac or phone keeps syncing without this copy.
+
+A newly installed phone asks its paired Mac once for the finished workouts of earlier phones. A workout already saved on the new phone wins over a restored one at the same time. A workout still open when the old phone was lost does not return, but its pulse does, so it can be suggested again. Direct phone uploads contain recordings only. A workout done away from the Mac reaches the backup with the next Mac sync. Until then it exists only on the phone. Software before 1.43 restores the recordings from newer segments but ignores the workouts in them. Going back to an older Mac version leaves out changes copied shortly before, so keep the phone until the current version runs again.
+
 ## One-use upload links
 
 The Mac issues up to 12 single-use links per pass and offers up to 104 ready links. Each link ages out of the Mac pool after six hours. A refill stops requesting more links after 12 seconds, allowing an in-flight request to finish. When fewer than three usable links remain, the worker normally tries to restore that small reserve early.

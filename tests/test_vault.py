@@ -105,6 +105,75 @@ class VaultTests(unittest.TestCase):
             self.assertEqual(restored.execute('SELECT * FROM '+t).fetchall(),
                              self.db.execute('SELECT * FROM '+t).fetchall())
 
+    def workout(self, rev, key, reps=0):
+        return [rev, key, 'Run', self.when+60, self.when+660, 'done', [],
+                [dict(reps=reps, at=self.when+90)], None]
+
+    def pulse(self, seq):
+        row = [seq, (self.when+seq)*1000, 'hr', base64.b64encode(bytes([0,72])).decode()]
+        pixel_sync.sync(self.base, dict(self.request, rows=[row]))
+
+    def test_workout_changes_are_archived_once_and_recovered(self):
+        source = self.request['source']
+        def change(*rows):
+            return pixel_sync.workouts(self.base, source, dict(rows=list(rows)))['rev']
+        self.assertEqual(change(self.workout(1, 1), self.workout(2, 2)), 2)
+        self.pulse(6)
+        self.run_cycle(reclaim=False)
+        # Between generations, a change waits for the next recordings.
+        self.assertEqual(change(self.workout(3, 1, reps=8), [4, 2]), 4)
+        self.assertEqual(self.run_cycle(reclaim=False)['uploaded'], 0)
+        self.pulse(7)
+        self.pulse(8)
+        self.run_cycle(reclaim=False)
+        copies = []
+        prev = vault.position([])
+        for i, name in sorted(vault.inventory(self.drive).items()):
+            with vault.opened(self.base, self.key, self.drive, name, prev) as (db, info):
+                copies += db.execute('SELECT rev FROM pixel_workouts ORDER BY rev').fetchall()
+                prev = info[0], name, info[1], info[2]
+        self.assertEqual(copies, [(1,), (2,), (3,), (4,)])
+        target = self.base/'recovered.sqlite'
+        vault.restore(self.base, self.drive, self.key, target)
+        restored = sqlite3.connect(target)
+        self.addCleanup(restored.close)
+        query = 'SELECT * FROM pixel_workouts ORDER BY id'
+        self.assertEqual(restored.execute(query).fetchall(), self.db.execute(query).fetchall())
+        self.assertEqual(json.loads(restored.execute(query).fetchone()[4])[5][0]['reps'], 8)
+
+    def test_archive_keeps_the_order_in_which_phones_registered(self):
+        for source in ('c', 'b'):
+            pixel_sync.sync(self.base, dict(self.request, source=source*32))
+        self.run_cycle(reclaim=False)
+        target = self.base/'recovered.sqlite'
+        vault.restore(self.base, self.drive, self.key, target)
+        restored = sqlite3.connect(target)
+        self.addCleanup(restored.close)
+        self.assertEqual([s[0] for s, in restored.execute('SELECT source FROM pixel_sources ORDER BY rowid')],
+                         ['a', 'c', 'b'])
+
+    def test_changed_or_missing_workout_copy_is_not_accepted(self):
+        source = self.request['source']
+        pixel_sync.workouts(self.base, source, dict(rows=[self.workout(1, 1)]))
+        self.pulse(6)
+        for sql in ("UPDATE pixel_workouts SET body='[]'", 'DELETE FROM pixel_workouts'):
+            image = vault.snapshot(self.base, vault.position([]), 20000)
+            rows = self.db.execute('SELECT * FROM pixel_workouts').fetchall()
+            with self.db:
+                self.db.execute(sql)
+            with closing(sqlite3.connect(':memory:')) as remote:
+                remote.deserialize(image)
+                with self.assertRaises(ValueError):
+                    vault.verify_live(self.db, remote, vault.position([]), 6, 3)
+            with self.db:
+                self.db.execute('DELETE FROM pixel_workouts')
+                self.db.executemany('INSERT INTO pixel_workouts VALUES(?,?,?,?,?)', rows)
+        # A newer change on the Mac belongs to a later generation.
+        pixel_sync.workouts(self.base, source, dict(rows=[self.workout(2, 1)]))
+        with closing(sqlite3.connect(':memory:')) as remote:
+            remote.deserialize(image)
+            vault.verify_live(self.db, remote, vault.position([]), 6, 3)
+
     def test_aborted_readback_then_recovery(self):
         self.drive.corrupt = True
         with self.assertRaises(ValueError):

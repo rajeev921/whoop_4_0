@@ -127,6 +127,7 @@ final class MacClient {
                 reports.audit = reply.audit;
                 reports.rests = reply.rests;
                 if (reply.movement != null) store.motionSummary(reply.movement, reply.since);
+                reports.workouts = store.workoutsCopied(reports.workouts, batch.workouts, reply);
                 main.post(() -> complete(ticket, reply, uploaded));
             } catch (IOException | JSONException | RuntimeException error) {
                 try {

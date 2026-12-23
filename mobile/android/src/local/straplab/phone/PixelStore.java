@@ -44,7 +44,7 @@ import java.util.function.UnaryOperator;
  * cursors. No preference write or UI refresh can advance either cursor. */
 final class PixelStore extends SQLiteOpenHelper {
     // Checked against the packaged manifest by the offline builder.
-    private static final int REPORT_BUILD = 44;
+    private static final int REPORT_BUILD = 45;
     private static final long MIB = 1024L * 1024, DAY = 86400;
     private static final String NAME = "pixel-v1.sqlite";
     private static PixelStore instance;
@@ -256,6 +256,7 @@ final class PixelStore extends SQLiteOpenHelper {
     private volatile Nightly nightly;
     // The live or paused workout. Replaced only on the writer thread.
     private volatile Workouts.Session openWorkout;
+    private volatile boolean copyWorkouts;
     private long searched; // last five-minute slot the finder completed
     private final Workouts.Tail openPulses = new Workouts.Tail();
     private final DayViews.Cache pastDays = new DayViews.Cache();
@@ -377,6 +378,12 @@ final class PixelStore extends SQLiteOpenHelper {
             } catch (RuntimeException | JSONException unavailable) {
                 // Workouts stay unavailable. Recording does not depend on them.
                 openWorkout = null;
+            }
+            try {
+                WorkoutCopy.install(db);
+                copyWorkouts = true;
+            } catch (RuntimeException unavailable) {
+                copyWorkouts = false; // recording and workouts go on without a copy
             }
         }
         try {
@@ -1155,7 +1162,67 @@ final class PixelStore extends SQLiteOpenHelper {
                 used,
                 historyReady && grant != null && canRecordRaw(), reportCounters(db, reports.fields(link)),
                 comparison(reports), powerReport(reports),recoverable,
-                reports.driveAware ? Boolean.FALSE : null,liveProof);
+                reports.driveAware ? Boolean.FALSE : null,liveProof,
+                workoutPart(db, reports.workouts));
+    }
+
+    private JSONObject workoutPart(SQLiteDatabase db, long held) {
+        if (!copyWorkouts || held < 0) return null;
+        try {
+            return WorkoutCopy.part(db, held);
+        } catch (RuntimeException | JSONException unavailable) {
+            return null; // never delays the recordings
+        }
+    }
+
+    /** The last workout change the Mac holds, after storing any it returned. */
+    long workoutsCopied(long before, JSONObject sent, PixelSync.Reply reply) {
+        try {
+            long held = WorkoutCopy.held(before, sent, reply.workouts);
+            if (held >= 0 && sent != null && sent.has("want")
+                    && !restoreWorkouts(reply.workouts, sent.getLong("want"))) {
+                return WorkoutCopy.UNKNOWN;
+            }
+            return held;
+        } catch (RuntimeException | JSONException invalid) {
+            return WorkoutCopy.UNKNOWN;
+        }
+    }
+
+    private boolean restoreWorkouts(JSONObject copy, long asked) throws JSONException {
+        JSONArray rows = copy.getJSONArray("rows");
+        long next = copy.getBoolean("more") ? copy.getLong("next") : -1;
+        if (next >= 0 && next <= asked) throw new JSONException("Bad workout copy");
+        long since = (cutoff + 999) / 1000, now = System.currentTimeMillis() / 1000;
+        List<Workouts.Session> sessions = new ArrayList<>();
+        List<String> summaries = new ArrayList<>();
+        for (int i = 0; i < rows.length(); i++) {
+            try {
+                JSONArray row = rows.getJSONArray(i);
+                Workouts.Session s = WorkoutCopy.restored(row, since, now);
+                if (s == null) continue;
+                String summary = row.isNull(6) ? null : row.getJSONObject(6).toString();
+                sessions.add(s);
+                summaries.add(summary);
+            } catch (JSONException unreadable) {
+                // One bad row must not hold back the others.
+            }
+        }
+        return onWriter(() -> {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransactionNonExclusive();
+            try {
+                for (int i = 0; i < sessions.size(); i++) {
+                    Workouts.Session s = sessions.get(i);
+                    if (scalar(db, WorkoutCopy.TAKEN, s.end, s.start) > 0) continue;
+                    change(db, WorkoutCopy.YIELD, s.end, s.start);
+                    insert(db, s, summaries.get(i));
+                }
+                change(db, WorkoutCopy.ADVANCE, next);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+            return true;
+        }, false);
     }
 
     void backUpNow() { drive.backUpNow(); }
@@ -1883,7 +1950,7 @@ final class PixelStore extends SQLiteOpenHelper {
             "SET state='dismissed' WHERE id=? AND state='suggested'";
     // A deleted workout stays as a label, so the finder cannot suggest it again.
     private static final String DELETE_WORKOUT = "UPDATE workouts " +
-            "SET state='dismissed',end=coalesce(end,?),sets='[]',summary=NULL " +
+            "SET state='dismissed',end=coalesce(end,max(start,?)),sets='[]',summary=NULL " +
             "WHERE id=? AND state<>'dismissed'";
     private static final String DISCARD_WORKOUT = "DELETE FROM workouts WHERE id=?";
     // rawQuery binds text. Compare columns directly so integer affinity applies.

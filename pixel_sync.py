@@ -32,6 +32,10 @@ CHANNELS = {'hr': p.HR, 'battery': p.BATTERY, 'data': p.DATA, 'response': p.RESP
 HISTORY = ('history', 'history-event', 'history-end')
 PULL_ROWS = 512
 SCAN_ROWS = 4096
+WORKOUT_STATES = ('live', 'paused', 'done', 'suggested', 'dismissed')
+MAX_WORKOUT = 64 * 1024
+WORKOUT_REPLY = 256 * 1024
+KEEP = object()
 
 
 def _schema(db):
@@ -52,6 +56,11 @@ def _schema(db):
                   ON pixel_history_batches(wrap,start)""")
     db.execute("""CREATE TABLE IF NOT EXISTS pixel_history_sources(
         source TEXT PRIMARY KEY, since REAL, boundary INTEGER, wrap INTEGER)""")
+    # The phone's workout list. 'at' is the first packet id after the change,
+    # so the archive carries each change once, next to the recordings.
+    db.execute("""CREATE TABLE IF NOT EXISTS pixel_workouts(
+        source TEXT, id INTEGER, rev INTEGER NOT NULL, at INTEGER NOT NULL, body TEXT,
+        PRIMARY KEY(source,id)) WITHOUT ROWID""")
     db.execute("""CREATE TABLE IF NOT EXISTS pixel_lease(
         slot INTEGER PRIMARY KEY CHECK(slot=1), source TEXT, mode TEXT,
         updated REAL, released REAL, acquiring REAL, due REAL, fallback REAL)""")
@@ -681,6 +690,94 @@ def sync(base: Path, request: dict) -> dict:
             later = max(grant['cursor'], grant['pending']) >= p.PAGES
             reply['historyLater' if later else 'history'] = dict(grant, across=True)
         return reply
+
+
+def _workout(row, since):
+    """One change as (rev, id, body). No body means removed, or from before the
+    collection start. KEEP means unreadable: the copy held so far stays, and
+    one such row never stops the changes after it."""
+    if not isinstance(row, list) or len(row) < 2 or not all(_integer(v, 1) for v in row[:2]):
+        raise ValueError('Bad workout')
+    rev, key = row[:2]
+    if len(row) == 2:
+        return rev, key, None
+    if len(row) != 9:
+        return rev, key, KEEP
+    kind, start, end, state, pauses, sets, summary = row[2:]
+    if (not isinstance(kind, str) or not re.fullmatch('[A-Za-z]{1,16}', kind)
+            or not _integer(start, 1) or end is not None and not _integer(end, start)
+            or state not in WORKOUT_STATES or (end is None) != (state in ('live', 'paused'))
+            or not isinstance(pauses, list) or not isinstance(sets, list)
+            or not (summary is None or isinstance(summary, dict))):
+        return rev, key, KEEP
+    try:
+        body = json.dumps(row[2:], separators=(',', ':'), allow_nan=False)
+    except ValueError:
+        return rev, key, KEEP
+    if start < since:
+        return rev, key, None
+    return rev, key, body if len(body) <= MAX_WORKOUT else KEEP
+
+
+def workouts(base: Path, source: str, part=None) -> dict:
+    """Second copy of a phone's workout list. It never touches recordings,
+    cursors or receipts. The reply names the last change held for this phone,
+    so a restored Mac gets the missing ones again."""
+    if part is None:
+        part = {}
+    if (not isinstance(part, dict) or set(part) - {'rows', 'want'}
+            or not isinstance(part.get('rows', []), list) or len(part.get('rows', [])) > 128
+            or 'want' in part and not _integer(part['want'])):
+        raise ValueError('Invalid workout request')
+    pin = (base / 'selected-whoop.sha256').read_text().strip()
+    since = float((base / 'collection-start').read_text())
+    rows = [_workout(row, since) for row in part.get('rows', [])]
+    if any(b[0] <= a[0] for a, b in zip(rows, rows[1:])):
+        raise ValueError('Unordered workouts')
+    path = (base / 'strap.sqlite').resolve().as_uri() + '?mode=rw'
+    # The reply to the recordings waits for this. Give up early and try later.
+    with closing(sqlite3.connect(path, uri=True, timeout=.25)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        with db:
+            db.execute("BEGIN IMMEDIATE" if rows else "BEGIN")
+            if (db.execute("SELECT v FROM meta WHERE k='device'").fetchone() != (pin,)
+                    or ownership.cutoff(db) != since
+                    or not db.execute("SELECT 1 FROM pixel_sources WHERE source=?", (source,)).fetchone()):
+                raise ValueError('Archive selection mismatch')
+            held = "SELECT coalesce(max(rev),0) FROM pixel_workouts WHERE source=?"
+            rev = db.execute(held, (source,)).fetchone()[0]
+            fresh = [row for row in rows if row[0] > rev]
+            if fresh:
+                at = db.execute("SELECT coalesce(max(id),0)+1 FROM packets").fetchone()[0]
+                for n, key, body in fresh:
+                    if body is KEEP:
+                        kept = db.execute("SELECT body FROM pixel_workouts WHERE source=? AND id=?",
+                                          (source, key)).fetchone()
+                        body = kept[0] if kept else None
+                    db.execute("INSERT OR REPLACE INTO pixel_workouts VALUES(?,?,?,?,?)",
+                               (source, key, n, at, body))
+                rev = fresh[-1][0]
+            reply = dict(rev=rev)
+            if 'want' in part:
+                # Finished workouts of earlier phones, latest phone first. The
+                # position names a phone and a workout, so changes between two
+                # pages cannot shift it. Both parts together stay below 2**53.
+                found = db.execute("""SELECT place,body FROM
+                    (SELECT ((1048576-s.rowid)<<32)+w.id place,w.body FROM pixel_workouts w
+                     JOIN pixel_sources s USING(source) WHERE w.source<>? AND w.body IS NOT NULL)
+                    WHERE place>? ORDER BY place""", (source, part['want']))
+                sent, size, following, more = [], 0, part['want'], False
+                for place, body in found:
+                    size += len(body)
+                    if sent and size > WORKOUT_REPLY:
+                        more = True
+                        break
+                    following = place
+                    item = json.loads(body)
+                    if item[2] is not None:
+                        sent.append(item)
+                reply.update(rows=sent, next=following, more=more)
+    return reply
 
 
 class Handoff:

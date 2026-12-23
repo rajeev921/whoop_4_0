@@ -133,3 +133,4 @@ StrapLab*.prf.xml
 !/tests/test_workout_sql.py
 !/tests/mobile_design.py
 !/tests/design_fixture.js
+!/tests/test_workout_copy_sql.py
