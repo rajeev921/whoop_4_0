@@ -806,15 +806,10 @@ function renderSync(snap) {
     const clock = clockFor(wellness?.zone);
     const timestamp = t => count(t) && t > 0 && t < 253402300800;
     const dateTime = t => clock.day.format(t * 1000) + ' · ' + clock.time.format(t * 1000);
-    // Future timestamps are valid schedules, never evidence of a past restore.
+    // Future timestamps are valid schedules, never evidence of a past upload.
     const when = t => timestamp(t) && age(t) >= -5 ? dateTime(t) : '';
-    const receipt = !r?.ownDrive && count(r?.uploaded) && r.uploaded > 0 && when(r.uploadedAt);
-    const helper = r?.automate ? 'Automate' : 'Tasker';
-    const restored = r?.ownDrive && r.helperVerified!==false && when(r.restoredAt);
+    const receipt = count(r?.uploaded) && r.uploaded > 0 && when(r.uploadedAt);
     const retry = timestamp(r?.retryAt) ? r.retryAt : 0;
-    const next = r?.ownDrive && !retry && timestamp(r.taskerNext) ? r.taskerNext : 0;
-    const scheduled = next && (age(next) < 0
-        ? 'Next ' + helper + ' check · ' + dateTime(next) : helper + ' check due');
     const retryLabel = retry && retry > Date.now()/1000
         ? 'Next attempt at ' + clock.time.format(retry * 1000)
         : 'Retry pending';
@@ -830,33 +825,26 @@ function renderSync(snap) {
         '<div class="drive-card phone-drive' + (retry ? ' waiting' : '') + '">' +
         '<b>Pixel to Google Drive</b>' +
         '<small>' + esc(snap.driveStatus || 'Waiting for upload status') + '</small>' +
-        (r?.ownDrive ? '<small>Independent backup · ' +
-            (restored ? 'download verified ' + restored +
-            ' · through frame ' + number(r.cloudThrough) : 'awaiting first restore') + '</small>' :
-            '<small>Uploads by itself, about hourly away from the Mac. No other app needed.</small>') +
-        (scheduled ? '<small>' + scheduled + '</small>' : '') +
-        (!r?.ownDrive && count(r?.uploadSlots) ? '<small>' + (r.uploadSlots ?
+        '<small>Uploads by itself, about hourly away from the Mac. No other app needed.</small>' +
+        (count(r?.uploadSlots) ? '<small>' + (r.uploadSlots ?
             number(r.uploadSlots)+' unused upload links on this phone' :
             'No upload links left. The Mac must replenish them. Recording continues locally.')+'</small>' : '') +
         (retry ? '<small><b>' + retryLabel + '</b> · Unverified frames stay local</small>' : '') +
-        (!r?.ownDrive && count(r?.uploaded) ? '<small>' +
+        (count(r?.uploaded) ? '<small>' +
             (r.uploaded ? 'Latest directly uploaded frame · ' + number(r.uploaded) : 'No receipt yet') + '</small>' : '') +
         (receipt ? '<small>Last upload receipt · ' + receipt + '</small>' : '') +
-        '<small>' + (r?.ownDrive ? 'My Drive / Strap Lab Pixel Backups' :
-            'Strap Lab Encrypted Archive / Pixel') + '</small></div>' +
+        '<small>Strap Lab Encrypted Archive / Pixel</small></div>' +
         detail('Phone storage', number(snap.dbMiB) + ' MiB') +
         (when(snap.lastMacSync) ? detail('Last Mac sync',when(snap.lastMacSync)) : '') +
         detail('Pending Mac sync', count(snap.unsent) ? number(snap.unsent) + ' unsent' : 'Unknown') +
         (count(r?.rawFrames) ? detail('Raw frames on phone', number(r.rawFrames) +
             (r.rawFrames && r.oldest > 0 && valid(r.oldest) ? ' · oldest ' + elapsed(r.oldest) : '')) : '') +
-        (count(r?.waiting) ? detail(r?.ownDrive ? 'Over 24h awaiting Drive recheck' :
-            'Over 24h awaiting sync or verification', number(r.waiting) +
+        (count(r?.waiting) ? detail('Over 24h awaiting sync or verification', number(r.waiting) +
             (when(r.countedAt)?' · '+clock.time.format(r.countedAt*1000):'')) : '') +
         (count(r?.removed) ? detail('Raw frames removed since update', number(r.removed)) : '') +
         (r ? detail('Last cleanup check', when(r.checked) || 'Pending') : '') +
         '<p class="explain">Raw frame cleanup starts after 24h on Pixel and 48h on Mac. ' +
-        (r?.ownDrive ? 'The Pixel rechecks the cloud copy before cleanup, even with the Mac off. ' :
-            'Both require a verified Drive restore. Pixel also waits for Mac sync. ') +
+        'Both require a verified Drive restore. Pixel also waits for Mac sync. ' +
         'Compact history stays.</p>' +
         (warn ? '<p class="explain loc-warn">' + esc(warn) + '</p>' : '') +
         (snap.historyStatus ? detail('Strap history', snap.historyStatus) : '');

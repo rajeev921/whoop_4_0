@@ -70,6 +70,11 @@ public final class DriveBackupTest {
                 check(!failure.toString().contains("private"));
             }
         }
+        for (int code : new int[]{403, 429}) {
+            DriveBackup.UploadFailure held = new DriveBackup.UploadFailure(code,
+                    "{\"error\":{\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}", "300");
+            check(held.reason == DriveBackup.Reason.RATE && held.after == 300);
+        }
         check(DriveBackup.classify(403, denied.replace("rateLimit", "storageQuota"))
                 == DriveBackup.Reason.STORAGE);
         check(DriveBackup.classify(403, denied.replace("rateLimitExceeded", "domainPolicy"))
@@ -107,14 +112,6 @@ public final class DriveBackupTest {
             check(!pace.newGrant() && pace.at >= start+60 && backlog.getQueue().size()==1);
             backlog.getQueue().peek().run();
             check(uploads[0]==1 && pace.at==0);
-            for (DriveBackup.Reason reason : DriveBackup.Reason.values()) {
-                DriveBackup.Retry manual=new DriveBackup.Retry();
-                manual.schedule(backlog,60,()->uploads[0]++,reason);
-                boolean local=reason==DriveBackup.Reason.LOCAL || reason==DriveBackup.Reason.TASKER;
-                check(manual.retryLocal()==local && (manual.at==0)==local);
-            }
-            for (Runnable scheduled : backlog.getQueue()) scheduled.run();
-            check(uploads[0]==1+DriveBackup.Reason.values().length-2);
         } finally { backlog.shutdownNow(); }
         try {
             int[] calls = {0};

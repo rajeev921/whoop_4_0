@@ -51,8 +51,32 @@ public final class PixelSyncTest {
         check(reports.unreported(old, used).equals(used)); // reconnect always reconciles
     }
 
+    // A frame the phone already backed up may be restored by the Mac first.
+    private static void catchup() throws JSONException {
+        String source = "a".repeat(32);
+        PixelSync.Frame live = new PixelSync.Frame(94, 1700000000094L, "hr", new byte[]{22,70,0,4});
+        PixelSync.Request req = new PixelSync.Request(source, "live", 0, 0, List.of(), List.of(), false,
+                null, null, null, 88, false, live);
+        JSONObject msg = new JSONObject(new String(req.body, StandardCharsets.UTF_8));
+        check(msg.getJSONArray("rows").length() == 0 && msg.getJSONArray("liveProof").getInt(0) == 94);
+        check(!msg.getBoolean("ownDrive"));
+        String reply = "{\"v\":1,\"role\":\"pixel\",\"after\":0,\"rows\":[],\"more\":false,\"verified\":0,\"ack\":";
+        check(!new PixelSync.Reply(req, reply + "0}", 94).more);
+        check(new PixelSync.Reply(req, reply + "88}", 94).more);
+        rejected(req, reply + "89}");
+        rejected(new PixelSync.Request(source, "live", 0, 0, List.of()), reply + "1}");
+    }
+
+    private static void rejected(PixelSync.Request req, String reply) {
+        try {
+            new PixelSync.Reply(req, reply, 94);
+            throw new AssertionError("Malformed response accepted");
+        } catch (JSONException expected) { }
+    }
+
     public static void main(String[] args) throws Exception {
         negotiatedReports();
+        catchup();
         String source = "0123456789abcdef0123456789abcdef";
         List<PixelSync.Frame> batch = new ArrayList<>();
         batch.add(new PixelSync.Frame(1, 1000, "hr", new byte[]{0, 75}));

@@ -24,8 +24,6 @@ Before each upload an empty status query checks the link. Drive can end an unuse
 
 An upload never permits deletion on the phone. Raw frames older than 24 hours are removed only after the Mac has downloaded and checked the Drive copy.
 
-The earlier Automate and Tasker helpers are retired. Neither completed a verified backup, and selecting one paused direct uploads. Updating to 1.42 returns the phone to direct uploads.
-
 ## One-use upload links
 
 The Mac issues up to 12 single-use links per pass and offers up to 104 ready links. Each link ages out of the Mac pool after six hours. A refill stops requesting more links after 12 seconds, allowing an in-flight request to finish. When fewer than three usable links remain, the worker normally tries to restore that small reserve early.

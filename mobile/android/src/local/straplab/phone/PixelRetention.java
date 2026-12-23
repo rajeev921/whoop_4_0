@@ -26,11 +26,6 @@ final class PixelRetention {
 
     JSONObject snapshot(SQLiteDatabase db, long now, DriveBackup drive) throws JSONException {
         JSONObject data = new JSONObject();
-        PhoneArchive.snapshot(db,data);
-        data.put("ownDrive",drive.active());
-        data.put("automate",drive.automate());
-        data.put("helperVerified",drive.independent());
-        data.put("taskerNext",drive.nextHour());
         data.put("retryAt", drive.retryAt());
         // Never send keys, slot IDs or URLs to the UI. A nominally valid
         // slot can expire server-side, so display a count, not a promise.

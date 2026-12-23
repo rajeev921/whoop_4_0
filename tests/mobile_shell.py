@@ -562,54 +562,9 @@ def verify_offline_metrics(page, report):
         assert '% verified' not in phone.inner_text() and phone.locator('progress').count() == 0
         assert 'Last upload receipt' not in phone.inner_text()
         assert page.locator('#syncCards progress').get_attribute('value') == '92'
-        assert page.evaluate("""() => strapLocal({...snap, lastMacSync:0, verified:0,
-            driveStatus:'Independent Drive · restore check complete',
-            retention:{...snap.retention,ownDrive:true,cloudThrough:13800,
-                restoredAt:nowSec-240,uploadSlots:0,taskerNext:nowSec+3600}})""")
-        status = page.locator('#syncCards .phone-drive').inner_text()
-        assert 'download verified' in status and 'through frame 13,800' in status
-        assert 'Last upload receipt' not in status and 'Latest directly uploaded frame' not in status
-        assert 'Strap Lab Pixel Backups' in status and 'upload links' not in status
-        assert 'Over 24h awaiting Drive recheck' in page.locator('#syncCards').inner_text()
-        assert 'Next Tasker check · Sun 15 Dec · 13:45' in status, status
-        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
-        card = page.locator('#syncCards .phone-drive')
-        # A previous helper's receipt cannot claim the new one succeeded.
-        assert page.evaluate("""() => strapLocal({...snap, driveStatus:'Checking Automate backup',
-            retention:{...snap.retention,ownDrive:true,automate:true,helperVerified:false,
-                restoredAt:nowSec-100,cloudThrough:13800}})""")
-        assert 'awaiting first restore' in card.inner_text()
-        assert 'download verified' not in card.inner_text()
-        assert page.evaluate("""() => strapLocal({...snap, lastMacSync:0, verified:0,
-            driveStatus:'Automate · hourly backup verified',
-            retention:{...snap.retention,ownDrive:true,automate:true,helperVerified:true,cloudThrough:13800,
-                restoredAt:nowSec-100,taskerNext:nowSec+3600}})""")
-        status = card.inner_text()
-        assert 'Next Automate check · Sun 15 Dec · 13:45' in status
-        assert 'download verified' in status and 'Tasker' not in status
-        assert 'Last upload receipt' not in status and 'upload links' not in status
-        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
-        # A two-minute backlog check falls on the next local date in Auckland.
         assert page.evaluate("""() => strapLocal({...snap,
-            wellness:{...snap.wellness,zone:'Pacific/Auckland'},
-            retention:{...snap.retention,ownDrive:true,taskerNext:nowSec+120,
-                restoredAt:nowSec+120,uploadedAt:nowSec+120}})""")
-        status = card.inner_text()
-        assert 'Next Tasker check · Mon 16 Dec · 01:47' in status, status
-        assert 'download verified' not in status and 'Last upload receipt' not in status
-        for offset, retry, expected in ((-1, 0, 'Tasker check due'),
-                                        (3600, 130, 'Next attempt at 12:47'),
-                                        (3600, -1, 'Retry pending'),
-                                        (253402300800, 0, None)):
-            assert page.evaluate("""([offset,retry]) => strapLocal({...snap,
-                retention:{...snap.retention,ownDrive:true,taskerNext:nowSec+offset,
-                    retryAt:retry ? nowSec+retry : 0}})""", [offset, retry])
-            status = card.inner_text()
-            assert 'Next Tasker check' not in status
-            assert 'awaiting first restore' in status
-            assert 'Last upload receipt' not in status and 'Latest directly uploaded frame' not in status
-            if expected:
-                assert expected in status
+            retention:{...snap.retention,retryAt:nowSec-1}})""")
+        assert 'Retry pending' in page.locator('#syncCards .phone-drive.waiting').inner_text()
         assert page.evaluate('strapLocal(snap)')
         assert page.locator('#syncCards .waiting').count() == 0
         assert page.evaluate("""() => {

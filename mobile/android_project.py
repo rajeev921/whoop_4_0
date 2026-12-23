@@ -26,8 +26,6 @@ android {
         main {
             manifest.srcFile 'AndroidManifest.xml'
             java.srcDirs = ['src']
-            // Legacy direct-client reference is only used in host regression tests.
-            java.exclude '**/PhoneDrive.java'
             res.srcDirs = ['res']
             assets.srcDirs = ['assets']
         }

@@ -2,7 +2,6 @@ package local.straplab.phone;
 
 import android.app.AlertDialog;
 import android.content.Context;
-import android.content.Intent;
 import android.widget.Toast;
 
 /** Drive backup needs no other app. This only offers an immediate run. */
@@ -17,15 +16,6 @@ final class DriveConsent {
             .setNegativeButton("Close",null).show();
     }
 
-    static void wake(Context context) throws TaskerDrive.Unavailable {
-        try {
-            if (!context.getPackageManager().getApplicationInfo(TaskerDrive.APP,0).enabled)
-                throw new TaskerDrive.Unavailable();
-            context.sendBroadcast(new Intent(TaskerDrive.ACTION).setPackage(TaskerDrive.APP));
-        } catch (android.content.pm.PackageManager.NameNotFoundException | SecurityException absent) {
-            throw new TaskerDrive.Unavailable();
-        }
-    }
     static void show(Context context,String message) {
         Toast.makeText(context,message,Toast.LENGTH_LONG).show();
     }

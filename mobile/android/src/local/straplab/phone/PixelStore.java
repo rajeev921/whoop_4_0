@@ -238,7 +238,6 @@ final class PixelStore extends SQLiteOpenHelper {
     private volatile boolean historyReady;
     private volatile HistoryReader.Grant grant;
     private long nextPrune;
-    private boolean archiveReading;
     // The nightly analysis behind the last report, for the night and stress views.
     private static final class Nightly {
         final long asOf, cutoff;
@@ -1156,15 +1155,11 @@ final class PixelStore extends SQLiteOpenHelper {
                 used,
                 historyReady && grant != null && canRecordRaw(), reportCounters(db, reports.fields(link)),
                 comparison(reports), powerReport(reports),recoverable,
-                reports.driveAware ? Boolean.valueOf(drive.independent()) : null,liveProof);
+                reports.driveAware ? Boolean.FALSE : null,liveProof);
     }
 
     void backUpNow() { drive.backUpNow(); }
     long lastMacSync() { return lastMacSync; }
-
-    // The single Drive worker sets this before selecting a range. Share
-    // accept's monitor only for the transition, never across a transfer.
-    synchronized void checkingArchive(boolean checking) { archiveReading=checking; }
 
     private JSONArray powerReport(PixelSync.Reports<ReverseSession> reports) {
         long now = SystemClock.elapsedRealtime();
@@ -1217,7 +1212,7 @@ final class PixelStore extends SQLiteOpenHelper {
             throw new IllegalStateException("Stale sync response");
         long now = System.currentTimeMillis() / 1000;
         long mono = SystemClock.elapsedRealtime();
-        boolean prune = !archiveReading && mono >= nextPrune && (reply.verified > 0 || reply.macVerified > 0);
+        boolean prune = mono >= nextPrune && (reply.verified > 0 || reply.macVerified > 0);
         // All replica cursor and grant writers hold this object's monitor.
         // Live drain may advance seq only. Never skip processing a Drive offer.
         if (!prune && reply.unchanged(ack, verified, remote, since, grant)) {

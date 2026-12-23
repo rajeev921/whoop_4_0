@@ -62,19 +62,7 @@ final class DriveBackup {
             "WHERE slot=1 AND source=(SELECT source FROM state)),0)) FROM drive_progress";
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final PixelStore store;
-    private final Context app;
-    enum Mode {
-        MAC("Mac"), TASKER("Tasker"), AUTOMATE("Automate");
-        final String label;
-        Mode(String label) { this.label=label; }
-        static Mode restore(boolean tasker,boolean automate) {
-            return automate?AUTOMATE:tasker?TASKER:MAC;
-        }
-    }
-    private volatile Mode mode;
-    private volatile long next;
     private long scheduleId;
-    private volatile boolean independent;
     private final ConnectivityManager network;
     private volatile String status = "";
     private volatile String lastGrant = "";
@@ -90,26 +78,22 @@ final class DriveBackup {
 
     DriveBackup(PixelStore store, Context context) {
         this.store = store;
-        app = context.getApplicationContext();
         network = context.getSystemService(ConnectivityManager.class);
         quota = context.getSharedPreferences("drive-backoff", Context.MODE_PRIVATE);
         // The helper apps paused direct uploads and never completed a backup.
-        if (Mode.restore(quota.getBoolean("taskerEnabled",false),
-                quota.getBoolean("automateEnabled",false))!=Mode.MAC)
+        if (quota.getBoolean("taskerEnabled",false) || quota.getBoolean("automateEnabled",false))
             quota.edit().putBoolean("taskerEnabled",false).putBoolean("automateEnabled",false)
                     .putBoolean("taskerReceipt",false).remove("taskerNext").commit();
-        mode=Mode.MAC;
         worker.execute(this::start);
     }
 
     private void periodic() {
         long id=++scheduleId;
-        long wait=active()?Math.max(1,Math.min(3600,next-now())):INTERVAL;
         worker.schedule(()->{
             if (id!=scheduleId) return;
             if (retry.at!=0) return; // the deferred job rearms this timer
             upload(1);
-        },wait,TimeUnit.SECONDS);
+        },INTERVAL,TimeUnit.SECONDS);
     }
 
     // Only the upload worker touches the hold. It never contains a URL, key,
@@ -141,49 +125,7 @@ final class DriveBackup {
         db.execSQL("INSERT INTO drive_progress VALUES(0)");
     }
 
-    String status() {
-        AutomateDrive.Job job=AutomateDrive.pending();
-        if (job!=null && automate()) {
-            String phase=job.progress();
-            if (!phase.isEmpty()) return "\nAutomate · "+phase;
-        }
-        return status;
-    }
-    boolean active() { return mode!=Mode.MAC; }
-    boolean automate() { return mode==Mode.AUTOMATE; }
-    boolean independent() { return independent; }
-    long nextHour() { return active() && retry.at==0 ? next : 0; }
-
-    void select(Mode selected) {
-        worker.execute(()->{
-            boolean enabled=selected!=Mode.MAC;
-            if (enabled && selected==mode) {
-                if (retry.at!=0 && !retry.retryLocal()) return;
-                next=0;
-                upload(1);
-                return;
-            }
-            if (selected==mode && retry.at!=0) return;
-            if (enabled) {
-                try { new PhoneArchive(store.getWritableDatabase()); }
-                catch (IOException | RuntimeException missing) {
-                    status="\nSync once with the paired Mac to enroll the backup key";
-                    return;
-                }
-            }
-            if (!quota.edit().putBoolean("taskerEnabled",selected==Mode.TASKER)
-                    .putBoolean("automateEnabled",selected==Mode.AUTOMATE)
-                    .putBoolean("taskerReceipt",false).remove("taskerNext").commit()) return;
-            mode=selected;
-            independent=false;
-            next=0;
-            scheduleId++;
-            if (retry.at==0 || retry.newGrant() || retry.retryLocal()) {
-                status=enabled?"\nChecking "+mode.label+" backup":"\nUsing paired Mac upload links";
-                upload(1);
-            }
-        });
-    }
+    String status() { return status; }
 
     /** Send everything the Mac has not verified yet. A Drive quota hold stays. */
     void backUpNow() {
@@ -245,7 +187,7 @@ final class DriveBackup {
             try {
                 boolean fresh = save(store.getWritableDatabase(), grant);
                 store.stats.count(RecorderStats.Count.DRIVE_GRANTS);
-                if (fresh && !active()) {
+                if (fresh) {
                     boolean expired = retry.newGrant();
                     if (expired) failures = 0;
                     // Issuing a pool of grants and uploading on each refill
@@ -321,12 +263,6 @@ final class DriveBackup {
             at = 0;
             return true;
         }
-        boolean retryLocal() {
-            if (at==0 || (reason!=Reason.LOCAL && reason!=Reason.TASKER)) return false;
-            generation++;
-            at=0;
-            return true;
-        }
         boolean pacing() { return at!=0 && reason==null; }
         /** The owner asked. Only limits set by Drive itself still apply. */
         boolean retryManual() {
@@ -353,7 +289,7 @@ final class DriveBackup {
     }
 
     private void retry(Reason reason, int code, long after) {
-        long wait = active()?taskerDelay(reason,failures++,after):Math.max(after,delay(reason,failures++));
+        long wait = Math.max(after, delay(reason, failures++));
         if (wait < INTERVAL) {
             int spread = reason == Reason.RATE ? 31 : 8;
             wait = Math.min(INTERVAL, wait + ThreadLocalRandom.current().nextInt(spread));
@@ -377,17 +313,9 @@ final class DriveBackup {
         return Math.min(INTERVAL, first << Math.min(failures, 5));
     }
 
-    static long taskerDelay(Reason reason,int failures,long after) {
-        long delay=reason==Reason.RATE?Math.min(3600L,300L<<Math.min(failures,4)):
-                Math.max(900,delay(reason,failures));
-        return Math.max(delay,Math.min(86400,after));
-    }
-
     private void upload(int minimum) {
         if (retry.at != 0) return;
-        if (active()) {
-            if (next<=now() || next>now()+3600) runIndependent();
-        } else upload(minimum,0);
+        upload(minimum,0);
         if (retry.at==0) periodic();
     }
 
@@ -396,64 +324,6 @@ final class DriveBackup {
         if (savedQuota) {
             quota.edit().remove("until").remove("attempt").remove("code").remove("failures").apply();
             savedQuota=false;
-        }
-    }
-
-    private void runIndependent() {
-        long started=now();
-        PhoneArchive archive=null;
-        next=0;
-        try {
-            if (!online()) { retry(Reason.OFFLINE,0,0); return; }
-            SQLiteDatabase db=store.getWritableDatabase();
-            archive=new PhoneArchive(db);
-            ArchiveTransport drive=automate() ? new AutomateDrive(AutomateProvider.link(app)) :
-                    new TaskerDrive(()->DriveConsent.wake(app));
-            archive.bind(drive);
-            // Snapshot the upper bound. Never chase the active recorder.
-            long target=PixelStore.scalar(db,"SELECT seq FROM state");
-            boolean backlog=false;
-            for (int i=0;i<8;i++) {
-                status="\n"+mode.label+" · uploading and restoring encrypted frames";
-                long hi;
-                store.checkingArchive(true);
-                try { hi=archive.send(drive,now(),target); }
-                finally { store.checkingArchive(false); }
-                backlog=hi>0 && hi<target;
-                if (hi>0) {
-                    store.stats.count(RecorderStats.Count.DRIVE_RECEIPTS);
-                    lastSuccess=now();
-                    outcome=new long[]{lastSuccess,200,Reason.SUCCESS.id};
-                    if (!independent) {
-                        quota.edit().putBoolean("taskerReceipt",true).apply();
-                        independent=true;
-                    }
-                }
-                if (!backlog) break;
-            }
-            status="\n"+mode.label+" · downloading aged files for the 24h check";
-            boolean more=false;
-            for (int i=0;i<8;i++) {
-                more=archive.reclaim(drive,now());
-                if (!more) break;
-            }
-            clearHold();
-            status="\n"+mode.label+(independent ? " · hourly backup verified" :
-                    " · waiting for a new frame to verify");
-            next=backlog || more ? now()+120 : Math.max(now()+60,started+3600);
-            quota.edit().putLong("taskerNext",next).apply();
-        } catch (TaskerDrive.Unavailable absent) {
-            retry(Reason.TASKER,0,0);
-            status="\n"+absent.getMessage();
-        } catch (PhoneArchive.MissingPrefix gap) {
-            retry(Reason.LOCAL,0,0);
-            status="\nCannot confirm earlier frame cleanup · sync with the paired Mac";
-        } catch (UploadFailure failure) {
-            retry(failure.reason,failure.code,failure.after);
-        } catch (IOException | JSONException | GeneralSecurityException | RuntimeException invalid) {
-            retry(Reason.LOCAL,0,0);
-            String step=archive==null?"Local backup setup":archive.step();
-            status="\n"+step+" failed · unverified frames retained";
         }
     }
 
@@ -543,8 +413,8 @@ final class DriveBackup {
             if (expired < MAX_EXPIRED_RETRIES) {
                 status = "\nDrive link expired · trying another";
                 worker.execute(() -> {
-                    if (active()) upload(minimum);
-                    else { upload(minimum, expired + 1); if (retry.at==0) periodic(); }
+                    upload(minimum, expired + 1);
+                    if (retry.at==0) periodic();
                 });
             } else {
                 retry(Reason.EXPIRED, stale.code, 60);
@@ -683,8 +553,7 @@ final class DriveBackup {
         EXPIRED(8, "Upload links expired"),
         OFFLINE(9, "Phone offline"),
         CONNECTION(10, "Connection or receipt unavailable"),
-        LOCAL(11, "Local encryption or storage failed"),
-        TASKER(12, "Tasker transfer incomplete");
+        LOCAL(11, "Local encryption or storage failed");
 
         final int id;
         final String label;

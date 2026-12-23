@@ -527,11 +527,11 @@ trends() {
 device() {
     const s = storage || {}, r = s.retention, rows = s.phoneDrain?.rows || [], last = rows.find(x => valid(x?.end) && valid(x.durationMs) && (valid(x.perHour) || valid(x.mahPerHour))), c = daily()?.coverage;
     const status = (ok, a, b, go) => '<button class="srow" data-go="' + go + '"><i class="st' + (ok ? '' : ' w') + '"></i><b>' + a + '</b><small>' + b + '</small></button>';
-    const hist = (s.historyStatus || '').replace(/^History · /, ''), drive = r?.ownDrive ? (r.restoredAt > 0 && r.helperVerified !== false ? 'checked ' + (recent(r.restoredAt, 86400) ? hm(r.restoredAt) : dayName(r.restoredAt)) : 'awaiting first check') : s.driveStatus || 'waiting for status';
+    const hist = (s.historyStatus || '').replace(/^History · /, ''), drive = s.driveStatus || 'waiting for status';
     const out = [bar('Device'), ...alerts(), card('<div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px"><div><small>Strap charge</small><div><b class="big">' + live('charge') + '</b></div></div><small style="text-align:right">' + live('chargeNote') + '</small></div>' +
         (native ? directEnabled ? act('stop', 'Stop recording', 'btn q wide', ' style="margin-top:14px"') : act('record', 'Record', 'btn wide', ' style="margin-top:14px"') : '') + (el('recorderStatus').textContent ? '<p style="margin-top:10px"><small>' + esc(el('recorderStatus').textContent) + '</small></p>' : '')),
         card(status(directEnabled || macLive(), 'Strap', live('link'), 'quality') + (storage ? status(!/unverified|failed|update the Mac|sync with/i.test(hist), 'Strap history', esc(hist || 'waiting'), 'storage') +
-            status(!(r?.retryAt > 0) && (r?.ownDrive ? r.restoredAt > 0 && r.helperVerified !== false : true), 'Google Drive', esc(drive), 'storage') : '') +
+            status(!(r?.retryAt > 0), 'Google Drive', esc(drive), 'storage') : '') +
             status(online || recent(s.lastMacSync, 60), 'Mac', s.lastMacSync > 0 ? live('mac') : macPaired ? 'paired' : 'not paired', 'storage') + (valid(s.dbMiB) ? status(!s.warning, 'Phone storage', number(s.dbMiB) + ' MiB', 'storage') : ''), 'list')];
     if (Array.isArray(c) && c.length === 96) {
         const t0 = daily().asOf - 86400, avg = Math.round(mean(c)), gaps = [];
