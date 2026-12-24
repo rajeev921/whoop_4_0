@@ -75,6 +75,41 @@ public final class RecorderRecoveryTest {
         check(!idle.needsPulseFallback(60_099) && idle.needsPulseFallback(60_100));
     }
 
+    // Saved history alone must keep a link with zero BPM and no bursts alive,
+    // wherever in the long wait the pulse disappears. Watchdog every 2 s,
+    // first batch verified 6 s after a start, 15 s of silence at the end.
+    private static void calmHistory() {
+        for (int lost = 200_000; lost < 520_000; lost += 1_000) for (int watched = 0; watched < 2; watched++) {
+            LiveGuard guard = new LiveGuard(0,0);
+            long ended = 0, delay = 10_000, started = -1, first = -1, stop = 0;
+            int calm = 0;
+            for (long t = 0; t <= lost + 900_000; t += 1_000) {
+                if (t < lost) guard.pulse(t);
+                if (started >= 0 && t == started + 6_000) guard.historyVerified(t,++stop,false);
+                if (started >= 0 && t == started + 22_000) {
+                    started = -1;
+                    ended = t;
+                    delay = HistoryReader.CAUGHT_UP;
+                }
+                if (t % 2_000 != 0 || started >= 0) continue;
+                check(!guard.needsPulseFallback(t));
+                if (guard.historyDue(t,ended,delay,watched == 1)) {
+                    started = t;
+                    if (t < lost) calm++;
+                    else if (first < 0) first = t;
+                }
+            }
+            check(first >= 0 && first - lost <= 54_000);
+            check(watched == 1 ? calm >= 3 : calm <= 2);
+        }
+        LiveGuard guard = new LiveGuard(0,0);
+        guard.pulse(400_000);
+        check(!guard.historyDue(400_000,100_001,300_000,false) && guard.historyDue(400_000,100_000,300_000,false));
+        check(guard.historyDue(400_000,340_000,300_000,true) && !guard.historyDue(400_000,340_001,300_000,true));
+        // Waits after a fault are never shortened.
+        check(!guard.historyDue(420_000,370_000,60_000,true));
+    }
+
     private static void powerPolicy() {
         LiveGuard guard = new LiveGuard(0, 0);
         check(guard.starting(9_999) && !guard.starting(10_000));
@@ -365,6 +400,7 @@ public final class RecorderRecoveryTest {
         check(!sensor.allow(9600,false,true));
         reservedCharge();
         missingPulse();
+        calmHistory();
         // Fresh compact envelopes and both waveforms, but no usable BPM.
         LiveGuard guard = new LiveGuard(73_000, 0);
         guard.startBursts(73_000);

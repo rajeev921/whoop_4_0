@@ -385,6 +385,9 @@ public final class RecorderService extends Service implements StrapReader.Listen
         if (ui != null) ui.found(label,confirm);
     }
 
+    // Called from the BLE looper. The next sync rides on this wakeup.
+    @Override public void awake() { client.awake(); }
+
     @Override public void data() {
         if (running != this || stopping || !role.held() || !reader.isActive()) return;
         backoff = 5;

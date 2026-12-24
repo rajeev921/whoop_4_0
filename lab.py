@@ -195,6 +195,14 @@ def monitor_page():
         '<!--DAILY_SCRIPT-->', '<script>'+PAGE.with_name('coach.js').read_text()+'</script>')
 
 
+def watched(path):
+    """Someone looks at live charts. The phone then sends as often as it can."""
+    try:
+        (Path(path).parent/'watching').touch(mode=0o600)
+    except OSError:
+        pass
+
+
 def server(path, status, port, token, *, feed=None, alarm=None):
     class Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -261,6 +269,8 @@ def server(path, status, port, token, *, feed=None, alarm=None):
                 return respond(200,PAGE.read_bytes(),'text/html')
             if not secrets.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+token).encode()):
                 return respond(401,b'{"error":"token required"}')
+            if status.get('station') and url.path in ('/api/live', '/api/monitor', '/api/series'):
+                watched(path)
             try:
                 params={k:v[0] for k,v in parse_qs(url.query,max_num_fields=10).items()}
                 if url.path == '/api/pixel-power':

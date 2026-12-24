@@ -270,7 +270,7 @@ final class PixelSync {
         final long ack, verified, macVerified, after, since;
         final String role;
         final JSONObject drive;
-        final boolean usedAccepted, comparison, audit, rests, power, powerDetails;
+        final boolean quiet, usedAccepted, comparison, audit, rests, power, powerDetails;
         final JSONArray movement;
         final JSONObject workouts;
         final HistoryReader.Grant history;
@@ -301,6 +301,8 @@ final class PixelSync {
             rests = audit && Integer.valueOf(1).equals(data.opt("restModel"));
             movement = comparison ? data.optJSONArray("movement") : null;
             workouts = data.optJSONObject("workouts");
+            // Only an explicit no. Without a word the Mac may be showing live charts.
+            quiet = Boolean.FALSE.equals(data.opt("watching"));
             usedAccepted = Boolean.TRUE.equals(data.opt("usedAccepted"));
             check(role.matches("mac|pixel|wait"));
             ack = integer(data.get("ack"));

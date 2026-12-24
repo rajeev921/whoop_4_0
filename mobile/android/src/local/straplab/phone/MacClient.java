@@ -47,6 +47,11 @@ final class MacClient {
     private Consumer<String> callback;
     private int generation;
     private boolean running;
+    // Handler time stands still while the phone sleeps. A strap packet that wakes
+    // it anyway starts a due sync, instead of a wakeup of its own later.
+    private volatile long dueAt;
+    // Below the 15 s in which RecorderStats counts a sync as recent.
+    static final long SYNC = 5000, QUIET_SYNC = 12_000;
     private final Runnable tick = this::replicate;
     private final Runnable offline = () -> {
         if (callback != null) callback.accept("offline");
@@ -97,10 +102,32 @@ final class MacClient {
 
     private void schedule(long delay) {
         main.removeCallbacks(tick);
-        if (!running && receiver != null) main.postDelayed(tick, delay);
+        dueAt = 0;
+        if (!running && receiver != null) {
+            dueAt = SystemClock.elapsedRealtime() + delay;
+            main.postDelayed(tick, delay);
+        }
+    }
+
+    /** Any thread, about once a second while the strap is sending. */
+    void awake() {
+        long due = dueAt;
+        if (due == 0 || SystemClock.elapsedRealtime() < due) return;
+        dueAt = 0;
+        main.post(() -> schedule(0));
+    }
+
+    /** Milliseconds to the next sync. Slower only while nobody looks, here or on the Mac. */
+    static long delay(String mode, boolean viewer, boolean uploaded, PixelSync.Reply reply) {
+        if (reply != null && reply.more) return 50;
+        if ("claim".equals(mode) || (reply != null && "wait".equals(reply.role))) return 400;
+        if (viewer && "live".equals(mode)) return 2000;
+        if ("off".equals(mode) && !uploaded && reply != null && reply.rows.isEmpty()) return 15000;
+        return "live".equals(mode) && !viewer && reply != null && reply.quiet ? QUIET_SYNC : SYNC;
     }
 
     private void replicate() {
+        dueAt = 0;
         PixelListener current = receiver;
         if (current == null || running) return;
         ReverseSession link = current.connected();
@@ -152,22 +179,11 @@ final class MacClient {
         } else if (viewer == null && "off".equals(mode)) {
             closeListener();
         } else {
-            long delay;
-            if (reply != null && reply.more) {
-                delay = 50;
-            } else if ("claim".equals(mode) || (reply != null && "wait".equals(reply.role))) {
-                delay = 400;
-            } else if (viewer != null && "live".equals(mode)) {
-                delay = 2000;
-            } else if ("off".equals(mode) && !uploaded && reply != null && reply.rows.isEmpty()) {
-                delay = 15000;
-            } else {
-                delay = 5000;
-            }
+            long delay = delay(mode, viewer != null, uploaded, reply);
             schedule(delay);
             if (reply != null && callback != null) {
                 main.removeCallbacks(offline);
-                main.postDelayed(offline, 15000);
+                main.postDelayed(offline, 10_000 + Math.max(SYNC, delay));
                 callback.accept(reply.role);
             }
         }

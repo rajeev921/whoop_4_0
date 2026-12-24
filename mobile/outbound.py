@@ -24,6 +24,7 @@ SYNC = re.compile(rb'SYNC(Z)? ([0-9a-f]{64}) ([1-9][0-9]{0,5})\n')
 REQUEST = re.compile(rb'REPORT(Z)? ([0-9a-f]{64}) (300|3600|21600|86400|604800) (-|[0-9]{10})\n')
 ADDRESS = 'pixel-ip'
 STATUS = 'pixel-status.json'
+WATCHING = 30  # longer than one chart request may wait
 STORAGE_FIELDS = ('rawFrames', 'removed', 'checked', 'uploaded', 'uploadedAt')
 UPLOAD_FIELDS = STORAGE_FIELDS + ('attemptedAt', 'http', 'reason', 'retryAt')
 MAX_EPOCH_SECOND = 253402300799  # End of UTC year 9999.
@@ -498,6 +499,7 @@ def exchange(line, stream, pairing, sent=None):
                 response['workouts'] = pixel_sync.workouts(bridge.BASE, request['source'], workouts)
             except Exception:
                 pass
+        response['watching'] = watching(bridge.BASE)
         # A stale Drive check may delay cleanup. It must not delay local sync.
         try:
             data = json.loads((bridge.BASE/'Vault/status.json').read_bytes())
@@ -542,6 +544,14 @@ def exchange(line, stream, pairing, sent=None):
     except Exception:
         # A failed commit or an unavailable archive must never issue an ACK.
         return 503, b''
+
+
+def watching(base):
+    """True while a dashboard on this Mac asks for live charts."""
+    try:
+        return -5 <= time.time() - (base/'watching').stat().st_mtime < WATCHING
+    except OSError:
+        return False
 
 
 def session(sock, context, pairing, read, status):

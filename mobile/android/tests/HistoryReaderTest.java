@@ -498,6 +498,39 @@ public final class HistoryReaderTest {
         check(hold.stopped().isEmpty());
     }
 
+    // The strap falls silent after its last batch. That used to count as a
+    // failed transfer and started another one 30 seconds later, all day long.
+    private static void silentEnd() {
+        for (int left : new int[]{0,1,14,15}) {
+            HistoryReader h=new HistoryReader(ACCESS);
+            begin(h,100,105+left,0);
+            batch(h,50,105,600);
+            commit(h,700);
+            h.response(frame(reply(23,0,13)),MS,1800);
+            check(h.advanced() && h.paused() == (left == 0));
+            h.checkTimeout(16_800);
+            check(h.paused() == (left == 0));
+            h.checkTimeout(16_801);
+            check(h.paused() && h.retryDelay() == (left <= 14 ? 300_000 : 30_000));
+            check(h.reason() == (left <= 14 ? RecorderStats.Count.CAUGHT_UP
+                    : RecorderStats.Count.PHASE_TIMEOUT));
+        }
+        // Silence before the first saved batch stays a failure, however little is left.
+        HistoryReader h=new HistoryReader(ACCESS);
+        begin(h,100,101,0);
+        h.checkTimeout(20_000);
+        check(h.paused() && h.retryDelay()==30_000 && !h.advanced());
+        // So does silence in the middle of a batch.
+        h=new HistoryReader(ACCESS);
+        begin(h,100,110,0);
+        batch(h,50,105,600);
+        commit(h,700);
+        h.response(frame(reply(23,0,13)),MS,1800);
+        start(h,1810);
+        h.checkTimeout(30_000);
+        check(h.paused() && h.retryDelay()==30_000 && h.advanced());
+    }
+
     private static void counters() {
         RecorderStats stats = new RecorderStats(0);
         HistoryReader h = new HistoryReader(ACCESS, stats);
@@ -533,6 +566,7 @@ public final class HistoryReaderTest {
 
     public static void main(String[] args) {
         counters();
+        silentEnd();
         verifiedOnly();
         phaseBudgets();
         pulseEvidence();

@@ -67,6 +67,32 @@ public final class PixelSyncTest {
         rejected(new PixelSync.Request(source, "live", 0, 0, List.of()), reply + "1}");
     }
 
+    // Slower only after an explicit "nobody is watching", with the screen off
+    // and live. Every other state keeps the interval it had before 1.49.
+    private static void syncInterval(PixelSync.Request req, String valid) throws JSONException {
+        JSONObject text = new JSONObject(valid).put("more", false).put("ack", 2);
+        PixelSync.Reply silent = new PixelSync.Reply(req, text.toString(), 2);
+        PixelSync.Reply quiet = new PixelSync.Reply(req, text.put("watching", false).toString(), 2);
+        PixelSync.Reply watched = new PixelSync.Reply(req, text.put("watching", true).toString(), 2);
+        PixelSync.Reply odd = new PixelSync.Reply(req, text.put("watching", 0).toString(), 2);
+        check(quiet.quiet && !silent.quiet && !watched.quiet && !odd.quiet);
+        check(MacClient.delay("live", false, false, quiet) == 12_000);
+        check(MacClient.delay("live", false, true, quiet) == 12_000);
+        for (PixelSync.Reply reply : new PixelSync.Reply[]{silent, watched, odd, null})
+            check(MacClient.delay("live", false, false, reply) == 5000);
+        check(MacClient.delay("live", true, false, quiet) == 2000);
+        check(MacClient.delay("claim", false, false, quiet) == 400);
+        check(MacClient.delay("standby", false, false, quiet) == 5000);
+        check(MacClient.delay("off", false, true, quiet) == 5000);
+        PixelSync.Reply wait = new PixelSync.Reply(req,
+                text.put("watching", false).put("role", "wait").toString(), 2);
+        check(MacClient.delay("live", false, false, wait) == 400);
+        PixelSync.Reply more = new PixelSync.Reply(req, text.put("more", true).toString(), 2);
+        check(MacClient.delay("live", false, false, more) == 50);
+        // The Mac drops the lease after 35 s without a sync.
+        check(MacClient.QUIET_SYNC + 10_000 < 35_000);
+    }
+
     private static void rejected(PixelSync.Request req, String reply) {
         try {
             new PixelSync.Reply(req, reply, 94);
@@ -116,6 +142,7 @@ public final class PixelSyncTest {
                 "\"after\":20,\"more\":false,\"rows\":[[12,4000,72,[800.5],null],[15,5000,null,[],17.7]]}";
         PixelSync.Reply reply = new PixelSync.Reply(req, valid, 2);
         check(!reply.usedAccepted);
+        syncInterval(req, valid);
         check(new PixelSync.Reply(req, new JSONObject(valid).put("usedAccepted", true).toString(), 2).usedAccepted);
         long[][] motion = PixelSync.movementRows(new org.json.JSONArray("[[900,200,30]]"), 800000, 1500);
         check(motion.length==1 && motion[0][2]==30);

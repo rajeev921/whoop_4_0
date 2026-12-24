@@ -53,6 +53,25 @@ class HistoryScheduleTests(unittest.TestCase):
             self.assertEqual(self.beat(**kwargs), 'pixel')
         self.now += 10
 
+    def test_five_minute_phone_checks_never_cost_the_strap(self):
+        # The oldest reading a phone on time can have: five minutes, one
+        # transfer and one sync. It may be paused exactly when a check is due.
+        self.activate()
+        end = self.now + 2 * sync.HISTORY_INTERVAL + 60
+        self.add(0)
+        while self.now < end:
+            self.now += 10
+            self.db.execute('DELETE FROM packets')
+            self.add(430)
+            self.assertEqual(self.beat(phone_history=False), 'pixel')
+        self.db.execute('DELETE FROM packets')
+        self.add(sync.HISTORY_OLD)
+        while self.now < end + sync.HISTORY_INTERVAL:
+            self.now += 10
+            if self.beat(phone_history=False) == 'mac':
+                return
+        self.fail('A really missed history must still be fetched')
+
     def test_return_judges_history_only_after_the_backlog(self):
         self.add(10)
         self.activate()

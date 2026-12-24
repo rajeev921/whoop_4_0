@@ -207,6 +207,26 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn('/*SNAPSHOT*/null',out.read_text())
         lab.export(self.path,self.path.with_suffix('.csv'))
 
+    def test_open_charts_ask_the_phone_for_live_data(self):
+        mark = Path(self.path).parent/'watching'
+        for station in (False, True):
+            http = lab.server(self.path, {'station': station}, 0, 'key')
+            threading.Thread(target=http.serve_forever, daemon=True).start()
+            base = f'http://127.0.0.1:{http.server_port}'
+            try:
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(base+'/api/monitor', timeout=4)
+                err.exception.close()
+                urlopen(Request(base+'/api/status', headers={'Authorization': 'Bearer key'}),
+                        timeout=4).close()
+                self.assertFalse(mark.exists())
+                urlopen(Request(base+'/api/series?start=1699999999&end=1700000100',
+                                headers={'Authorization': 'Bearer key'}), timeout=4).close()
+                self.assertEqual(mark.exists(), station)
+            finally:
+                http.shutdown()
+                http.server_close()
+
     def test_http(self):
         self.send(history())
         self.s.db.commit()

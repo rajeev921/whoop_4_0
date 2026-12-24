@@ -16,6 +16,9 @@ import local.straplab.phone.RecorderStats.Count;
 final class HistoryReader {
     static final int CAPACITY = 131072;
     private static final long PHASE_TIMEOUT = 15_000;
+    /** Wait after everything was read. */
+    static final long CAUGHT_UP = 300_000;
+    private static final int BATCH_PAGES = 14;
 
     /** The strap restarts at page 0 with the next wrap number after CAPACITY
      * pages. Every position here is wrap * CAPACITY + page. A saved value
@@ -196,6 +199,7 @@ final class HistoryReader {
         deadline = 0;
     }
 
+    private void caughtUp() { pause(Count.CAUGHT_UP,"caught up",CAUGHT_UP); }
     void failed() { failed(Count.INTERRUPTED); }
     void failed(Count reason) { pause(reason,"interrupted · checking again",30_000); }
 
@@ -203,7 +207,11 @@ final class HistoryReader {
     private void invalid(Count reason) { pause(reason,"unverified batch · retained on strap",60_000); }
 
     void checkTimeout(long now) {
-        if (deadline != 0 && now > deadline) failed(Count.PHASE_TIMEOUT);
+        if (deadline == 0 || now <= deadline) return;
+        // The strap says nothing more after its last batch. With less than one
+        // batch left that is no fault. It sends the rest with the next check.
+        if (phase == Phase.START && advanced && checkedHead - cursor <= BATCH_PAGES) caughtUp();
+        else failed(Count.PHASE_TIMEOUT);
     }
 
     // Give each bounded step its own budget. A slow transfer must not
@@ -261,7 +269,8 @@ final class HistoryReader {
             cursor = pending.stop;
             pending = null;
             advanced = true;
-            enter(Phase.START,now);
+            if (cursor >= checkedHead) caughtUp();
+            else enter(Phase.START,now);
             return;
         }
         if (phase != Phase.REPLY || code != expected || (b[7] & 255) != sequence) return;
@@ -279,7 +288,7 @@ final class HistoryReader {
             if (position == 0) {
                 pause(Count.RANGE_CHANGED,"range changed · sync with Mac",30_000);
             } else if (page == head) {
-                pause(Count.CAUGHT_UP,"caught up",300_000);
+                caughtUp();
             } else {
                 cursor = position;
                 checkedHead = position + Math.floorMod(head - page,(long)CAPACITY);
@@ -302,7 +311,7 @@ final class HistoryReader {
         if (paused() || raw[4] == 40 || raw[4] == 43) return;
         int type = raw[4] & 255;
         if (phase == Phase.START && type == 49 && raw[6] == 3) {
-            pause(Count.END_TRANSFER,"end of transfer · checking again later",300_000);
+            pause(Count.END_TRANSFER,"end of transfer · checking again later",CAUGHT_UP);
             return;
         }
         if (phase == Phase.START && type == 49 && raw[6] == 1 && raw.length == 48) {
@@ -359,7 +368,7 @@ final class HistoryReader {
         if (items.isEmpty() || stop <= cursor || stop > checkedHead || page >= CAPACITY
                 || ahead < 0 || ahead > 1 || wrap < checkedHead / CAPACITY
                 || wrap > (checkedHead + 1024) / CAPACITY
-                || pages > 14 || samples > pages * 10
+                || pages > BATCH_PAGES || samples > pages * 10
                 || (events == 0 && samples <= 50 && pages > 5)
                 || (events > 0 && pages > items.size())) {
             invalid(!items.isEmpty() && stop > cursor && stop > checkedHead ?

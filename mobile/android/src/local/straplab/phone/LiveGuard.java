@@ -139,6 +139,17 @@ final class LiveGuard {
     boolean measurementStalled(long now) { return now - lastMeasurement >= 60_000; }
     boolean pulseStalled(long now) { return now - lastPulse >= 60_000; }
 
+    /** Whether the next read of saved strap history is due. After everything was
+     * read, live pulse makes a long wait safe. Without it, saved readings are
+     * what keeps the 60 s deadline above from ending a working connection. */
+    boolean historyDue(long now, long ended, long delay, boolean watched) {
+        if (delay == HistoryReader.CAUGHT_UP) {
+            if (now - lastPulse >= 15_000) delay = 30_000;
+            else if (watched) delay = 60_000;
+        }
+        return now - ended >= delay;
+    }
+
     void historyVerified(long now, long stop, boolean recentPulse) {
         if (stop <= verifiedThrough) return; // lost receipt or replay
         verifiedThrough = stop;

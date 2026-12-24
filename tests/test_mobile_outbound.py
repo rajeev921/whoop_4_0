@@ -4,6 +4,7 @@ import gzip
 import io
 import ipaddress
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -118,7 +119,7 @@ class Outbound(unittest.TestCase):
                 code, payload = self.exchange(verb, body, sent)
                 self.assertEqual(code, 200)
                 sync.assert_called_once_with(self.root, request)
-                self.assertEqual(json.loads(gzip.decompress(payload) if verb == b'SYNCZ' else payload), reply)
+                self.assertEqual(json.loads(gzip.decompress(payload) if verb == b'SYNCZ' else payload), dict(reply, watching=False))
                 self.assertEqual(sent['progress'], dict(phoneThrough=42, macThrough=5))
 
     def test_workout_copy_is_offered_once_and_never_delays_sync(self):
@@ -148,7 +149,7 @@ class Outbound(unittest.TestCase):
         with patch('pixel_sync.sync', side_effect=lambda *_: dict(ack=5, macVerified=0, verified=0)), \
                 patch('pixel_sync.workouts', return_value=dict(rev=0, rows=['x'*outbound.MAX_REPORT])):
             code, payload = self.exchange(b'SYNC', body, {})
-        self.assertEqual((code, json.loads(payload)), (200, dict(ack=5, macVerified=0, verified=0)))
+        self.assertEqual((code, json.loads(payload)), (200, dict(ack=5, macVerified=0, verified=0, watching=False)))
 
     def test_only_bounded_pixel_cleanup_counters_reach_status(self):
         self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
@@ -220,7 +221,7 @@ class Outbound(unittest.TestCase):
             code, payload = self.exchange(b'SYNCZ', gzip.compress(body), sent)
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(gzip.decompress(payload)),
-                             dict(ack=5, macVerified=0, verified=0, role='wait'))
+                             dict(ack=5, macVerified=0, verified=0, role='wait', watching=False))
             sync.assert_called_with(self.root, request)
             storage = dict(rawFrames=300, removed=100, checked=123, uploaded=385,
                            uploadedAt=120, attemptedAt=200, http=429, reason=12, retryAt=340)
@@ -513,6 +514,22 @@ class Outbound(unittest.TestCase):
         with patch('pixel_sync.sync', return_value=reply):
             self.assertEqual(self.exchange(b'SYNC', b'{}'), (503, b''))
             self.assertEqual(self.exchange(b'SYNCZ', gzip.compress(b'{}')), (503, b''))
+
+    def test_quiet_only_without_a_watcher(self):
+        self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
+        mark = self.root/'watching'
+        body = json.dumps(dict(source='a'*32, after=0)).encode()
+        def told():
+            with patch('pixel_sync.sync', return_value=dict(ack=0, macVerified=0)):
+                code, reply = self.exchange(b'SYNC', body)
+            self.assertEqual(code, 200)
+            return json.loads(reply)['watching']
+        self.assertIs(told(), False)
+        mark.touch()
+        self.assertIs(told(), True)
+        old = time.time() - outbound.WATCHING - 1
+        os.utime(mark, (old, old))
+        self.assertIs(told(), False)
 
     def test_mac_dials_tls_client(self):
         subprocess.run(['openssl','req','-new','-newkey','ec','-pkeyopt',

@@ -28,6 +28,9 @@ OFFLINE_HOLD = 9000
 ACQUIRE_SECONDS = 120
 HISTORY_INTERVAL = 1800
 HISTORY_LAG = 300
+# With its screen off the phone reads saved strap history every five minutes.
+# Only a missed check is a reason to interrupt it.
+HISTORY_OLD = 600
 HISTORY_RETRY = 180
 HISTORY_HOLD = 6 * 3600
 MAC_WINDOW = 120
@@ -474,12 +477,12 @@ def _pull(db, after, earliest, *, rr_sources=False):
     return rows, after, more
 
 
-def _history_lagging(db, now, *, missing=True):
+def _history_lagging(db, now, age=HISTORY_OLD, *, missing=True):
     # bykind(kind,t) finds the newest sensor timestamp in one index seek.
     # Receiving an old batch now or importing fresh live pulse isn't catch-up.
     row = db.execute("""SELECT t FROM packets WHERE kind='history' AND t<=?
                         ORDER BY t DESC LIMIT 1""", (now + 5,)).fetchone()
-    return missing if row is None else now - row[0] >= HISTORY_LAG
+    return missing if row is None else now - row[0] >= age
 
 
 def _history_available(db, now):
@@ -569,7 +572,7 @@ def _heartbeat(db, source, mode, now, controls, recording, phone_history=False, 
         due, fallback = row[5:]
         if now - row[2] >= HISTORY_LAG:
             due, fallback = now, 0
-    elif mode != 'off' and maintenance and _history_lagging(db, now, missing=False):
+    elif mode != 'off' and maintenance and _history_lagging(db, now, HISTORY_LAG, missing=False):
         due = now
     if mode == 'off':
         released = acquiring = fallback = 0
@@ -577,7 +580,7 @@ def _heartbeat(db, source, mode, now, controls, recording, phone_history=False, 
         if fallback and now >= fallback:
             # Keep the Pixel primary even when multiple slots are needed.
             # The schedule never changes a receipt or the archive cursor.
-            behind = maintenance and _history_lagging(db, now)
+            behind = maintenance and _history_lagging(db, now, HISTORY_LAG)
             due = fallback + (HISTORY_RETRY if behind else HISTORY_INTERVAL)
             fallback = released = acquiring = 0
         # A healthy TLS session, battery traffic or a stuck "live" flag does

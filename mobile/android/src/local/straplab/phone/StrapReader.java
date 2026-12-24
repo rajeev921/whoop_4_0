@@ -56,6 +56,8 @@ public final class StrapReader {
         default boolean wantsBursts() { return false; }
         void battery(double percentage, long millis);
         void data();
+        /** The strap just woke the phone, about once a second while recording. */
+        default void awake() { }
         void released();
     }
 
@@ -95,7 +97,7 @@ public final class StrapReader {
     private PulseDecoder decoder, replies;
     private LiveGuard guard;
     private HistoryReader history;
-    private long historyAt, historyFaults, historyStarted;
+    private long historyEnded, historyDelay, historyFaults, historyStarted;
     private LiveGuard.CompactRecovery compactRecovery;
     private final LiveGuard.DisconnectRetry disconnectRetry = new LiveGuard.DisconnectRetry();
     private int sequence, writing, fwSequence, batterySequence;
@@ -283,7 +285,7 @@ public final class StrapReader {
         discovering = received = enabled = reading = rawOn = rawReceived = recovering = false;
         pulsePresent = false;
         history = null;
-        historyAt = now() + 10_000;
+        historyAfter(now(), 10_000);
         store.historyStatus(forceStandard ? "History · standard pulse only"
                 : "History · waiting for live connection",false);
         writing = 0;
@@ -538,7 +540,7 @@ public final class StrapReader {
             store.stats.transferEnded(now());
             store.hold.ended(history,now());
             history = null;
-            historyAt = now() + 30_000;
+            historyAfter(now(), 30_000);
             store.historyStatus("History · paused until next check",false);
         }
     }
@@ -588,16 +590,21 @@ public final class StrapReader {
             store.stats.transferEnded(time);
             store.hold.ended(reader,time);
             history = null;
-            historyAt = time + reader.retryDelay();
+            historyAfter(time, reader.retryDelay());
         }
-        store.historyStatus(reader.status(),!reader.paused() || reader.retryDelay() == 300_000);
+        store.historyStatus(reader.status(),!reader.paused() || reader.retryDelay() == HistoryReader.CAUGHT_UP);
+    }
+
+    private void historyAfter(long time, long delay) {
+        historyEnded = time;
+        historyDelay = delay;
     }
 
     private void startHistory(long time) {
         HistoryReader.Grant grant = store.historyGrant();
         if (grant == null || grant.since != since()) {
             store.historyStatus("History · sync with enrolled Mac to enable",false);
-            historyAt = time + 5000;
+            historyAfter(time, 5000);
         } else if (decoder.complete() && replies.complete() && eligibleForHistory(time)) {
             updateRadio(time, true);
             history = new HistoryReader(grant, store.stats);
@@ -645,7 +652,8 @@ public final class StrapReader {
                 deferRaw();
                 onMain(() -> listener.status("High rate unavailable · keeping compact stream"));
             }
-        } else if (vendor && received && guard.supported && time >= historyAt
+        } else if (vendor && received && guard.supported
+                && guard.historyDue(time, historyEnded, historyDelay, listener.wantsPulse())
                 && !disconnectRetry.settling(time, guard)) {
             startHistory(time);
         } else if (!vendor && forceStandard && control != null && received && role.canConnect()
@@ -699,6 +707,7 @@ public final class StrapReader {
     }
 
     private void notifyPulse(PulseDecoder.Sample sample, byte[] raw, long millis) {
+        listener.awake();
         if (millis < since()) return;
         // Keep a structurally valid compact packet with zero BPM for later
         // analysis, but never invent a pulse or count it as a valid beat.
