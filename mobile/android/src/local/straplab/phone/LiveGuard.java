@@ -243,6 +243,26 @@ final class LiveGuard {
         next = now + RETRY;
     }
 
+    /** While all three streams run, the strap sends pulse, motion and optics
+     * together each second, about 20 ms apart. One write can save all three. */
+    static final class Trio {
+        static final long WAIT = 150;
+        private boolean seen;
+        private long optical;
+
+        /** True if the rest of the group is on its way. Everything else, and
+         * every packet without a recent optical one, is saved at once. */
+        boolean more(byte[] raw, long now) {
+            if (raw.length > 5 && raw[4] == 43 && raw[5] == 11) {
+                seen = true;
+                optical = now;
+                return false;
+            }
+            return raw.length > 5 && (raw[4] == 40 || raw[4] == 43 && raw[5] == 10)
+                    && seen && now >= optical && now - optical <= 3_000;
+        }
+    }
+
     // A disconnected link can leave the ordinary stop intents set even
     // after a long, healthy run. Nothing here survives process death or
     // changes the persisted fault deadline. Only the very next link can try.

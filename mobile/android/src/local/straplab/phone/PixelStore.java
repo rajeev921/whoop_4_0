@@ -44,7 +44,7 @@ import java.util.function.UnaryOperator;
  * cursors. No preference write or UI refresh can advance either cursor. */
 final class PixelStore extends SQLiteOpenHelper {
     // Checked against the packaged manifest by the offline builder.
-    private static final int REPORT_BUILD = 51;
+    private static final int REPORT_BUILD = 52;
     private static final long MIB = 1024L * 1024, DAY = 86400;
     private static final String NAME = "pixel-v1.sqlite";
     private static PixelStore instance;
@@ -231,7 +231,8 @@ final class PixelStore extends SQLiteOpenHelper {
     private volatile boolean deferOpenBlock;
     private boolean blockScheduled; // accessed only on writer
     private final ArrayDeque<Reading> queue = new ArrayDeque<>();
-    private boolean draining;
+    private boolean draining, waiting;
+    private final LiveGuard.Trio trio = new LiveGuard.Trio();
     private final AtomicBoolean refreshPending = new AtomicBoolean();
     private volatile int[] thresholds = PixelMetrics.DEFAULT_ZONES;
     private volatile long cutoff;
@@ -546,10 +547,28 @@ final class PixelStore extends SQLiteOpenHelper {
                 return;
             }
             queue.addLast(new Reading(ms, channel, raw, bpm, rr, battery));
+            boolean more = trio.more(raw, SystemClock.elapsedRealtime());
             if (draining) return;
+            if (more) {
+                // The optical packet starts the write. The timer only covers its loss.
+                if (!waiting) {
+                    waiting = true;
+                    writer.schedule(this::drainWaiting, LiveGuard.Trio.WAIT, TimeUnit.MILLISECONDS);
+                }
+                return;
+            }
             draining = true;
         }
         writer.execute(this::drain);
+    }
+
+    private void drainWaiting() {
+        synchronized (queue) {
+            waiting = false;
+            if (draining || queue.isEmpty()) return;
+            draining = true;
+        }
+        drain();
     }
 
     private static void insertFrame(SQLiteStatement stmt, long seq, long ms, String channel, byte[] raw) {

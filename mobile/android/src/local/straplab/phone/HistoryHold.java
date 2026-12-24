@@ -23,6 +23,8 @@ final class HistoryHold {
         Count why = session.reason();
         if (session.advanced() || why == Count.CAUGHT_UP || now - last > BREAK) clear();
         last = now;
+        // Newer pages than the checked range, after a saved batch: a normal end.
+        if (session.retryDelay() == HistoryReader.CAUGHT_UP) return;
         if (why != Count.OTHER_INVALID && why != Count.HEAD_EXCEEDED
                 && why != Count.UNVERIFIED && why != Count.RANGE_CHANGED) return;
         if (failures++ == 0) since = now;

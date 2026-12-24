@@ -421,6 +421,17 @@ public final class HistoryReaderTest {
         return h;
     }
 
+    private static HistoryReader newerPages() {
+        HistoryReader h=new HistoryReader(ACCESS);
+        begin(h,100,107,0);
+        batch(h,50,105,600);
+        commit(h,700);
+        h.response(frame(reply(23,0,13)),MS,1800);
+        start(h,1810);
+        batch(h,50,110,1900);
+        return h;
+    }
+
     private static void hold() {
         final long minute=60_000;
         HistoryHold hold=new HistoryHold();
@@ -439,6 +450,14 @@ public final class HistoryReaderTest {
         check(hold.stopped().equals("check"));
         hold.clear();
         check(hold.stopped().isEmpty());
+        // A normal end before newer pages is not the first of three failures.
+        hold.ended(newerPages(),0);
+        hold.ended(failing(),5*minute);
+        hold.ended(failing(),11*minute);
+        check(hold.stopped().isEmpty());
+        hold.ended(failing(),15*minute);
+        check(hold.stopped().equals("check"));
+        hold.clear();
         // Two failures are too few, however far apart.
         hold.ended(failing(),71*minute);
         hold.ended(interrupted(),76*minute);
@@ -515,8 +534,26 @@ public final class HistoryReaderTest {
             check(h.reason() == (left <= 14 ? RecorderStats.Count.CAUGHT_UP
                     : RecorderStats.Count.PHASE_TIMEOUT));
         }
+        // The strap goes on with pages newer than the checked head. After a saved
+        // batch that is the normal end, and nothing of it is taken or confirmed.
+        HistoryReader h=newerPages();
+        check(h.paused() && h.advanced() && h.retryDelay()==300_000 && h.takeBatch()==null && h.poll(3,2000)==null);
+        check(h.reason()==RecorderStats.Count.HEAD_EXCEEDED);
+        // As the first batch, or far beyond, it is still not trusted.
+        h=new HistoryReader(ACCESS);
+        begin(h,100,103,0);
+        batch(h,50,105,600);
+        check(h.paused() && !h.advanced() && h.retryDelay()==60_000);
+        h=new HistoryReader(ACCESS);
+        begin(h,100,107,0);
+        batch(h,50,105,600);
+        commit(h,700);
+        h.response(frame(reply(23,0,13)),MS,1800);
+        start(h,1810);
+        batch(h,50,120,1900);
+        check(h.paused() && h.retryDelay()==60_000);
         // Silence before the first saved batch stays a failure, however little is left.
-        HistoryReader h=new HistoryReader(ACCESS);
+        h=new HistoryReader(ACCESS);
         begin(h,100,101,0);
         h.checkTimeout(20_000);
         check(h.paused() && h.retryDelay()==30_000 && !h.advanced());

@@ -365,6 +365,13 @@ final class HistoryReader {
         long page = u32(end,17), wrap = u32(end,21);
         long stop = cursor + Math.floorMod(page - cursor,(long)CAPACITY);
         long pages = stop - cursor, ahead = wrap - stop / CAPACITY;
+        if (advanced && !items.isEmpty() && stop > checkedHead && pages <= BATCH_PAGES && page < CAPACITY) {
+            // Everything up to the checked head is saved, or less than one batch
+            // is left. The strap already sends pages written after that check.
+            // They stay there and come with the next check, against a new head.
+            pause(Count.HEAD_EXCEEDED,"caught up",CAUGHT_UP);
+            return;
+        }
         if (items.isEmpty() || stop <= cursor || stop > checkedHead || page >= CAPACITY
                 || ahead < 0 || ahead > 1 || wrap < checkedHead / CAPACITY
                 || wrap > (checkedHead + 1024) / CAPACITY

@@ -110,6 +110,28 @@ public final class RecorderRecoveryTest {
         check(!guard.historyDue(420_000,370_000,60_000,true));
     }
 
+    private static byte[] packet(int type, int revision) {
+        byte[] raw = new byte[28];
+        raw[4] = (byte)type;
+        raw[5] = (byte)revision;
+        return raw;
+    }
+
+    private static void trio() {
+        byte[] pulse = packet(40,0), motion = packet(43,10), optical = packet(43,11), battery = packet(36,26);
+        LiveGuard.Trio group = new LiveGuard.Trio();
+        // Pulse only, or motion only: nobody may wait for a packet that never comes.
+        for (long t = 0; t < 10_000; t += 1_000) check(!group.more(pulse,t) && !group.more(motion,t + 10));
+        check(!group.more(optical,10_020));
+        for (long t = 11_000; t < 60_000; t += 1_000) {
+            check(group.more(pulse,t) && group.more(motion,t + 10));
+            check(!group.more(battery,t + 12) && !group.more(optical,t + 20));
+        }
+        // Optics stopped: the wait ends after three seconds.
+        check(group.more(pulse,62_020) && !group.more(pulse,62_021) && !group.more(motion,63_000));
+        check(!group.more(new byte[]{0,75},59_030)); // standard pulse
+    }
+
     private static void powerPolicy() {
         LiveGuard guard = new LiveGuard(0, 0);
         check(guard.starting(9_999) && !guard.starting(10_000));
@@ -401,6 +423,7 @@ public final class RecorderRecoveryTest {
         reservedCharge();
         missingPulse();
         calmHistory();
+        trio();
         // Fresh compact envelopes and both waveforms, but no usable BPM.
         LiveGuard guard = new LiveGuard(73_000, 0);
         guard.startBursts(73_000);
