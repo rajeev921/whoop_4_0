@@ -111,6 +111,17 @@ button.card{width:calc(100% - 24px)}
 .cal span:before{content:'';position:absolute;inset:0;z-index:-1;background:var(--c);opacity:var(--o)}
 .cal u{text-decoration:none;color:var(--dim);font-size:12px}
 .cal .now{outline:2px solid var(--text);outline-offset:-2px}
+.keys{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:8px;font-size:13px;color:var(--dim)}
+.key{display:inline-flex;align-items:center;gap:6px}
+.key i{width:10px;height:10px;border-radius:3px}
+.link,.accent{color:var(--primary);font-weight:640}
+.link{min-height:44px;font-size:14px}
+.step{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.step b{font-size:32px;font-weight:630;letter-spacing:-1.2px;font-variant-numeric:tabular-nums}
+.step button{min-width:44px;height:44px;border-radius:14px;background:var(--soft);text-align:center;font-weight:640;font-size:14px;font-variant-numeric:tabular-nums}
+.sub{padding:4px 0 14px}
+.sub .step{margin:4px 0 12px}
+.btn:disabled{opacity:.45}
 .kv{display:flex;justify-content:space-between;gap:14px;padding:7px 0;font-size:14px}
 .kv span{color:var(--dim)}
 .kv b{font-weight:620;text-align:right;font-variant-numeric:tabular-nums}
@@ -153,6 +164,6 @@ td+td,th+th{text-align:right}
 footer{padding:10px 20px 6px;font-size:12px;color:var(--dim)}
 .count{display:flex;justify-content:space-between;align-items:center;gap:10px}
 .count .nav{background:var(--soft);font-size:22px}
-@media(max-width:375px){.zr{grid-template-columns:48px 66px 1fr 54px;gap:6px}.score{grid-template-columns:104px 1fr;gap:12px}.mrow{grid-template-columns:92px 1fr 74px;gap:9px}.three{gap:8px}.three b{font-size:17px}.tile b.v{font-size:22px}.types{gap:5px}}
+@media(max-width:375px){.step{gap:4px}.step b{font-size:25px;letter-spacing:-.8px}.zr{grid-template-columns:48px 66px 1fr 54px;gap:6px}.score{grid-template-columns:104px 1fr;gap:12px}.mrow{grid-template-columns:92px 1fr 74px;gap:9px}.three{gap:8px}.three b{font-size:17px}.tile b.v{font-size:22px}.types{gap:5px}}
 @media(prefers-reduced-motion:no-preference){.enter>*{animation:in .26s both cubic-bezier(.2,.7,.3,1)}@keyframes in{from{opacity:0;transform:translateY(5px)}}}
 @media(prefers-reduced-motion:reduce){.disc{transition:none}}

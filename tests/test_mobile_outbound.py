@@ -187,6 +187,19 @@ class Outbound(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual('drive' in json.loads(payload), expected)
 
+    def test_own_upload_access_reaches_a_connected_phone_once(self):
+        self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
+        body = json.dumps(dict(v=1, source='a'*32, after=42, mode='off', rows=[])).encode()
+        sent = {}
+        own = dict(url='synthetic', key='synthetic')
+        with patch('pixel_sync.sync', side_effect=lambda *_: dict(ack=5, macVerified=4, verified=3)), \
+                patch('pixel_drive.offer', side_effect=[dict(slots=[]), dict(slots=[], access=own),
+                                                        dict(slots=[], access=own)]):
+            for expected in (None, own, None):
+                code, payload = self.exchange(b'SYNC', body, sent)
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(payload).get('drive', {}).get('access'), expected)
+
     def test_upload_diagnostics_are_negotiated_and_separate_from_receipts(self):
         self.assertEqual(self.pairing.pair(b'0000001234', self.key), 200)
         request = dict(v=1, source='a'*32, after=42, mode='off', rows=[])
@@ -243,6 +256,22 @@ class Outbound(unittest.TestCase):
                              (34, [[now-500, now+60, 2]])]:
             with self.assertRaises(ValueError):
                 verify(build, spans)
+
+    def test_build_46_compares_three_weeks_and_counts_naps(self):
+        now = int(time.time())
+        since = (now-86400)*1000
+        def verify(build, baseline, following, longer):
+            # Seven hours more sleep than usual are clipped at three.
+            row = ['2026-03-01', now-30000, now-4000, 340, 65, True, False, baseline, 0,
+                   following, 1, [0,0,0,3,0,0,0,longer], []]
+            return outbound.checked_nights([build, 1, 0, False, now, [row]], since, now)['days'][0]
+        self.assertEqual(verify(46, 21, 21, 900)['baselineNights'], 21)
+        self.assertEqual(verify(46, 7, 8, 60)['nextBaselineNights'], 8)
+        self.assertEqual(verify(45, 7, 7, 60)['baselineNights'], 7)
+        for bad in ((45, 21, 21, 60), (45, 7, 8, 60), (45, 7, 7, 900), (46, 22, 22, 60), (46, 21, 22, 60),
+                    (46, 21, 21, 1500)):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                verify(*bad)
 
     def test_recovery_verified_before_publication_and_retained_on_reconnect(self):
         now=int(time.time())

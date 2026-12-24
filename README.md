@@ -85,13 +85,13 @@ Transfer the signed `Strap-Lab.apk` to the phone, or extract it from `Strap-Lab-
 
 **Save both directories privately.** Future updates need the original signer, certificates, collection start and APK or ZIP. The [update builder](ANDROID-REBUILD.md#if-the-app-must-be-reinstalled-or-updated) expects `collection-start` under `--base` and the contents of `Private/` plus the original APK or ZIP together in a `Phone/` subdirectory of that base. Never send `Private/` to the phone or commit it to Git.
 
-The [Pixel dashboard](ANDROID.md) works offline. It shows live signal status, seven days of trends, quiet rest, resting pulse, HRV, breathing, cardio and estimates of recovery and stress when enough data is available. The [Mac dashboard](COACH.md) adds a 14-day explorer, experimental sleep stages and a timeline of paired motion and optical coverage. Each device uses its own overnight method. Building the APK does not pair the Mac or activate uploads. Without verified backups, the phone retains original readings and can pause capture as storage runs low.
+The [Pixel dashboard](ANDROID.md) works offline. It shows live signal status, seven days of trends, sleep with naps, resting pulse, HRV, breathing, cardio and estimates of recovery and stress when enough data is available. The [Mac dashboard](COACH.md) adds a 14-day explorer, experimental sleep stages and a timeline of paired motion and optical coverage. Both devices find sleep with the same rules, and you can correct the times on the phone. Building the APK does not pair the Mac or activate uploads. Without verified backups, the phone retains original readings and can pause capture as storage runs low.
 
 The Pixel dashboard opens on **Health**. Select **Sensor** for battery, coverage, waveforms, packet counts, sync and storage. Switching tabs preserves the reporting window and recording session. See [Reading the phone dashboard](ANDROID.md#reading-the-phone-dashboard).
 
 ## Full system requirements
 
-The Pixel records first. The Mac can take over when awake and in range, calculate detailed reports and exchange readings over trusted Wi-Fi. Both devices can upload to the same personal Drive. [The Pixel uploads by itself](BACKUPS.md#independent-pixel-backup) with one-use links it receives during paired sync, so it can keep backing up away from the Mac until those links run out. No helper app is needed.
+The Pixel records first. The Mac can take over when awake and in range, but leaves the strap to a phone that is only out of Wi-Fi reach, calculate detailed reports and exchange readings over trusted Wi-Fi. Both devices can upload to the same personal Drive. [The Pixel uploads by itself](BACKUPS.md#independent-pixel-backup) with one-use links it receives during paired sync, so it can keep backing up away from the Mac until those links run out. No helper app is needed.
 
 **Before pairing**, review what leaves each device. Enrolled devices exchange readings automatically. Mac backups can include journal entries. Pixel uploads may use mobile data. Downloaded HTML and CSV files are unencrypted. Anyone who obtains an export can read it. Never post recordings, diagnostic captures, credentials or dashboard links in an issue. Use the synthetic demo for bug reports.
 
@@ -104,7 +104,7 @@ The Pixel records first. The Mac can take over when awake and in range, calculat
 
 **Where setup stops today.** `./setup.sh` prepares two Python environments, the recorder, the phone bridge and the encryption helper. It starts no services. There is no guided command to create the first strap selection, database, Drive binding and archive key together. Replacement Mac registration requires an already paired phone, a verified archive and [explicit permission for background controls](RUN-OFFLINE.md#permission-to-control-the-strap). `./start.sh` only opens a running dashboard. Never use another person's recovery files, credentials or installer to fill these gaps.
 
-Once configured, the Mac backs up about every 15 minutes. The Pixel uploads by itself about once an hour away from the Mac and stands by while the Mac is backing up. The Pixel keeps original frames for at least 24 hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
+Once configured, the Mac backs up about every 15 minutes. The Pixel uploads by itself about once an hour, or sooner when a full file is waiting, and needs no Mac for it once [its own upload links](BACKUPS.md#upload-links-without-the-mac) are set up. The Pixel keeps original frames for at least 24 hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
 
 ### Measurements and limits
 

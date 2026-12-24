@@ -650,6 +650,8 @@ class Recorder:
         if not self.handoff:
             await asyncio.sleep(seconds)
             return
+        # Always pause, so a repeated failure cannot starve the event loop.
+        await asyncio.sleep(.25)
         for _ in range(seconds):
             if self.handoff.requested():
                 return
@@ -697,7 +699,7 @@ class Recorder:
                 prior, last_standby = last_standby, None
                 if prior is not None and self.handoff.waking_from_standby(prior):
                     # Once per actual suspension. Never renew a stale lease or
-                    # delay a normal fallback after missed Wi-Fi heartbeats.
+                    # delay a fallback once the offline phone's hold has run out.
                     self.state.update(state='Waiting for Pixel after wake', channels=[])
                     await self.retry_wait(15)
                     continue

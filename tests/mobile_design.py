@@ -18,6 +18,7 @@ from mobile import shell
 FIXTURE = HERE / 'design_fixture.js'
 SIZES = [(320, 'light'), (360, 'dark'), (412, 'light'), (448, 'dark'), (800, 'light')]
 ACTION = re.compile(r'strap://(record|stop|sync|connection|backup|reload|period/(300|3600|21600|86400|604800)'
+                    r'|sleep/(save/[sw]\d{10}-\d{10}(,[sw]\d{10}-\d{10}){0,23}|auto/s\d{10}-\d{10})'
                     r'|workout/(start/(Run|Walk|Ride|Strength|Other)|pause|resume|finish|set/\d{1,3}'
                     r'|\d{1,12}/(keep|dismiss|delete|type/(Run|Walk|Ride|Strength|Other))))')
 SHADE = "document.querySelector('#app').shadowRoot"
@@ -58,7 +59,8 @@ class Phone:
 ROUTES = [('Today',), ('Exercise',), ('Sleep',), ('Trends',), ('Device',), ('Today', '[data-go="metric:recovery"]'),
           ('Today', '[data-go="metric:hrv"]'), ('Today', '[data-go="metric:rest"]'), ('Today', '[data-go="metric:cardio"]'),
           ('Today', '[data-go=pulse]'), ('Today', '[data-go=stress]'), ('Today', '[data-go=stress]', '[data-go=breathe]'),
-          ('Exercise', '[data-go="session:9"]'), ('Exercise', '[data-go="session:7"]')]
+          ('Exercise', '[data-go="session:9"]'), ('Exercise', '[data-go="session:7"]'),
+          ('Sleep', '[data-night="-1"]'), ('Sleep', '[data-go^="edit:"]'), ('Sleep', '[data-go^="edit:"]', '[data-open]')]
 
 
 def verify_layout(browser, folder, width, scheme):
@@ -186,6 +188,100 @@ def verify_navigation(browser, folder):
     page.context.close()
 
 
+def verify_sleep(browser, folder):
+    """Corrections become links the app accepts, and naps change every total."""
+    phone = Phone(browser, folder)
+    page = phone.page
+    page.evaluate("%s.addEventListener('click', e => {if(e.target.closest('a')) e.preventDefault()}, true)" % SHADE)
+    phone.go('Sleep', '[data-night="-1"]')
+    text = phone.text()
+    assert 'with 2 naps' in text and 'your times' in text and 'found by the app' in text and '2 times' in text, text
+    day = page.evaluate("(() => {const d=S.wellness.days.at(-2); return {a:d.start, b:d.end, naps:d.episodes, unsure:d.unsure, total:d.restMin+70}})()")
+    hours = lambda m: f'{m // 60}h {m % 60:02d}m'
+    assert hours(day['total']) in text
+    # The question goes away once answered, and both answers are complete.
+    yes, no = (f"strap://sleep/save/{k}{day['unsure'][0]['start']}-{day['unsure'][0]['end']}" for k in 'sw')
+    assert page.locator(f'#view a[href="{no}"]').is_visible()
+    page.locator(f'#view a[href="{yes}"]').click()
+    page.wait_for_function("!%s.querySelector('#view').innerText.includes('Did you nap')" % SHADE)
+    save = lambda: page.locator('#view a[data-saved]').first.get_attribute('href')
+    tap = lambda what, times=1: [page.locator(f'#view [data-step="{what}"]').click() for _ in range(times)]
+    a, b, one, two = day['a'], day['b'], *day['naps']
+    page.locator('#view [data-go^="edit:"]').click()
+    assert page.locator('#view button[disabled]', has_text='Save').count() == 1
+    assert page.locator('#view a[href^="strap://sleep/auto/"]').get_attribute('href') == f"strap://sleep/auto/s{one['start']}-{one['end']}"
+    # Later start, then an earlier one. The new end is always fixed itself.
+    tap('0,c,300', 2)
+    assert save() == f'strap://sleep/save/w{a}-{a + 600},s{a + 600}-{a + 900}'
+    assert hours(day['total'] - 10) in phone.text()
+    tap('0,c,-300', 3)
+    assert save() == f'strap://sleep/save/s{a - 300}-{a}'
+    tap('0,c,300')
+    tap('0,d,-1800')
+    assert save() == f'strap://sleep/save/w{b - 1800}-{b},s{b - 2100}-{b - 1800}'
+    tap('0,d,1800', 2)
+    assert save() == f'strap://sleep/save/s{b}-{b + 1800}' and hours(day['total'] + 30) in phone.text()
+    # A sleep can touch the next one but never cover it.
+    tap('0,d,1800', 6)
+    assert save() == f"strap://sleep/save/s{b}-{one['start']}"
+    page.locator('#view [data-discard]').click()
+    assert page.locator('#view a[data-saved][href*="/save/"]').count() == 0
+    # The night grows over a nap that was not one. The later span has to win.
+    page.locator('#view [data-open="1"]').click()
+    page.locator('#view [data-drop="1"]').click()
+    tap('0,d,1800', (one['end'] - b) // 1800)
+    end = b + (one['end'] - b) // 1800 * 1800
+    assert save() == f"strap://sleep/save/w{one['start']}-{one['end']},s{b}-{end}", save()
+    # New readings while editing move only what the owner has not chosen.
+    grow = lambda by: phone.draw("(() => {const w=structuredClone(S.wellness), d=w.days.at(-2); d.start+=%d; d.end+=%d; w.asOf+=1; strapLocal({...S, now:S.now+1, wellness:w});})()" % (by, by))
+    page.locator('#view [data-discard]').click()
+    tap('0,d,-1800')
+    grow(300)
+    assert save() == f'strap://sleep/save/w{b - 1800}-{b + 300},s{b - 2100}-{b - 1800}', save()
+    page.locator('#view [data-discard]').click()
+    grow(0)
+    # The night splits in two under a later end. The owner's time covers both.
+    shape = lambda change: phone.draw("(() => {const w=structuredClone(S.wellness), d=w.days.at(-2); %s; w.asOf+=1; strapLocal({...S, now:S.now+1, wellness:w});})()" % change)
+    tap('0,d,300')
+    shape(f"d.episodes.unshift({{...d.episodes[0], start:{a}, end:{a + 7200}, restMin:120}}); d.start={a + 10800}")
+    assert save() == f'strap://sleep/save/w{a}-{a + 7200},s{a}-{b + 300}', save()
+    assert page.locator('#view [data-open]').count() == 3
+    page.locator('#view [data-discard]').click()
+    grow(0)
+    # The night vanishes. All of the owner's time is saved, not just its new end.
+    tap('0,d,300')
+    shape('Object.assign(d, {start:null, end:null, restMin:null})')
+    assert save() == f'strap://sleep/save/s{a}-{b + 300}', save()
+    page.locator('#view [data-discard]').click()
+    grow(0)
+    # Change one nap, reject the other, add a third.
+    page.locator('#view [data-open="1"]').click()
+    tap('1,d,300')
+    page.locator('#view [data-open="2"]').click()
+    page.locator('#view [data-drop="2"]').click()
+    page.locator('#view [data-nap]').click()
+    assert save() == (f"strap://sleep/save/w{one['start']}-{one['end']},w{two['start']}-{two['end']},s{one['start']}-{one['end'] + 300},"
+                      f"s{day['unsure'][0]['start']}-{day['unsure'][0]['end']}")
+    assert ACTION.fullmatch(save()) and hours(day['total'] - 25 + 5 + 15) in phone.text()
+    page.locator('#view a[data-saved]').first.click()
+    page.wait_for_function("%s.querySelector('#view h1').innerText.startsWith('Sleep')" % SHADE)
+    assert 'updating' in phone.text()
+    # The answer from the app replaces the note.
+    phone.draw("""(() => {const w=structuredClone(S.wellness), d=w.days.at(-2); d.episodes[0].restMin+=5; d.episodes[0].end+=300;
+        w.asOf+=1; strapLocal({...S, now:S.now+1, wellness:w});})()""")
+    assert 'updating' not in phone.text() and hours(day['total'] + 5) in phone.text()
+    # No sleep found at all still leaves a way to add it.
+    page.evaluate("demo('new')")
+    phone.draw("(() => {const w=structuredClone(S.wellness); w.asOf+=2; w.priorDays=[]; for(const d of w.days) Object.assign(d,{start:null,end:null,restMin:null,totalMin:null,episodes:[],unsure:[],wakes:[],recovery:null}); strapLocal({...S,now:S.now+2,wellness:w});})()")
+    phone.go('Sleep')
+    assert 'No sleep found yet' in phone.text(), phone.text()
+    page.locator('#view [data-go^="edit:"]').click()
+    page.locator('#view [data-nap]').click()
+    assert re.fullmatch(r'strap://sleep/save/s\d{10}-\d{10}', save())
+    assert not phone.errors, phone.errors
+    page.context.close()
+
+
 def verify_live(browser, folder):
     phone = Phone(browser, folder)
     page = phone.page
@@ -263,6 +359,106 @@ def verify_live(browser, folder):
     page.context.close()
 
 
+def verify_exercise(browser, folder):
+    phone = Phone(browser, folder)
+    page = phone.page
+    links = lambda: page.locator('#view a').evaluate_all('l => l.map(a => a.getAttribute("href"))')
+
+    def show(expression, now):
+        """Put changed workouts on the page. i is the fixture's list."""
+        phone.draw(f"(() => {{const i=structuredClone(V.workouts.items), T=S.wellness.days.at(-1); "
+                   f"V.workouts={{...V.workouts,asOf:V.day.asOf+{now},items:({expression})}}; strapView(V.workouts);}})()")
+
+    phone.go('Exercise')
+    text = phone.text()
+    assert 'Looks like a walk' in text and 'Steps for 26 of 28 minutes.' in text, text
+    assert '166 steps/min' in text and 'By type' in text and 'Ride 64 min' in text, text
+    assert [h for h in links() if '/8/' in h] == ['strap://workout/8/' + a for a in (
+        'keep', 'dismiss', 'type/Run', 'type/Ride', 'type/Strength', 'type/Other')]
+    # An unknown kind is asked openly, and says when movement is missing.
+    show("i.map(s => s.id === 8 ? {...s, type:'Other', motion:null} : s)", 1)
+    text = phone.text()
+    assert 'What was this?' in text and 'the type is unknown' in text, text
+    assert [h for h in links() if '/8/' in h] == ['strap://workout/8/type/' + t for t in (
+        'Run', 'Walk', 'Ride', 'Strength', 'Other')] + ['strap://workout/8/dismiss']
+    # A type guessed earlier, without movement, is not repeated as a finding.
+    show("i.map(s => s.id === 8 ? {...s, type:'Walk', motion:null} : s)", 1.1)
+    text = phone.text()
+    assert 'What was this?' in text and 'Looks like' not in text and 'strap://workout/8/keep' not in links(), text
+    show("i.map(s => s.id === 8 ? {...s, type:'Other', motion:{known:28, walk:9, run:0, ride:0}} : s)", 1.2)
+    assert 'Raised pulse, steps for only 9 of 28 minutes.' in phone.text(), phone.text()
+    assert all(ACTION.fullmatch(h) for h in links())
+    page.locator('#view [data-go="session:9"]').click()
+    text = phone.text()
+    assert 'Movement by minute' in text and '35 min' in text and '6,350' in text, text
+    assert 'looks more like' not in text
+    phone.draw("strapView({...V['workout:9'],asOf:V.day.asOf+2,item:{...V['workout:9'].item,type:'Walk'}})")
+    assert 'Your movement looks more like a run.' in phone.text()
+    # Older workouts have no movement record.
+    phone.go('Exercise', '[data-go="session:6"]')
+    assert 'Movement by minute' not in phone.text() and 'steps/min' not in phone.text()
+
+    # Exercise as heavy as the usual day takes 5 points, twice that 10, all at most 15.
+    score = lambda: int(page.locator('#view .score .g b').first.inner_text())
+    usual = page.evaluate("""() => {const v=[...S.wellness.priorDays,...S.wellness.days].slice(0,-1).slice(-7).map(d=>d.cardio).sort((a,b)=>a-b); return v[3]}""")
+    show("i.filter(s => s.id < 8 && s.start < T.start)", 3)
+    phone.go('Today')
+    before = score()
+    day = "{...i[0], start:T.end + %d, end:T.end + %d, load:%s, id:%d}"
+    twice = 100 * (1 - (1 - usual / 100) ** 2)
+    for n, (loads, cost) in enumerate((([usual], 5), ([twice], 10), ([usual, usual], 10), ([99, 100], 15))):
+        show('[' + ','.join(day % (60 + 400 * k, 400 + 400 * k, load, 20 + k) for k, load in enumerate(loads)) + ']', 4 + n)
+        assert score() == max(0, before - cost), (loads, before, score())
+        assert f'{before} before exercise, {before - cost} after.' in phone.text()
+    page.locator('#view [data-go="metric:recovery"]').first.click()
+    assert score() == before - 15 and 'After strength training' in phone.text() and 'An estimate.' in phone.text(), phone.text()
+    # A workout between the night and the nap. Every row shows the score at its own time.
+    phone.draw("""(() => {const w=structuredClone(S.wellness), T=w.days.at(-1); w.asOf+=3;
+        T.recoverySteps=[[T.end,411,60],[T.end+1800,456,67]]; strapLocal({...S,now:S.now+3,wellness:w});})()""")
+    show('[' + day % (60, 400, usual, 30) + ']', 8)
+    rows = page.locator('#view .row .r b').all_inner_texts()
+    assert rows[:3] == ['60', '55', str(before - 5)] and score() == before - 5, rows
+    # Before waking it belongs to the day before.
+    show("[{...i[0], start:T.start - 4000, end:T.start - 3000}]", 9)
+    assert score() == before and 'After strength' not in phone.text() and 'An estimate.' not in phone.text()
+    assert not phone.errors, phone.errors
+    page.context.close()
+
+
+def verify_history(browser, folder):
+    """A short retry is no alarm. History that stays stopped is."""
+    phone = Phone(browser, folder)
+    draws = iter(range(2, 99))
+
+    def show(tab, status, stopped):
+        phone.draw(f"strapLocal({{...S,now:S.now+{next(draws)},historyStatus:{status!r},historyStopped:{stopped!r}}})")
+        phone.go(tab)
+        return phone.text()
+
+    row = lambda: phone.page.locator('#view .srow', has_text='Strap history')
+    for status in ('History · unverified batch · retained on strap', 'History paused · local verification failed',
+                   'History · phone copy unverified · retained on strap', 'History · range changed · sync with Mac'):
+        for tab in ('Today', 'Device'):
+            text = show(tab, status, '')
+            assert 'Strap history stopped' not in text and 'nverified' not in text, (tab, text)
+        assert 'checking ' in row().inner_text() and 'again' in row().inner_text() and not row().locator('.st.w').count()
+    show('Device', 'History · sync with enrolled Mac to enable', '')
+    assert row().locator('.st.w').count() == 1
+    for reason, words in (('check', 'keep failing their check'), ('position', 'cannot find its place'),
+                          ('mac', 'too old to continue')):
+        for tab in ('Today', 'Device'):
+            # The status line moves on between two tries. The card stays.
+            text = show(tab, 'History · checking strap clock', reason)
+            assert 'Strap history stopped' in text and words in text, (tab, reason, text)
+        assert 'stopped' in row().inner_text() and row().locator('.st.w').count() == 1
+    assert 'Strap history stopped' not in show('Today', 'History · saved on Pixel', '')
+    # With recording off nothing is retried, and that has its own card.
+    phone.draw('strapDirect(false,true)')
+    assert 'Strap history stopped' not in show('Today', 'History · waiting for recording', 'check')
+    assert not phone.errors, phone.errors
+    phone.page.context.close()
+
+
 def verify_numbers(browser, folder):
     phone = Phone(browser, folder)
     page = phone.page
@@ -299,7 +495,7 @@ def verify_numbers(browser, folder):
         for tab in ('Today', 'Sleep', 'Trends'):
             phone.go(tab)
             assert 'could not be drawn' not in phone.text(), (zone, tab)
-            labels = phone.page.locator('#view .chart').first.locator('text').all_text_contents()
+            labels = phone.page.locator('#view .chart').nth(int(tab == 'Sleep')).locator('text').all_text_contents()
             assert tab == 'Trends' or sum(t.endswith(':00') for t in labels) >= 3, (zone, tab, labels)
         assert not phone.errors, phone.errors
         phone.page.context.close()
@@ -338,7 +534,7 @@ def verify_failure(browser, folder):
     page.context.close()
 
 
-BEHAVIOUR = [verify_failure, verify_views, verify_actions, verify_navigation, verify_live, verify_numbers, verify_hidden]
+BEHAVIOUR = [verify_failure, verify_views, verify_actions, verify_navigation, verify_sleep, verify_live, verify_exercise, verify_history, verify_numbers, verify_hidden]
 
 
 def main(args):
@@ -357,7 +553,7 @@ def main(args):
                 print(' '.join(job), 'FAILED\n' + output[-2500:])
         if failed:
             raise SystemExit(1)
-        print('Main phone screens passed: views, actions, navigation, live workout, numbers, hidden page, '
+        print('Main phone screens passed: views, actions, navigation, sleep corrections, live workout, exercise, strap history, numbers, hidden page, '
               + ', '.join(f'{w} px {s}' for w, s in SIZES) + '.')
         return
     with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:

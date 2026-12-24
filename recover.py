@@ -102,9 +102,10 @@ def unpack(root, share, wire, folders):
     check_files(payload['files'])
     inputs = {path: base64.b64decode(raw, validate=True) for path, raw in payload['files'].items()}
     check(all(inputs.values()) and len(inputs['Vault/recovery.key']) == 32)
-    saved = json.loads(inputs['Vault/drive-folders.json'])
-    check(all(saved[k]['id'] == folders[k]['id'] for k in ('Root', 'Mac', 'Pixel')),
-          'Recovery folders do not match the original account')
+    if folders is not None:
+        saved = json.loads(inputs['Vault/drive-folders.json'])
+        check(all(saved[k]['id'] == folders[k]['id'] for k in ('Root', 'Mac', 'Pixel')),
+              'Recovery folders do not match the original account')
     anchor = payload['anchor']
     check(vault.BLOB.fullmatch(anchor), 'Invalid archive checkpoint')
     return inputs, anchor
@@ -154,7 +155,7 @@ def create(base, path):
         wire = pack(root, share, inputs, rows[-1][1])
         check(source_files(base) == inputs, 'Enrollment changed during backup')
         drive.put('Mac', name, wire)
-    saved, anchor = fetch(base, path)
+    saved, anchor = fetch(base, path, rehearsal=True)
     if name not in objects:
         check(saved == inputs == source_files(base), 'Recovery material differs from this installation')
     else:
@@ -171,8 +172,7 @@ def release_apk(drive, version):
     """Fetch only the checkout's exact release, from the bound account."""
     check(re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}', version), 'Invalid release')
     drive.check()
-    root = drive._read(drive_api.FILES + '/root', fields='id')['id']
-    folder = drive._folder(root, 'Strap Lab Installers', False)
+    folder = drive.installers()
     name = f'Strap-Lab-Pixel-{version}.apk'
     entries = drive._list(folder['id'], name)
     check(len(entries) == 1, 'Expected exactly one private APK for this checkout')
@@ -268,9 +268,14 @@ def promote(base, apk, tools):
     print('Verified local installer and ZIP', version, 'build', code, 'SHA-256', digest)
 
 
-def fetch(base, path):
+def fetch(base, path, copy=None, *, rehearsal=False):
     root = base/'Vault'
     share = read_share(path)
+    if copy is not None:
+        # The package authenticates itself. A local copy has no folder IDs.
+        inputs, anchor = unpack(root, share, copy.get('Mac', object_name(share)), None)
+        check_anchor(vault.inventory(copy), anchor)
+        return inputs, anchor
     drive = drive_api.Drive(root)
     folders, wire = drive.recovery_object(object_name(share))
     inputs, anchor = unpack(root, share, wire, folders)
@@ -278,9 +283,11 @@ def fetch(base, path):
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         folder = Path(tmp)
         write_new(folder/'drive-folders.json', inputs['Vault/drive-folders.json'])
-        bound = drive_api.Drive(folder)
+        bound = drive_api.Drive(folder, login=root)
         bound.check()
         check_anchor(vault.inventory(bound), anchor)
+        check(rehearsal or bound.in_use(),
+              'The backup does not use this Drive folder, so it may be out of date. See RECOVERY.md')
     return inputs, anchor
 
 
@@ -295,10 +302,10 @@ def require_empty(base):
           'Restore requires a newly prepared, offline installation')
 
 
-def restore(base, path):
+def restore(base, path, copy=None, *, rehearsal=False):
     require_empty(base)
     mac.verify_software(base)
-    inputs, anchor = fetch(base, path)
+    inputs, anchor = fetch(base, path, copy, rehearsal=rehearsal)
     with tempfile.TemporaryDirectory(dir=base, prefix='.recovery-') as tmp:
         stage = Path(tmp)
         for directory in ('Vault', 'Phone'):
@@ -307,8 +314,10 @@ def restore(base, path):
         for name in inputs:
             write_new(stage/name, inputs[name])
         mac.validate_phone(stage/'Phone', offline_recovery=True)
-        drive = drive_api.Drive(stage/'Vault')
-        drive.check()
+        drive = copy
+        if drive is None:
+            drive = drive_api.Drive(stage/'Vault', login=base/'Vault')
+            drive.check()
         result = recovery_db.rebuild(stage, drive, vault.recovery_key(stage/'Vault'),
                                      stage/'strap.sqlite')
         rows = mac.validate_archive(stage)
@@ -336,7 +345,18 @@ def main():
     parser.add_argument('--archives', type=Path, help='Pinned Android SDK ZIP directory for installer')
     parser.add_argument('--base', type=Path, default=station.BASE)
     parser.add_argument('--share', type=Path, default=DEFAULT_SHARE)
+    parser.add_argument('--copy', type=Path, help='Verify or restore from a local copy, without Google')
+    parser.add_argument('--rehearsal', action='store_true',
+                        help='Accept a Drive folder that the backup does not use')
     args = parser.parse_args()
+    if (args.copy or args.rehearsal) and args.action not in ('verify', 'restore'):
+        parser.error('--copy and --rehearsal only work with verify and restore')
+    if args.rehearsal and args.base.expanduser().absolute() == station.BASE:
+        parser.error('--rehearsal needs a separate --base')
+    copy = None
+    if args.copy:
+        import drive_copy
+        copy = drive_copy.Folder(args.copy.expanduser().absolute())
     base = args.base.expanduser().absolute()
     path = args.share.expanduser().absolute()
     if args.action == 'create':
@@ -348,10 +368,11 @@ def main():
             sdk = rebuild.sdk_files(Path(work), args.archives)
             promote(base, apk, next((sdk/'build-tools').glob('*/aapt2')).parent)
     elif args.action == 'restore':
-        restore(base, path)
+        restore(base, path, copy, rehearsal=args.rehearsal)
     else:
-        fetch(base, path)
-        print('Recovery package, original Drive folders and archive checkpoint verified.')
+        fetch(base, path, copy, rehearsal=args.rehearsal)
+        print('Recovery package and archive checkpoint verified' +
+              (' in the local copy.' if copy else ', original Drive folders too.'))
 
 
 if __name__ == '__main__':

@@ -184,6 +184,8 @@ def checked_nights(values, since, now):
     if len(values) == 4:
         return check
     check['asOf'] = number(values[4], now-900, now+120)
+    # From build 46, scores compare 21 earlier nights and sleep includes naps.
+    nights, sleep = (21, 1440) if check['build'] >= 46 else (7, 840)
     if not isinstance(values[5], list) or len(values[5]) > 8:
         raise ValueError('Invalid day list')
     previous = ''
@@ -208,17 +210,17 @@ def checked_nights(values, since, now):
                 raise ValueError('Invalid score')
         check['days'].append(dict(date=day, start=start, end=end, restMin=rest,
                                   eligible=eligible, provisional=provisional, recovery=score,
-                                  baselineNights=number(baseline, 0, 14),
+                                  baselineNights=number(baseline, 0, max(nights, 14)),
                                   macMotionMin=number(motion, 0, 840)))
         if eligible and (provisional or rest is None or rest < 180):
             raise ValueError('Invalid qualifying interval')
         if score is not None:
-            number(baseline, 3, 7)
+            number(baseline, 3, nights)
         if len(row) >= 12:
             following, periods, x = row[9:12]
-            number(baseline, 0, 7)
+            number(baseline, 0, nights)
             expected = baseline + int(eligible)
-            number(following, max(0, expected-1), min(expected, 7))
+            number(following, max(0, expected-1), min(expected, nights))
             number(periods, 0 if start is None else 1, 0 if start is None else 12)
             if periods > 1 and (periods < 3 or rest < periods*60):
                 raise ValueError('Invalid rest periods')
@@ -226,7 +228,7 @@ def checked_nights(values, since, now):
                     or not isinstance(x, list) or len(x) != (8 if score is not None else 0)):
                 raise ValueError('Incomplete phone recovery')
             if x:
-                limits = (3, 3, 3, 3, 5000, 240, 100, 840)
+                limits = (3, 3, 3, 3, 5000, 240, 100, sleep)
                 if any(type(n) not in (int, float) or not -limit <= n <= limit
                        for n, limit in zip(x, limits)):
                     raise ValueError('Invalid changes')
@@ -515,7 +517,7 @@ def exchange(line, stream, pairing, sent=None):
                 # Spending a single-use link cannot add a phone capability.
                 # Send the pool only for a new connection, source or link.
                 signature = (request['source'], frozenset(row[0] for row in slots['slots']),
-                             slots.get('ownerStamp'))
+                             slots.get('ownerStamp'), json.dumps(slots.get('access')))
                 previous = sent.get('grant') if sent is not None else None
                 if (previous is None or previous[0] != signature[0]
                         or previous[2:] != signature[2:] or not signature[1].issubset(previous[1])):

@@ -6,6 +6,8 @@
     </base-config>
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="false">www.googleapis.com</domain>
+        <domain includeSubdomains="false">script.google.com</domain>
+        <domain includeSubdomains="false">script.googleusercontent.com</domain>
         <trust-anchors><certificates src="system"/></trust-anchors>
     </domain-config>
 </network-security-config>

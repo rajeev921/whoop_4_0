@@ -1,9 +1,11 @@
 import base64
 from contextlib import closing
+import fcntl
 import io
 import gzip
 import hmac
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -12,7 +14,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import archive
 import monitor
@@ -54,6 +56,10 @@ class VaultTests(unittest.TestCase):
                        check=True)
 
     def setUp(self):
+        # vault_service holds the only reference, so vault.py still runs its helper.
+        power = patch.object(vault_service, 'subprocess')
+        self.power = power.start()
+        self.addCleanup(power.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
@@ -468,7 +474,7 @@ class VaultTests(unittest.TestCase):
                 patch('pixel_drive.refresh', return_value=dict(invalid=0, deferred=0)), \
                 patch.object(vault, 'cycle', side_effect=lambda *a, **k: dict(through=7)) as cycle, \
                 patch.object(vault, 'cleanup', return_value=dict(raw=0, summarized=0, auxiliary=0)) as cleanup:
-            for prior in (dict(error='DriveRateLimit'), dict(quotaWaits=1),
+            for prior in (dict(error='DriveRateLimit'), dict(quotaSeconds=181),
                           dict(phone=dict(refillThrottled=True))):
                 vault_service.status(root, **prior)
                 self.assertTrue(vault_service.run(self.base)['ok'])
@@ -478,13 +484,75 @@ class VaultTests(unittest.TestCase):
                 self.assertEqual(cycle.call_args.kwargs['max_new'], 8)
                 self.assertEqual(cleanup.call_args.kwargs, {})
 
+    def test_a_few_short_waits_are_not_pressure_but_heavy_waiting_is(self):
+        root = self.base/'Vault'
+        waited = [0]
+
+        def check_binding():
+            self.drive.quota_waits, self.drive.quota_seconds = 3, waited[0]
+
+        self.drive.check = check_binding
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.needs_reserve', return_value=False), \
+                patch('pixel_drive.refresh', return_value=dict(invalid=0, deferred=0)) as phone, \
+                patch.object(vault, 'cycle', side_effect=lambda *a, **k: dict(through=7)) as cycle, \
+                patch.object(vault, 'cleanup', return_value=dict(raw=0, summarized=0, auxiliary=0)) as cleanup:
+            for seconds, limited in [(40, False), (180, False), (181, True)]:
+                for prior, now in [(seconds, 0), (0, seconds)]:
+                    with self.subTest(prior=prior, now=now):
+                        waited[0] = now
+                        vault_service.status(root, ok=True, quotaWaits=3, quotaSeconds=prior)
+                        self.assertTrue(vault_service.run(self.base)['ok'])
+                        self.assertEqual(cycle.call_args.kwargs['max_new'], 1 if limited else 8)
+                        self.assertEqual(cleanup.call_args.kwargs,
+                                         dict(max_segments=2) if limited else {})
+                        self.assertEqual('early_reserve' in phone.call_args.kwargs, limited)
+
+    def test_power_assertion_lasts_only_for_the_locked_sync_job(self):
+        self.drive.check = lambda: None
+        events = []
+
+        def start(command, **stdio):
+            with (self.base/'Vault/job.lock').open('a') as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            events.append('start')
+            holder = Mock()
+            holder.terminate.side_effect = lambda: events.append('stop')
+            return holder
+
+        self.power.Popen.side_effect = start
+        with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
+                patch('pixel_drive.refresh', return_value={}), \
+                patch.object(vault, 'cycle', side_effect=lambda *a, **k: events.append('mac') or {}), \
+                patch.object(vault, 'cleanup', return_value=dict(raw=0, summarized=0, auxiliary=0)):
+            vault_service.run(self.base)
+            self.assertEqual(events, ['start', 'mac', 'stop'])
+            devnull = self.power.DEVNULL
+            self.power.Popen.assert_called_once_with(
+                ['/usr/bin/caffeinate', '-s', '-w', str(os.getpid())],
+                stdin=devnull, stdout=devnull, stderr=devnull)
+            events.clear()
+            with patch.object(vault, 'cycle', side_effect=ValueError()), self.assertRaises(ValueError):
+                vault_service.run(self.base)
+            self.assertEqual(events, ['start', 'stop'])
+            self.power.Popen.side_effect = FileNotFoundError()
+            self.assertTrue(vault_service.run(self.base)['ok'])
+            self.power.Popen.reset_mock()
+            with patch.object(vault, 'verify', return_value={}):
+                vault_service.run(self.base, 'verify')
+            with (self.base/'Vault/job.lock').open('a') as other:
+                fcntl.flock(other, fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError):
+                    vault_service.run(self.base)
+            self.power.Popen.assert_not_called()
+
     def test_independent_coverage_under_pressure_reserves_budget_for_phone_readbacks(self):
         self.drive.check = lambda: None
         with patch.object(vault_service.drive_api, 'Drive', return_value=self.drive), \
                 patch('pixel_drive.refresh', return_value=dict(independent=True)), \
                 patch.object(vault, 'cycle', return_value=dict(through=7)) as cycle, \
                 patch.object(vault, 'cleanup', return_value=dict(raw=0, summarized=0, auxiliary=0)) as cleanup:
-            vault_service.status(self.base/'Vault', quotaWaits=2)
+            vault_service.status(self.base/'Vault', quotaSeconds=181)
             self.assertTrue(vault_service.run(self.base)['ok'])
             self.assertEqual(cycle.call_args.kwargs['max_new'], 1)
             self.assertEqual(cleanup.call_args.kwargs, dict(max_segments=1))

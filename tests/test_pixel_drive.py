@@ -1,7 +1,9 @@
 import base64
+from contextlib import closing
 import gzip
 import hashlib
 import hmac
+from itertools import count
 import json
 from pathlib import Path
 import shutil
@@ -130,6 +132,19 @@ class PixelDriveTests(unittest.TestCase):
         pixel_drive.offer(self.base, SOURCE, [], autonomous=False)
         self.assertTrue(pixel_drive.needs_reserve(self.base))
         self.assertEqual(self.refresh()['issued'], 12)
+
+    def test_own_access_joins_the_grant_and_its_loss_keeps_mac_links(self):
+        self.register()
+        self.assertEqual(self.refresh()['issued'], 12)
+        self.assertIsNone(pixel_drive.offer(self.base, SOURCE, [])['access'])
+        own = dict(url='synthetic', key='synthetic')
+        with patch('phone_drive.access', return_value=own):
+            self.assertEqual(pixel_drive.offer(self.base, SOURCE, [])['access'], own)
+        for failure in (PermissionError(), ValueError()):
+            with patch('phone_drive.access', side_effect=failure):
+                grant = pixel_drive.offer(self.base, SOURCE, [])
+                self.assertNotIn('access', grant)
+                self.assertEqual(len(grant['slots']), 12)
 
     def test_direct_file_may_skip_frames_the_mac_already_has(self):
         self.register()
@@ -266,6 +281,65 @@ class PixelDriveTests(unittest.TestCase):
         self.assertEqual(len(self.slots()), 1)
         self.assertEqual(self.refresh()['issued'], 12)
         self.assertEqual(len(self.slots()), 13)
+
+    def test_quota_waits_do_not_cancel_the_refill(self):
+        self.register()
+        clock = [0]
+
+        def issue(folder, name):
+            # One refusal stretch far longer than the issuing bound.
+            if not clock[0]:
+                clock[0] = 30
+                self.drive.quota_seconds = 30
+            return ENDPOINT+name
+
+        self.drive.quota_seconds = 0
+        with patch.object(pixel_drive.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(self.drive, 'slot', side_effect=issue):
+            self.assertEqual(self.refresh()['issued'], 12)
+
+    def test_optional_refill_survives_a_refusal_and_stays_bounded(self):
+        self.register()
+        clock = [0]
+        refusals = []
+        sessions = count()
+
+        def reply():
+            refused = bool(refusals) and refusals.pop()
+            response = Mock(status=429 if refused else 200)
+            response.getheader.side_effect = lambda name: (
+                ENDPOINT+str(next(sessions)) if name == 'Location' else None)
+            response.read.return_value = b''
+            return response
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        with patch.object(drive_api.time, 'sleep', side_effect=advance) as sleep, \
+                patch.object(drive_api.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(drive_api, '_token', return_value='demo'), \
+                patch.object(drive_api.http.client, 'HTTPSConnection') as conn:
+            conn.return_value.getresponse.side_effect = reply
+            for stretch, issued in [(1, 12), (100, 3)]:
+                queue = []
+                clock[0] = 0
+                sleep.reset_mock()
+                with self.subTest(stretch=stretch), \
+                        drive_api.background_session(self.root) as drive, \
+                        patch.object(drive, '_list', return_value=[]), \
+                        patch.object(drive, '_parent', return_value='phone'):
+                    drive.files, drive.owner_stamp = self.drive.files, lambda: 'a'*64
+                    with closing(pixel_drive._cache(self.base, create=True)) as cache, cache:
+                        cache.execute('DELETE FROM slots')
+                    counts = pixel_drive.refresh(self.base, drive, MASTER, after_checks=queue)
+                    drive.finish_checks()
+                    refusals.extend([True]*stretch)
+                    queue.pop()()
+                    self.assertEqual((counts['issued'], len(self.slots())), (issued, issued))
+                    self.assertEqual(bool(counts.get('refillThrottled')), stretch > 1)
+                    self.assertFalse(counts['unavailable'])
+                    self.assertTrue(0 < sum(c.args[0] for c in sleep.call_args_list) <= 60)
+                    refusals.clear()
 
     def test_slow_failed_or_colliding_preflight_leaves_existing_grants_intact(self):
         self.register()

@@ -93,12 +93,12 @@ HEALTH = """
   </div>
   <details id="baselineReview" hidden>
    <summary id="baselineLabel"></summary>
-   <p class="explain">The Pixel compares today with the previous seven wake dates. A reference needs a confirmed end, three recorded hours of rest, resting pulse and at least three HRV and breathing windows each.</p>
+   <p class="explain">The Pixel compares today with the previous 21 wake dates. A reference needs a confirmed end, three recorded hours of main sleep, resting pulse and at least three HRV and breathing windows each.</p>
    <div id="baselineList"></div>
   </details>
   <div id="pixelRest" hidden>
-   <h2>Pixel quiet rest</h2>
-   <p class="explain">Last 7 days by wake date. Totals include separate rests and exclude interruptions. Only the main rest informs recovery. Quiet wakefulness can resemble sleep.</p>
+   <h2>Pixel sleep</h2>
+   <p class="explain">Last 7 days by wake date. Totals include naps and exclude wake-ups. All sleep counts towards recovery. HRV, resting pulse and breathing come from the main sleep. Quiet wakefulness can resemble sleep.</p>
    <div id="pixelRestList"></div>
   </div>
  </section>
@@ -243,8 +243,8 @@ PRIVACY = """
  <p><b>Strap history</b> can download automatically in Allow controls mode, even away from the Mac. This requires an enrolled strap, supported firmware and a recording start time synced from the Mac. The phone verifies each saved batch before acknowledging it. This may free the strap’s copy. History can fill gaps in pulse readings. It cannot restore missed high-rate waveforms.</p>
  <p>Green dots show recent phone signals. Live pulse expires after 6 seconds, waveforms after 10 seconds and battery after 3 minutes. Opening Device starts the live waveform preview. Recording continues on every screen. Today shows the last available pulse with its source and age. Readings 30 seconds or older are marked stale. Workouts use the pulse already saved on this phone. A suggested workout comes from pulse and movement and counts only after you confirm it. The Raw pairs chart counts complete matching motion and optical frames by second.</p>
  <p>RR is the interval between beats. Five-minute HRV uses filtered RMSSD from at least 60 adjacent beat pairs. If a current estimate is unavailable, the phone can show the last qualifying HRV or quiet stress window from the past 24 hours with its original time.</p>
- <p>Pixel activity and cardio include the current partial window. The phone checks completed five-minute windows across the whole day for lower pulse and quieter movement. After an apparent wake, it looks for up to 30 minutes of follow-up evidence before confirming a separate rest. Quiet rest can include awake time. Recovery needs at least three hours of main rest, HRV, breathing and resting pulse, plus three earlier qualifying nights. Stress needs quiet periods with movement data. The Mac report estimates stages separately and can give different results.</p>
+ <p>Pixel activity and cardio include the current partial window. The phone checks completed five-minute windows across the whole day for still movement and lower pulse. A sleep ends once you have been awake for 30 minutes. Naps of 20 minutes or more count, and shorter ones wait for your answer. You can correct any time, and your times win. Sleep can include quiet awake time. Recovery needs at least three hours of main sleep, HRV, breathing and resting pulse, plus three earlier qualifying nights. Stress needs quiet periods with movement data. The Mac report estimates stages separately and can give different results.</p>
  <p>Readings and saved reports use private app storage. Pairing enables automatic two-way sync over trusted Wi-Fi, including raw phone readings. <b>Sync Mac</b> refreshes the Mac report. Phone recording and strap history run independently.</p>
- <p>Strap Lab uploads encrypted recordings to your Google Drive by itself. No other app is needed. The paired Mac hands the phone single-use upload links in advance. Near the Mac, the Mac's checked backup covers new recordings first. Away from it, the phone uploads about once an hour over Wi-Fi or mobile data. If the links run out, recordings stay on the phone until it sees the Mac again. The phone removes raw frames older than 24 hours only after the Mac has downloaded and checked the Drive copy. Mac HTML reports and CSV exports are unencrypted. Keep them private.</p>
+ <p>Strap Lab uploads encrypted recordings to your Google Drive by itself. No other app is needed. Upload links come from a script in your own Google account, so the Mac can be off. Without that script, the paired Mac supplies them. The phone uploads about once an hour, or sooner when a full file is waiting, over Wi-Fi or mobile data. Recordings the Mac has already checked in Drive are not sent again. If no link is available, recordings stay on the phone. The phone removes raw frames older than 24 hours only after the Mac has downloaded and checked the Drive copy. Mac HTML reports and CSV exports are unencrypted. Keep them private.</p>
 </details>
 """

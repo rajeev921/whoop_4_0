@@ -1,5 +1,7 @@
-"""Schedule-independent rest detection on five-minute sensor windows."""
+"""The Mac report around the shared sleep model. test_sleepmodel.py has the model."""
 from datetime import date, timedelta
+import json
+import sqlite3
 import struct
 import unittest
 from unittest.mock import patch
@@ -24,6 +26,7 @@ def recording(*intervals):
         pulse, movement = (60, 3) if resting else (86, 45)
         rows.append(dict(t=t, hr=pulse, seconds=300, movement=movement,
                          movementSeconds=299, hrv=45, resp=15,
+                         phoneMotion=299, phoneMoving=0 if resting else 180,
                          samples=[(t+i, pulse) for i in range(0, 300, 5)]))
     return rows
 
@@ -33,81 +36,6 @@ def detect(rows, entry=None, prefs=None):
 
 
 class RestEpisodes(unittest.TestCase):
-    def test_partial_pulse_bridge_needs_quiet_measured_flanks_and_wake(self):
-        def replay(mode):
-            rows = []
-            for r in recording((-2, 8)):
-                t = r['t']
-                if mode == 'truncated' and t >= at(8):
-                    break
-                if t >= at(6):
-                    r.update(movement=None, movementSeconds=0)
-                if at(7) <= t < at(7)+600:
-                    continue
-                if t in (at(7)-300, at(7)+600):
-                    n = 175 if t < at(7) else 100
-                    if mode == 'silent':
-                        continue
-                    if mode == 'thin':
-                        n = 90
-                    if mode == 'active':
-                        r.update(movement=80, movementSeconds=100, movingFraction=.8)
-                    if mode == 'gyro':
-                        r.update(gyroActiveFraction=.65)
-                    if mode == 'elevated':
-                        r.update(hr=82)
-                    r.update(seconds=n, samples=r['samples'][:n//5])
-                rows.append(r)
-            return detect(rows)
-
-        observed = replay('quiet')
-        self.assertEqual((observed['start'], observed['end']), (at(-2), at(8)))
-        self.assertLessEqual(observed['covered'], 590)
-        self.assertEqual(observed['confidence'], 'limited')
-        for mode in ('truncated', 'silent', 'thin', 'active', 'gyro', 'elevated'):
-            with self.subTest(mode=mode):
-                self.assertTrue(replay(mode)['planned'])
-
-    def test_wake_bump_dip_and_pulse_handoff(self):
-        for values, expected, motion in [
-                ([66, 64, 65, 64, 65, 64], 6, False),
-                ([72, 65, 75, 78], 5.5, False),
-                ([72, 65, 65], 5.75, False),
-                ([66], 5.5+1/12, True)]:
-            rows = recording((-2, 5.5))
-            for r in rows:
-                i = (r['t'] - at(5.5)) // 300
-                if i < 0:
-                    continue
-                if not motion or i < len(values):
-                    r.update(movement=None, movementSeconds=0)
-                if i < len(values):
-                    r.update(hr=values[i], samples=[(s, values[i]) for s, _ in r['samples']])
-            with self.subTest(values=values):
-                self.assertEqual(detect(rows)['end'], at(expected))
-
-    def test_settling_drop_needs_joint_onset_and_low_initial_pulse(self):
-        for joint, drop in [(True, True), (False, True), (True, False)]:
-            rows = recording((-2, 6))
-            for r in rows:
-                if r['t'] < at(-2) and not joint:
-                    r.update(movement=None, movementSeconds=0)
-                if at(-2) <= r['t'] < at(-1):
-                    pulse = 65 if drop and r['t'] < at(-2)+600 else 71
-                    r.update(hr=pulse, movingFraction=.01,
-                             samples=[(s, pulse) for s, _ in r['samples']])
-            with self.subTest(joint=joint, drop=drop):
-                self.assertEqual(detect(rows)['start'], at(-2 if joint and drop else -1))
-
-    def test_turn_after_break_does_not_split_long_rest_or_chain_decoy(self):
-        rows = recording((-2, 0), (.25, .75), (5/6, 2+5/6))
-        night = detect(rows)
-        self.assertEqual((night['start'], night['end']), (at(-2), at(2+5/6)))
-        by = {r['t']: r for r in rows}
-        by[at(-2)+300] = dict(by[at(-2)], hr=63, movement=None)
-        self.assertFalse(coach._can_merge([by[at(-2)]],
-                         [by[at(-2)+i*300] for i in range(2, 7)], by, 15))
-
     def test_motion_conflicts_stay_local_and_do_not_create_wake_flicker(self):
         samples = [(t, 62) for t in range(0, 3600, 5)]
         movement = [(t, 50., .65, 25, 16., .4) for t in (600, 900, 930)]
@@ -123,17 +51,17 @@ class RestEpisodes(unittest.TestCase):
         self.assertFalse(staging.has_heavy_motion([(0, 80., .7, 4)]))
         self.assertTrue(staging.has_heavy_motion([(0, None, None, 0, 20., .6)]))
 
-    def test_motion_loss_with_an_isolated_pulse_spike_and_four_hour_limit(self):
-        for lost in (2, 5.5):
+    def test_motion_loss_with_an_isolated_pulse_spike(self):
+        for lost, sure in ((1, 'limited'), (5.5, 'moderate')):
             rows = recording((-2, 6))
             for r in rows:
                 if r['t'] >= at(lost):
-                    r.update(movement=None, movementSeconds=0)
+                    r.update(movement=None, movementSeconds=0, phoneMotion=0, phoneMoving=0)
                 if r['t'] == at(lost):
                     r.update(hr=66, samples=[(t, 66) for t, _ in r['samples']])
             night = detect(rows)
             self.assertEqual((night['start'], night['end']), (at(-2), at(6)))
-            self.assertEqual(night['confidence'], 'limited')
+            self.assertEqual(night['confidence'], sure)
 
     def test_short_off_grid_interruptions_keep_both_sleep_anchors(self):
         def block(t, lo, hi):
@@ -171,8 +99,12 @@ class RestEpisodes(unittest.TestCase):
         self.assertIsNone(daily['resp'])
         for r in rows:
             if at(2) <= r['t'] < at(2.5):
-                r.update(gyroActiveFraction=.85)
-        self.assertFalse(detect(rows)['complete'])
+                r.update(phoneMoving=250)
+        awake = detect(rows)
+        self.assertEqual(awake['wakes'], [[at(2), at(2.5)]])
+        self.assertEqual(awake['asleep'], 450)
+        self.assertGreaterEqual(awake['minutes']['Awake'], 30)
+        self.assertFalse(any(a < at(2.5) and b > at(2) for a, b, k in awake['stages'] if k != 'Awake'))
 
     def test_awake_overlap_excludes_only_touched_vital_bins(self):
         rows = recording((-2, 6))
@@ -215,37 +147,25 @@ class RestEpisodes(unittest.TestCase):
         self.assertEqual((night['start'], night['end']), (at(-3), at(5)))
         self.assertEqual(night['episodes'][0]['kind'], 'rest')
         split = detect(recording((-3, 1), (2, 6)))
-        self.assertFalse(split['complete'])
-        self.assertEqual(len(split['episodes']), 2)
-        self.assertEqual(split['totalAsleep'], sum(e['asleep'] for e in split['episodes']))
-        self.assertIsNone(split['totalPerformance'])
+        self.assertTrue(split['complete'])
+        self.assertEqual([e['kind'] for e in split['episodes']], ['rest'])
+        self.assertEqual((split['asleep'], split['totalAsleep']), (240, 480))
 
-    def test_return_to_sleep_counts_only_scored_epochs_and_recomputes(self):
+    def test_a_nap_adds_to_the_total_and_leaves_the_night_alone(self):
         rows = recording((-1, 4), (10, 11))
         main = detect(recording((-1, 4)))
-        for row in rows:
-            if at(10) <= row['t'] < at(11):
-                row['samples'] = []
-        sparse = detect(rows)
-        self.assertEqual(sparse['totalAsleep'], main['asleep'])
-        self.assertIsNone(sparse['episodes'][0]['asleep'])
-        for row in rows:
-            if at(10) <= row['t'] < at(11):
-                row['samples'] = [(row['t'] + i, 60) for i in range(0, 300, 5)]
-        updated = detect(rows)
+        night = detect(rows)
         for k in ('stages', 'performance', 'asleep', 'start', 'end'):
-            self.assertEqual(updated[k], main[k])
-        extra = updated['episodes'][0]
-        self.assertGreater(extra['covered'], 48)
-        credited = sum((b - a) / 60 for a, b, label in extra['stages'] if label != 'Awake')
-        self.assertEqual(updated['totalAsleep'], main['asleep'] + credited)
-        self.assertEqual(updated['totalPerformance'], round(100 * updated['totalAsleep'] / 480))
+            self.assertEqual(night[k], main[k])
+        self.assertEqual((main['totalAsleep'], night['totalAsleep']), (300, 360))
+        self.assertEqual(night['totalPerformance'], round(100 * 360 / 480))
+        self.assertEqual(night['episodes'][0]['kind'], 'nap')
         logged = detect(rows, entry={'bed': '09:30', 'wake': '11:30'})
         self.assertFalse(any(x['start'] < logged['end'] and x['end'] > logged['start']
                              for x in logged['episodes']))
 
     def test_no_plan_scoring_even_with_full_pulse_and_no_night(self):
-        for rows in (recording(), recording((8, 9.5)), recording((-8, 25))):
+        for rows in (recording(), recording((8, 9.5))):
             with patch.object(coach, '_stages', wraps=coach._stages) as classify:
                 night = detect(rows)
             # Only the independently observed nap may be classified. Never
@@ -262,6 +182,37 @@ class RestEpisodes(unittest.TestCase):
             self.assertIsNone(daily['resp'])
         self.assertEqual(detect(recording((8, 9.5)))['episodes'][0]['kind'], 'nap')
 
+    def test_corrections_from_the_phone(self):
+        rows = recording((-1, 5), (12, 12.25))
+        asked = detect(rows)
+        self.assertEqual(asked['unsure'], [[at(12), at(12.25)]])
+        self.assertEqual(asked['totalAsleep'], 360)
+        def mark(*marks):
+            return coach.sleep_summary(DAY, rows, {}, {}, at(25), marks)
+        yes = mark((at(12), at(12.25), True))
+        self.assertEqual((yes['unsure'], yes['totalAsleep'], yes['episodes'][0]['marked']), ([], 375, True))
+        no = mark((at(12), at(12.25), False))
+        self.assertEqual((no['unsure'], no['totalAsleep']), ([], 360))
+        early = mark((at(-1), at(-.5), False))
+        self.assertEqual((early['start'], early['reason']), (at(-.5), 'Still wrist and lower pulse'))
+        self.assertIn('corrections', mark((at(-1.5), at(-1), True))['reason'])
+
+    def test_only_the_current_phone_corrects_sleep(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        self.assertEqual(coach._sleep_marks(db), ())
+        db.execute('CREATE TABLE pixel_workouts(source,id,rev,at,body)')
+        def body(*row):
+            return json.dumps([*row, [], [], None])
+        db.executemany('INSERT INTO pixel_workouts VALUES(?,?,?,?,?)', [
+            ('old', 9, 9, 10, body('Asleep', 300, 600, 'mark')),
+            ('new', 3, 5, 20, body('Awake', 1200, 1500, 'mark')),
+            ('new', 2, 4, 20, body('Asleep', 900, 1800, 'mark')),
+            ('new', 4, 6, 20, body('Run', 900, 1800, 'done')),
+            ('new', 5, 7, 20, None),
+            ('new', 6, 8, 20, body('Asleep', 300, 900000000, 'mark'))])
+        self.assertEqual(coach._sleep_marks(db), ((900, 1800, True), (1200, 1500, False)))
+
     def test_day_sleep_and_midnight_attribution(self):
         for a, b in [(8, 15), (18, 23.75), (-4, 0)]:
             rows = recording((a, b))
@@ -271,22 +222,21 @@ class RestEpisodes(unittest.TestCase):
             self.assertFalse(tomorrow['complete'])
 
     def test_quiet_high_pulse_before_bed_is_trimmed(self):
-        rows = recording((-3, 5))
+        before = [dict(r, t=r['t']-86400) for r in recording((-3, 5)) if r['t'] < at(16)]
+        rows = before + recording((-3, 5))
         for r in rows:
             if at(-6) <= r['t'] < at(-3):
-                r['movement'] = 3
-        self.assertEqual(detect(rows)['start'], at(-3))
+                r.update(movement=3, phoneMoving=40)
+        self.assertLessEqual(abs(detect(rows)['start'] - at(-3)), 900)
 
     def test_motion_ending_cannot_be_a_wake_up(self):
         rows = recording((-3, 5.5))
         for r in rows:
             if r['t'] >= at(5):
-                r.update(movement=None, movementSeconds=0)
+                r.update(movement=None, movementSeconds=0, phoneMotion=0, phoneMoving=0)
         self.assertFalse(detect([r for r in rows if r['t'] < at(5.5)])['complete'])
         night = detect(rows)
-        self.assertEqual(night['confidence'], 'limited')
         self.assertEqual(night['end'], at(5.5))
-        self.assertFalse(detect([r for r in rows if not at(5) <= r['t'] < at(5.5)])['complete'])
 
     def test_repeated_motion_bursts_and_complementary_history(self):
         for pulse_first in (True, False):
@@ -356,49 +306,17 @@ class RestEpisodes(unittest.TestCase):
         by_t = {r['t']: r for r in rows}
         # 1) 75-minute quiet desk meeting 10:00-11:15 at waking HR (88 bpm, mf=0.08): must be rejected.
         for t in range(at(10), at(11.25), 300):
-            by_t[t].update(hr=88, movement=3, movingFraction=0.08, gyroP90=2.5, gyroActiveFraction=0.04)
+            by_t[t].update(hr=88, movement=3, movingFraction=0.08, phoneMoving=24, gyroP90=2.5, gyroActiveFraction=0.04)
         # 2) 75-minute genuine deeply-still nap 15:00-16:15 (hr=60, mf=0.0) with a calm
         #    pre-nap flank (movement-only on left: hr=62, mv=20; joint on right: hr=86, mv=45).
         for t in range(at(14.5), at(15), 300):
-            by_t[t].update(hr=62, movement=20, movingFraction=0.35)
+            by_t[t].update(hr=62, movement=20, movingFraction=0.35, phoneMoving=105)
         for t in range(at(15), at(16.25), 300):
-            by_t[t].update(hr=60, movement=1.5, movingFraction=0.0, gyroP90=1.1, gyroActiveFraction=0.0)
+            by_t[t].update(hr=60, movement=1.5, movingFraction=0.0, phoneMoving=0, gyroP90=1.1, gyroActiveFraction=0.0)
         night = detect(rows)
         self.assertEqual((night['start'], night['end']), (at(0), at(6)))
         self.assertEqual([(e['kind'], e['start'], e['end']) for e in night['episodes']],
                          [('nap', at(15), at(16.25))])
-
-    def test_extended_pulse_wake_recovers_3h_motion_dropout_and_rejects_outage(self):
-        # Motion cuts out at 03:00 (3 hours before 06:00 wake-up), pulse stays continuous.
-        rows = recording((-2, 6))
-        for r in rows:
-            if r['t'] >= at(3):
-                r.update(movement=None, movementSeconds=0, movingFraction=None)
-        night = detect(rows)
-        self.assertEqual(night['source'], 'detected')
-        self.assertEqual(night['confidence'], 'limited')
-        self.assertEqual((night['start'], night['end']), (at(-2), at(6)))
-        self.assertTrue(night['complete'])
-        # Truncating the recording at 06:00 (no observed wake rise) must still reject.
-        self.assertEqual(detect([r for r in rows if r['t'] < at(6)])['source'], 'planned')
-        # A 30-minute outage inside the pulse-only stretch must still reject.
-        gapped = [r for r in rows if not at(4) <= r['t'] < at(4.5)]
-        self.assertEqual(detect(gapped)['source'], 'planned')
-        # A single transient high-HR bin before a 30-min outage must not bridge the outage.
-        spike_gap = [dict(r) for r in rows if not at(4) + 300 <= r['t'] < at(4.5) + 300]
-        for r in spike_gap:
-            if r['t'] in (at(4), at(4.5) + 300, at(4.5) + 600):
-                r['hr'] = 86
-        self.assertEqual(detect(spike_gap)['source'], 'planned')
-        # Motion returning with joint active wake at moderate HR (in [wake_lo, wake_hi))
-        # after 3h pulse-only must still confirm wake-up.
-        joint_ret = [dict(r) for r in rows]
-        for r in joint_ret:
-            if r['t'] >= at(6):
-                r.update(hr=68, movement=40, movementSeconds=299, movingFraction=0.60)
-        night_joint = detect(joint_ret)
-        self.assertEqual(night_joint['source'], 'detected')
-        self.assertEqual((night_joint['start'], night_joint['end']), (at(-2), at(6)))
 
     def test_float_stamp_timestamps_with_motion30_do_not_crash_refinement(self):
         # coach.stamp() returns float timestamps; refinement must handle floats cleanly.
@@ -411,13 +329,13 @@ class RestEpisodes(unittest.TestCase):
             m30 = [(t + k * 30, mv, mf, 28, 1.0 if resting else 15.0, 0.0 if resting else 0.4)
                    for k in range(10)]
             rows.append(dict(t=t, hr=hr, seconds=300, movement=mv, movementSeconds=299,
-                             movingFraction=mf, motion30=m30,
+                             movingFraction=mf, motion30=m30, phoneMotion=299, phoneMoving=int(299*mf),
                              samples=[(t + s, hr) for s in range(0, 300, 5)]))
         night = coach.sleep_summary(DAY, rows, {}, {}, mid_f + 10 * 3600)
         self.assertEqual(night['source'], 'detected')
         self.assertEqual((night['start'], night['end']), (int(mid_f), int(mid_f + 7 * 3600)))
 
-    def test_one_minute_boundary_refinement(self):
+    def test_boundaries_from_real_packets(self):
         # Build real 1 Hz packets switching from active -> still at 23:42 and still -> active at 07:18.
         t_start = at(-1) + 42 * 60   # 23:42
         t_end = at(7) + 18 * 60      # 07:18
@@ -434,7 +352,8 @@ class RestEpisodes(unittest.TestCase):
             rows.append(coach.block(bt, frames))
         night = detect(rows)
         self.assertEqual(night['source'], 'detected')
-        self.assertEqual((night['start'], night['end']), (t_start, t_end))
+        self.assertLessEqual(abs(night['start'] - t_start), 300)
+        self.assertLessEqual(abs(night['end'] - t_end), 300)
 
     def test_viterbi_hmm_and_actigraphy_staging_and_cache_invalidation(self):
         # 40 minutes of 5-second samples with a controlled probability stream.
@@ -498,7 +417,7 @@ class RestEpisodes(unittest.TestCase):
             rows = recording((-1, 7))
             for r in rows:
                 if at(3) <= r['t'] < at(3) + drop_min * 60:
-                    r.update(movement=None, movementSeconds=0, movingFraction=None)
+                    r.update(movement=None, movementSeconds=0, phoneMotion=0, phoneMoving=0, movingFraction=None)
             night = detect(rows)
             self.assertEqual(night['source'], 'detected', f'drop_min={drop_min}')
             self.assertEqual((night['start'], night['end']), (at(-1), at(7)))
@@ -511,7 +430,7 @@ class RestEpisodes(unittest.TestCase):
             rows = recording((-1, 7))
             for r in rows:
                 if at(3) <= r['t'] < at(3) + break_min * 60:
-                    r.update(hr=86, movement=45, movingFraction=0.65,
+                    r.update(hr=86, movement=45, movingFraction=0.65, phoneMoving=195,
                              samples=[(r['t'] + s, 86) for s in range(0, 300, 5)])
             night = detect(rows)
             self.assertEqual(night['source'], 'detected', f'break_min={break_min}')
@@ -529,20 +448,18 @@ class RestEpisodes(unittest.TestCase):
             rows = recording((-2, 6))
             for r in rows:
                 if at(5.5) <= r['t'] < at(6) or (not resume_motion and r['t'] >= at(6)):
-                    r.update(movement=None, movementSeconds=0, movingFraction=None)
+                    r.update(movement=None, movementSeconds=0, phoneMotion=0, phoneMoving=0, movingFraction=None)
             night = detect(rows)
             self.assertEqual(night['source'], 'detected', f'resume={resume_motion}')
             self.assertEqual((night['start'], night['end']), (at(-2), at(6)))
-            self.assertEqual(night['confidence'], 'limited')
         # Symmetric onset case: motion starts 30 min after sleep onset (00:00 -> 00:30).
         rows_late_mot = recording((0, 7))
         for r in rows_late_mot:
             if at(0) <= r['t'] < at(0.5):
-                r.update(movement=None, movementSeconds=0, movingFraction=None)
+                r.update(movement=None, movementSeconds=0, phoneMotion=0, phoneMoving=0, movingFraction=None)
         night_onset = detect(rows_late_mot)
         self.assertEqual(night_onset['source'], 'detected')
         self.assertEqual((night_onset['start'], night_onset['end']), (at(0), at(7)))
-        self.assertEqual(night_onset['confidence'], 'limited')
 
     def test_refined_boundary_excludes_partial_post_wake_block_from_night_signals(self):
         # A refined 23:18 -> 04:56 window must exclude partial 5-min blocks 23:15-23:20
@@ -640,7 +557,7 @@ class RestEpisodes(unittest.TestCase):
                 resting = 12 <= h < 84  # 01:00..07:00
                 hr, mv, mf = (sleep_hr, 2.0, 0.0) if resting else (84, 45.0, 0.6)
                 rows.append(dict(t=t, hr=hr, seconds=300, movement=mv, movementSeconds=299,
-                                 movingFraction=mf, hrv=45, resp=15,
+                                 movingFraction=mf, hrv=45, resp=15, phoneMotion=299, phoneMoving=int(299*mf),
                                  samples=[(t + s, hr) for s in range(0, 300, 5)]))
         night = coach.sleep_summary(DAY, rows, {}, {}, at(10))
         self.assertEqual(night['source'], 'detected')

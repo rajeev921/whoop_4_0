@@ -27,6 +27,7 @@ final class PixelRetention {
     JSONObject snapshot(SQLiteDatabase db, long now, DriveBackup drive) throws JSONException {
         JSONObject data = new JSONObject();
         data.put("retryAt", drive.retryAt());
+        data.put("ownLinks", drive.independent(db));
         // Never send keys, slot IDs or URLs to the UI. A nominally valid
         // slot can expire server-side, so display a count, not a promise.
         try (Cursor row = db.rawQuery("SELECT count(*) FROM drive_slots WHERE " +

@@ -28,3 +28,16 @@ These are reference revisions checked during review. They do not establish which
 The experimental model in `stages.json` was trained with Olivia Walch's [Motion and heart rate from a wrist-worn wearable and labeled sleep from polysomnography, version 1.0.0](https://physionet.org/content/sleep-accel/1.0.0/) (PhysioNet, 2019, [dataset DOI](https://doi.org/10.13026/hmhs-py35)). The database is available under the [Open Data Commons Attribution License 1.0](https://opendatacommons.org/licenses/by/1-0/). See the [original study](https://doi.org/10.1093/sleep/zsz180) and [PhysioNet platform citation](https://doi.org/10.1038/s44360-026-00096-z). Retain this attribution with the model and any public presentation of its results.
 
 No raw training dataset is bundled. The data license covers the database. The archive makes no separate licensing grant for the weights. The optional [SleepECG classifier](https://sleepecg.readthedocs.io/en/stable/classification/) is provided through a separate dependency. Review the licenses of installed libraries, pretrained models and [Android SDK tooling](ANDROID-REBUILD.md#trusted-android-tooling) before distributing builds.
+
+## Exercise recognition
+
+The small movement model in `ExerciseModel.java` was fitted for this project on windows computed from four public sets of labelled wrist recordings. None of the recordings is bundled. Retain these credits with the model.
+
+| Dataset | Licence |
+| --- | --- |
+| [MHEALTH](https://doi.org/10.24432/C5TW22), O. Banos, R. Garcia and A. Saez, UCI Machine Learning Repository | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [PAMAP2 Physical Activity Monitoring](https://doi.org/10.24432/C5NW2H), A. Reiss, UCI Machine Learning Repository | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Wrist PPG During Exercise 1.0.0](https://physionet.org/content/wrist/1.0.0/), D. Jarchi and A. Casson, PhysioNet | [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) |
+| [Exercise Recognition from Wearable Sensors (RecoFit)](https://github.com/microsoft/Exercise-Recognition-from-Wearable-Sensors), D. Morris, T. S. Saponas, A. Guillory and I. Kelner, Microsoft | [CDLA-Permissive-2.0](https://cdla.dev/permissive-2-0/) |
+
+The recordings were resampled, cut into windows and reduced to features before fitting. Their authors do not endorse this project or its results.

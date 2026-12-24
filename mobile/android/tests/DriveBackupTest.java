@@ -142,12 +142,15 @@ public final class DriveBackupTest {
 
     private static void directSchedule() throws Exception {
         long now = 1_000_000;
-        check(DriveBackup.near(now - 899, now) && !DriveBackup.near(now - 900, now));
-        check(!DriveBackup.near(0, now) && !DriveBackup.near(now + 5, now));
-        check(DriveBackup.held(now - 3599, false, now) && !DriveBackup.held(now - 3600, false, now));
-        check(DriveBackup.held(now - 3600, true, now) && !DriveBackup.held(now - 10800, true, now));
+        // The Mac's last sync is no input. With coverage a minute old, a full
+        // file still goes now and a partial one waits only until the hour.
+        check(!DriveBackup.held(now - 60, true, now));
+        check(DriveBackup.held(now - 60, false, now));
+        check(DriveBackup.held(now - 60, false, now + 3539)
+                && !DriveBackup.held(now - 60, false, now + 3540));
         // Never covered, or a clock that moved back, is due at once.
-        check(!DriveBackup.held(0, true, now) && !DriveBackup.held(now + 1, true, now));
+        check(!DriveBackup.held(0, false, now) && !DriveBackup.held(now + 1, false, now));
+        check(!DriveBackup.held(now + 86400, false, now));
         ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1);
         try {
             for (DriveBackup.Reason reason : DriveBackup.Reason.values()) {

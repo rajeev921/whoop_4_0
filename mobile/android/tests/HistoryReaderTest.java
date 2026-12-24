@@ -393,6 +393,111 @@ public final class HistoryReaderTest {
         check(d.frames(corrupt).isEmpty() && d.faults()>0);
     }
 
+    // How the last session of a history check ended.
+    private static HistoryReader failing() { // the same batch fails its check
+        HistoryReader h=new HistoryReader(ACCESS);
+        begin(h,100,101,0);
+        batch(h,20,102,600);
+        check(h.paused() && h.retryDelay()==60_000 && !h.advanced());
+        return h;
+    }
+
+    private static HistoryReader interrupted() {
+        HistoryReader h=new HistoryReader(ACCESS);
+        h.failed();
+        return h;
+    }
+
+    private static HistoryReader confirmed(boolean thenFails) {
+        HistoryReader h=normal();
+        commit(h,700);
+        h.response(frame(reply(23,0,13)),MS,1800);
+        check(h.advanced() && !h.paused());
+        if (thenFails) {
+            start(h,1810);
+            batch(h,50,99,1820);
+            check(h.paused() && h.reason()==RecorderStats.Count.HEAD_EXCEEDED);
+        } else h.failed();
+        return h;
+    }
+
+    private static void hold() {
+        final long minute=60_000;
+        HistoryHold hold=new HistoryHold();
+        check(hold.stopped().isEmpty());
+        // A short retry never counts as stopped, nor do single failures far apart.
+        hold.ended(failing(),0);
+        hold.ended(failing(),minute);
+        hold.ended(failing(),2*minute);
+        check(hold.stopped().isEmpty());
+        hold.ended(confirmed(false),3*minute);
+        hold.ended(failing(),60*minute);
+        hold.ended(failing(),65*minute);
+        check(hold.stopped().isEmpty());
+        // The third failure without progress, ten minutes after the first.
+        hold.ended(failing(),70*minute);
+        check(hold.stopped().equals("check"));
+        hold.clear();
+        check(hold.stopped().isEmpty());
+        // Two failures are too few, however far apart.
+        hold.ended(failing(),71*minute);
+        hold.ended(interrupted(),76*minute);
+        hold.ended(failing(),82*minute);
+        check(hold.stopped().isEmpty());
+        // Interrupted tries keep the count going, as the phone never stopped trying.
+        hold.ended(failing(),83*minute);
+        check(hold.stopped().equals("check"));
+        // Failures before a long break say nothing about the tries after it.
+        hold.ended(failing(),383*minute);
+        hold.ended(failing(),384*minute);
+        hold.ended(failing(),385*minute);
+        check(hold.stopped().isEmpty());
+        for (int i=386;i<=393;i++) hold.ended(failing(),i*minute);
+        check(hold.stopped().equals("check"));
+        // An interruption is no progress. A confirmed batch is.
+        hold.ended(interrupted(),394*minute);
+        check(hold.stopped().equals("check"));
+        // A session that confirms a batch and then fails starts a new count.
+        hold.ended(confirmed(true),395*minute);
+        check(hold.stopped().isEmpty());
+        hold.ended(failing(),399*minute);
+        hold.ended(failing(),405*minute-1);
+        check(hold.stopped().isEmpty());
+        hold.ended(failing(),405*minute);
+        check(hold.stopped().equals("check"));
+        HistoryReader done=new HistoryReader(ACCESS);
+        begin(done,100,100,0);
+        hold.ended(done,406*minute);
+        check(done.reason()==RecorderStats.Count.CAUGHT_UP && hold.stopped().isEmpty());
+        // A copy the phone could not verify, and an unknown position.
+        for (int i=0;i<=10;i++) {
+            HistoryReader h=normal();
+            h.verified(h.takeBatch(),false,700);
+            hold.ended(h,(500+i)*minute);
+            check(hold.stopped().equals(i<10 ? "" : "check"));
+        }
+        hold=new HistoryHold();
+        for (int i=0;i<=20;i++) {
+            HistoryReader h=new HistoryReader(ACCESS);
+            begin(h,150,160,0);
+            check(h.reason()==RecorderStats.Count.RANGE_CHANGED && !h.needsNewerMac());
+            hold.ended(h,i*30_000);
+            check(hold.stopped().equals(i<20 ? "" : "position"));
+        }
+        // An older Mac cannot take this batch at all, so waiting is pointless.
+        HistoryReader old=new HistoryReader(edge(N-15,N-8,false));
+        begin(old,N-8,200,4,0);
+        for (int i=0;i<50;i++) old.data(sample(i),MS,500);
+        end(old,N-3,4,600);
+        old.failed(); // a later interrupt must not hide the cause
+        check(old.needsNewerMac());
+        hold=new HistoryHold();
+        hold.ended(old,0);
+        check(hold.stopped().equals("mac"));
+        hold.ended(confirmed(false),minute);
+        check(hold.stopped().isEmpty());
+    }
+
     private static void counters() {
         RecorderStats stats = new RecorderStats(0);
         HistoryReader h = new HistoryReader(ACCESS, stats);
@@ -436,6 +541,7 @@ public final class HistoryReaderTest {
         mixedAndContact();
         counterRestart();
         framing();
+        hold();
         System.out.println("HistoryReader tests passed");
     }
 }

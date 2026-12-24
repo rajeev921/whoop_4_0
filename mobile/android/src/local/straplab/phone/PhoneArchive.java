@@ -21,6 +21,7 @@ final class PhoneArchive {
     static void install(SQLiteDatabase db) {
         db.execSQL(STATE);
         db.execSQL(RECEIPT);
+        db.execSQL(DriveAccess.TABLE);
         db.execSQL("INSERT OR IGNORE INTO phone_drive(slot,source,macBase) " +
                 "SELECT 1,source,min(ack,verified) FROM state");
     }
@@ -40,6 +41,14 @@ final class PhoneArchive {
         // vault master key, Google token or client secret goes into this DB.
         db.execSQL("UPDATE phone_drive SET owner=?,secret=? WHERE slot=1 AND owner IS NULL",
                 new Object[]{stamp,key});
+    }
+
+    /** Seals files under this source. Null until the Mac has enrolled the phone. */
+    static byte[] secret(SQLiteDatabase db) {
+        try (Cursor c=db.rawQuery("SELECT secret FROM phone_drive WHERE slot=1 AND source=" +
+                "(SELECT source FROM state)",null)) {
+            return c.moveToFirst() && !c.isNull(0) ? c.getBlob(0) : null;
+        }
     }
 
     static long through(SQLiteDatabase db) {

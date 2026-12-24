@@ -43,7 +43,7 @@ final class WorkoutCopy {
     static final String ADVANCE = "UPDATE workout_restore SET next=?";
     // A saved workout wins over a restored one, which wins over a suggestion.
     static final String TAKEN = "SELECT count(*) FROM workouts " +
-            "WHERE start<? AND (end IS NULL OR end>?) AND state<>'suggested'";
+            "WHERE start<? AND (end IS NULL OR end>?) AND state NOT IN ('suggested','mark')";
     static final String YIELD = "DELETE FROM workouts WHERE state='suggested' AND start<? AND end>?";
 
     private WorkoutCopy() { }
@@ -121,6 +121,11 @@ final class WorkoutCopy {
         String type = row.getString(0), state = row.getString(3);
         if (row.isNull(2)) return null;
         long start = row.getLong(1), end = row.getLong(2);
+        if (Workouts.MARK.equals(state)) {
+            return (Workouts.ASLEEP.equals(type) || Workouts.AWAKE.equals(type)) && start >= since && end > start
+                    && end <= now + 300 ? new Workouts.Session(0, type, start, end, state,
+                    new java.util.ArrayList<>(), new java.util.ArrayList<>()) : null;
+        }
         boolean closed = Workouts.DONE.equals(state) || Workouts.SUGGESTED.equals(state)
                 || Workouts.DISMISSED.equals(state);
         if (!closed || !Workouts.TYPES.contains(type) || start < since || end < start || end > now + 300) {

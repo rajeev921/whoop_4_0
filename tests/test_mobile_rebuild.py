@@ -22,6 +22,13 @@ class Rebuild(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'comparison build'):
                 rebuild.build.check_report_build(manifest, stale)
 
+    def test_every_history_session_reaches_the_hold(self):
+        # StrapReader needs Android to run. A dropped call would silence the card.
+        source = (Path(rebuild.__file__).parent/'android/src/local/straplab/phone/StrapReader.java').read_text()
+        ends = source.count('store.stats.transferEnded(')
+        self.assertEqual((ends, source.count('store.hold.ended(')), (2, 2))
+        self.assertEqual(source.count('store.hold.clear()'), 1)
+
     def test_distribution_uses_manifest_version(self):
         manifest = Path(rebuild.__file__).parent / 'android/AndroidManifest.xml'
         version = ElementTree.parse(manifest).getroot().get(

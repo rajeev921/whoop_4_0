@@ -358,32 +358,33 @@ public final class WorkoutsTest {
     private static List<WorkoutFinder.Found> find(List<WorkoutFinder.Window> windows, long... excluded) {
         List<long[]> spans = new ArrayList<>();
         if (excluded.length > 0) spans.add(excluded);
-        return WorkoutFinder.find(windows, 60., spans, ZONES, 100 * 300);
+        return WorkoutFinder.find(new ArrayList<>(), windows, 60., spans, ZONES, 100 * 300);
     }
 
     private static void finder() {
-        List<WorkoutFinder.Found> found = find(windows("qqq--", 110));
+        List<WorkoutFinder.Found> found = find(windows("qqq--", 125));
         check(found.size() == 1 && found.get(0).start == 0 && found.get(0).end == 900
-                && found.get(0).type.equals("Walk"));
-        check(find(windows("qq-q--", 110)).get(0).end == 1200);
-        check(find(windows("qq q--", 110)).size() == 1); // a missing window is one gap too
-        check(find(windows("qq--q--", 110)).isEmpty());
-        check(find(windows("qq--", 110)).isEmpty());     // too short
-        check(find(windows("q-q--", 110)).isEmpty());
+                && found.get(0).type.equals("Other"));
+        check(find(windows("qq-q--", 125)).get(0).end == 1200);
+        check(find(windows("qq q--", 125)).size() == 1); // a missing window is one gap too
+        check(find(windows("qq--q--", 125)).isEmpty());
+        check(find(windows("qq--", 125)).isEmpty());     // too short
+        check(find(windows("q-q--", 125)).isEmpty());
         // Only one gap inside a run. A second one ends it.
-        found = find(windows("qq-q-qqq--", 110));
+        found = find(windows("qq-q-qqq--", 125));
         check(found.size() == 2 && found.get(0).end == 1200 && found.get(1).start == 1500);
-        check(find(windows("qqq--", 119.9)).get(0).type.equals("Walk"));
+        // Without detailed motion the kind stays open, and only a clear pulse asks.
+        check(find(windows("qqq--", 119.9)).isEmpty());
         check(find(windows("qqq--", 120)).get(0).type.equals("Other"));
 
         // Touching is not overlapping. Rests, workouts and dismissals all exclude.
-        check(find(windows("qqq--", 110), 899, 2000).isEmpty());
-        check(find(windows("qqq--", 110), 900, 2000).size() == 1);
-        check(find(windows("qqq--", 110), 0, 1).isEmpty());
-        check(find(windows("qqq--", 110), 0, Long.MAX_VALUE).isEmpty());
+        check(find(windows("qqq--", 125), 899, 2000).isEmpty());
+        check(find(windows("qqq--", 125), 900, 2000).size() == 1);
+        check(find(windows("qqq--", 125), 0, 1).isEmpty());
+        check(find(windows("qqq--", 125), 0, Long.MAX_VALUE).isEmpty());
         // A run which can still grow is not suggested yet.
-        check(WorkoutFinder.find(windows("qqq-", 110), null, new ArrayList<>(), ZONES, 1200).isEmpty());
-        check(WorkoutFinder.find(windows("qqq--", 110), null, new ArrayList<>(), ZONES, 1500).size() == 1);
+        check(WorkoutFinder.find(new ArrayList<>(), windows("qqq-", 125), null, new ArrayList<>(), ZONES, 1200).isEmpty());
+        check(WorkoutFinder.find(new ArrayList<>(), windows("qqq--", 125), null, new ArrayList<>(), ZONES, 1500).size() == 1);
 
         check(!WorkoutFinder.qualifies(window(0, 150, 300, null), 60.)); // unknown motion
         check(!WorkoutFinder.qualifies(window(0, 150, 300, .34), 60.));
@@ -393,6 +394,93 @@ public final class WorkoutsTest {
         check(!WorkoutFinder.qualifies(window(0, 95, 0, .9), null));
         check(!WorkoutFinder.qualifies(new WorkoutFinder.Window(0, 150., 209, 200, .9), 60.));
         check(WorkoutFinder.qualifies(new WorkoutFinder.Window(0, 150., 210, 200, .9), 60.));
+    }
+
+    // One minute per letter. Capitals are strength-like windows, a dash is a
+    // minute with too little motion and a space leaves it out.
+    private static List<ExerciseModel.Minute> minutes(String shape) {
+        List<ExerciseModel.Minute> result = new ArrayList<>();
+        for (int i = 0; i < shape.length(); i++) {
+            char c = shape.charAt(i);
+            if (c == ' ') continue;
+            int kind = Math.max(0, ExerciseModel.LETTERS.indexOf(c));
+            result.add(new ExerciseModel.Minute(i * 60L, c == '-' ? 5 : 12, kind,
+                    kind == ExerciseModel.WALK ? 100 : kind == ExerciseModel.RUN ? 160 : 0, kind == ExerciseModel.GYM ? 12 : 0));
+        }
+        return result;
+    }
+
+    private static String moved(String shape, String pulse, double bpm, long... excluded) {
+        List<long[]> spans = new ArrayList<>();
+        if (excluded.length > 0) spans.add(excluded);
+        StringBuilder out = new StringBuilder();
+        for (WorkoutFinder.Found f : WorkoutFinder.find(minutes(shape), windows(pulse, bpm), 60., spans, ZONES,
+                shape.length() * 60L)) {
+            out.append(f.type).append(' ').append(f.start / 60).append('-').append(f.end / 60).append(' ');
+        }
+        return out.toString().trim();
+    }
+
+    private static String times(String s, int n) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < n; i++) out.append(s);
+        return out.toString();
+    }
+
+    private static void movement() throws JSONException {
+        String rest = times("s", 12);
+        // Times come from the steps, not from a five-minute grid.
+        check(moved("ss" + times("w", 10) + rest, "", 0).equals("Walk 2-12"));
+        check(moved("ss" + times("w", 9) + rest, "", 0).isEmpty());
+        check(moved("wwwwoowwww" + rest, "", 0).equals("Walk 0-10"));        // a road to cross
+        check(moved("wwwwwooowwwww" + rest, "", 0).isEmpty());               // two short ones
+        check(moved(times("woo", 6) + rest, "", 0).isEmpty());               // mostly something else
+        check(moved("wwwww--www" + rest, "", 0).equals("Walk 0-10"));
+        check(moved("rrr" + rest, "", 0).equals("Run 0-3"));
+        check(moved("rr" + rest, "", 0).isEmpty());
+        check(moved("wwwwwwwrrrrrwwrrrwww" + rest, "", 0).equals("Run 0-20"));
+        check(moved(times("w", 20) + "rrr" + times("w", 7) + rest, "", 0).equals("Walk 0-30")); // for the bus
+        // A ride needs a raised pulse, or it may be a bus.
+        check(moved(times("d", 10) + rest, "qq--", 75).equals("Ride 0-10"));
+        check(moved(times("d", 10) + rest, "qq--", 74).isEmpty());
+        check(moved(times("d", 10) + rest, "", 0).isEmpty());
+        check(moved(times("d", 7) + rest, "qq--", 90).isEmpty());
+        // One which may still grow waits, and its pulse asks nothing meanwhile.
+        check(moved(times("w", 20) + times("s", 9), "qqqq--", 130).isEmpty());
+        check(moved(times("w", 20) + times("s", 10), "qqqq--", 130).equals("Walk 0-20"));
+        check(moved(times("w", 20) + rest, "", 0, 0, 1).isEmpty());
+        check(moved(times("w", 20) + rest, "", 0, 1200, 9000).equals("Walk 0-20"));
+
+        // Sets are a quarter strength-like windows over a raised pulse.
+        String sets = times("gsss", 5), chores = times("gssss", 4);
+        check(moved(sets + rest, "qqqq--", 100).equals("Strength 0-20"));
+        check(moved(chores + rest, "qqqq--", 100).isEmpty());                // housework
+        check(moved(chores + rest, "qqqq--", 120).equals("Other 0-20"));
+        // A still wrist and a working pulse, as on a fixed bicycle.
+        List<WorkoutFinder.Window> still = new ArrayList<>();
+        for (int i = 0; i < 4; i++) still.add(new WorkoutFinder.Window(i * 300L, 130., 300, 300, .02));
+        check(WorkoutFinder.find(minutes(times("s", 20)), still, 60., new ArrayList<>(), ZONES, 9000).size() == 1);
+        check(WorkoutFinder.find(new ArrayList<>(), still, 60., new ArrayList<>(), ZONES, 9000).isEmpty());
+
+        // The saved record: one letter a minute, pauses left out.
+        List<long[]> pauses = new ArrayList<>();
+        pauses.add(new long[]{120, 180});
+        Workouts.Session s = new Workouts.Session(1, "Run", 30, 330L, Workouts.DONE, pauses, new ArrayList<>());
+        JSONObject m = Workouts.motion(s, minutes("wrrr-ow"));
+        check(m.getString("kinds").equals("wr-r-o") && m.getInt("known") == 4 && m.getInt("run") == 2
+                && m.getInt("walk") == 1 && m.getInt("steps") == 420 && m.getInt("runPace") == 160 && m.getLong("from") == 0);
+        check(Workouts.motion(s, new ArrayList<>()) == null && Workouts.motion(s, minutes("------")) == null);
+        // Minutes expire first. The fuller record stays.
+        Workouts.Pulses pulses = new Workouts.Pulses();
+        for (int t = 30; t < 330; t++) pulses.add(t, 120);
+        JSONObject saved = Workouts.detail(s, pulses, 400, ZONES).put("motion", m);
+        JSONObject later = Workouts.latest(Workouts.detail(s, pulses, 400, ZONES).put("motion", JSONObject.NULL),
+                new JSONObject(saved.toString()));
+        check(later.getJSONObject("motion").getInt("known") == 4);
+        later = Workouts.latest(Workouts.detail(s, new Workouts.Pulses(), 400, ZONES).put("motion", JSONObject.NULL),
+                new JSONObject(saved.toString()));
+        check(later.getInt("avg") == 120 && later.getJSONObject("motion").getInt("known") == 4);
+        check(!Workouts.brief(later).getJSONObject("motion").has("kinds") && later.getJSONObject("motion").has("walkPace"));
     }
 
     // The kept snapshot must equal a full read, whatever was written meanwhile.
@@ -592,6 +680,7 @@ public final class WorkoutsTest {
         days();
         night();
         finder();
+        movement();
         incremental();
         reuse();
         thresholds();

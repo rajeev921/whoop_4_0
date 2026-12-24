@@ -15,9 +15,10 @@ class HistoryScheduleTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript("""
             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
-            CREATE TABLE packets(t REAL, kind TEXT, vals TEXT);
+            CREATE TABLE packets(id INTEGER PRIMARY KEY, received REAL, t REAL, kind TEXT, vals TEXT);
             CREATE INDEX bykind ON packets(kind,t);
         """)
+        self.start = self.now
         self.since = self.now - 86400
         ownership.initialize(self.db, self.since)
         self.plan = dict(since=self.since, archive_after=True, cursor=20, pending=25)
@@ -32,7 +33,7 @@ class HistoryScheduleTests(unittest.TestCase):
                         (json.dumps(self.plan),))
 
     def add(self, age, kind='history', **vals):
-        self.db.execute("INSERT INTO packets VALUES(?,?,?)",
+        self.db.execute("INSERT INTO packets(t,kind,vals) VALUES(?,?,?)",
                         (self.now - age, kind, json.dumps(vals)))
 
     def beat(self, mode='live', *, controls=True, recording=True, **kwargs):
@@ -43,11 +44,71 @@ class HistoryScheduleTests(unittest.TestCase):
         self.assertTrue(self.handoff.released())
         self.assertEqual(self.beat(), 'pixel')
 
+    def settle(self, **kwargs):
+        """A returning phone first gets time to resume its own recovery."""
+        self.assertEqual(self.beat(**kwargs), 'wait')
+        self.assertTrue(self.handoff.released())
+        for _ in range(sync.HISTORY_RETRY // 10 - 1):
+            self.now += 10
+            self.assertEqual(self.beat(**kwargs), 'pixel')
+        self.now += 10
+
+    def test_return_judges_history_only_after_the_backlog(self):
+        self.add(10)
+        self.activate()
+        self.now += 660
+        self.settle(caught_up=False)
+        # Overdue by now, but the phone is still delivering.
+        for _ in range(60):
+            self.now += 10
+            self.assertEqual(self.beat(caught_up=False), 'pixel')
+        self.add(70)
+        self.assertEqual(self.beat(), 'pixel')
+        for _ in range(sync.HISTORY_INTERVAL // 10 - 1):
+            self.now += 10
+            self.assertEqual(self.beat(), 'pixel')
+        self.now += 10
+        self.assertEqual(self.beat(), 'mac')  # normal check, history now old
+
+    def test_short_gap_across_the_check_gives_the_phone_time(self):
+        self.add(10)
+        self.activate()
+        while self.now < self.start + sync.HISTORY_INTERVAL - 60:
+            self.now += 10
+            self.assertEqual(self.beat(), 'pixel')
+        self.now += 120
+        self.add(315)  # normal for a phone that reads every five minutes
+        self.settle()
+        self.assertEqual(self.beat(phone_history=True), 'pixel')
+        self.now += 10
+        self.assertEqual(self.beat(), 'pixel')
+
+    def test_history_check_cannot_be_put_off_forever(self):
+        self.add(10)
+        self.activate()
+        self.now += 660
+        self.activate()
+        for _ in range(sync.HISTORY_INTERVAL // 10 - 1):
+            self.now += 10
+            self.assertEqual(self.beat(caught_up=False), 'pixel')
+        self.now += 10
+        self.assertEqual(self.beat(caught_up=False), 'mac')
+
+    def test_silent_phone_with_a_backlog_still_yields(self):
+        self.add(10)
+        self.activate()
+        for _ in range(sync.ACQUIRE_SECONDS // 10):
+            self.now += 10
+            self.assertEqual(self.beat(recording=False, caught_up=False), 'pixel')
+        self.now += 10
+        self.assertEqual(self.beat(recording=False, caught_up=False), 'mac')
+
     def test_return_after_overnight_gap_honors_shutdown_and_catches_up(self):
         self.add(10)
         self.activate()
         self.now += 8 * 3600
         self.add(1, 'realtime', hr=70)
+        self.settle()
         self.assertEqual(self.beat(), 'mac')
         self.assertTrue(self.handoff.requested())  # GATT stop still pending.
         self.assertEqual(self.beat('standby'), 'mac')
@@ -83,18 +144,37 @@ class HistoryScheduleTests(unittest.TestCase):
         deadline = self.now + sync.HISTORY_INTERVAL
         while self.now + sync.HEARTBEAT_TTL < deadline:
             self.now += sync.HEARTBEAT_TTL
-            self.assertFalse(self.handoff.requested())
+            # The Mac still waits, but the phone needs a new grant on return.
+            self.assertTrue(self.handoff.requested())
             self.activate()
-        self.now = deadline
+        # Only the short grace after the last new grant may follow the deadline.
+        granted = self.now
+        while self.now + 10 < granted + sync.HISTORY_RETRY:
+            self.now += 10
+            self.assertEqual(self.beat(), 'pixel')
+        self.now = granted + sync.HISTORY_RETRY
+        self.assertGreater(self.now, deadline)
+        self.assertEqual(self.beat(), 'mac')
+
+    def test_a_link_that_keeps_dropping_still_gets_its_history_check(self):
+        self.add(10)
+        self.activate()
+        deadline = self.now + sync.HISTORY_INTERVAL
+        while self.now + sync.HEARTBEAT_TTL < deadline + sync.HISTORY_INTERVAL:
+            self.now += sync.HEARTBEAT_TTL
+            self.activate()
+        self.now = deadline + sync.HISTORY_INTERVAL
         self.assertEqual(self.beat(), 'mac')
 
     def test_first_contact_with_old_history_and_long_gap_without_history(self):
         self.activate()
         self.now += 2 * sync.HISTORY_LAG
-        self.assertEqual(self.beat('claim'), 'mac')
+        self.settle()
+        self.assertEqual(self.beat(), 'mac')
         self.db.execute("DELETE FROM pixel_lease")
         self.add(8 * 3600)
-        self.assertEqual(self.beat('claim'), 'mac')
+        self.settle()
+        self.assertEqual(self.beat(), 'mac')
 
     def test_no_interruption_with_current_history_missing_consent_or_low_battery(self):
         self.activate()

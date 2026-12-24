@@ -41,8 +41,8 @@ import javax.net.ssl.HttpsURLConnection;
 
 /**
  * Uploads sealed frames straight to Drive with single-use links issued in
- * advance by the paired Mac. Frames the Mac already verified in Drive are not
- * sent twice, so the links are kept for time away from the Mac.
+ * advance by the paired Mac. The phone is the primary uploader. Frames the Mac
+ * already verified in Drive are not sent again, which saves battery and data.
  */
 final class DriveBackup {
     private static final int MAX_ROWS = 8192;
@@ -51,10 +51,8 @@ final class DriveBackup {
     private static final int MAX_PLAIN = 24 * 1024 * 1024;
     private static final int MAX_COMPRESSED = 4 * 1024 * 1024;
     private static final int MAX_EXPIRED_RETRIES = 3;
-    // Away from the Mac send a file once it is full, or after an hour. While
-    // the Mac is syncing, its own verified backup normally comes first.
-    static final long HOLD = 3600, MAC_HOLD = 3 * 3600, MAC_NEAR = 900;
-    private static final int BACKLOG_ROWS = 6 * MAX_ROWS;
+    // Send a file once it is full, or an hour after Drive coverage last moved.
+    static final long HOLD = 3600;
     private static final int MAX_DEAD_LINKS = 24;
     // macBase only grows, and only from a restored Drive copy. An upload may
     // start after it. It is never permission to delete a frame here.
@@ -62,13 +60,17 @@ final class DriveBackup {
             "WHERE slot=1 AND source=(SELECT source FROM state)),0)) FROM drive_progress";
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final PixelStore store;
-    private long scheduleId;
+    private boolean ticking;
     private final ConnectivityManager network;
     private volatile String status = "";
     private volatile String lastGrant = "";
     private final Retry retry = new Retry();
     private final SharedPreferences quota;
     private int failures;
+    // Failed requests to the owner's script in a row, kept across restarts with
+    // the last success. Links from the Mac bridge a failure.
+    private static final int SCRIPT_TRIES = 3;
+    private static final long SCRIPT_FRESH = 86400;
     private boolean savedQuota;
     private long lastSuccess;
     // Upload worker only. A manual request sends everything and skips the hold.
@@ -88,9 +90,11 @@ final class DriveBackup {
     }
 
     private void periodic() {
-        long id=++scheduleId;
+        // Links arriving meanwhile must not push the next check back.
+        if (ticking) return;
+        ticking=true;
         worker.schedule(()->{
-            if (id!=scheduleId) return;
+            ticking=false;
             if (retry.at!=0) return; // the deferred job rearms this timer
             upload(1);
         },INTERVAL,TimeUnit.SECONDS);
@@ -127,6 +131,17 @@ final class DriveBackup {
 
     String status() { return status; }
 
+    /** True while this phone gets its own links, so the Mac need not issue any. */
+    boolean independent(SQLiteDatabase db) {
+        return independent(DriveAccess.load(db) != null && PhoneArchive.secret(db) != null,
+                quota.getInt("scriptFailures", 0), quota.getLong("scriptAt", 0), now());
+    }
+
+    static boolean independent(boolean ready, int failures, long worked, long current) {
+        return ready && failures < SCRIPT_TRIES && worked > 0 && worked <= current
+                && current - worked < SCRIPT_FRESH;
+    }
+
     /** Send everything the Mac has not verified yet. A Drive quota hold stays. */
     void backUpNow() {
         worker.execute(()->{
@@ -138,13 +153,9 @@ final class DriveBackup {
         });
     }
 
-    /** Clocks that moved backwards must never postpone a backup. */
-    static boolean held(long covered, boolean near, long current) {
-        return covered>0 && covered<=current && current-covered < (near ? MAC_HOLD : HOLD);
-    }
-
-    static boolean near(long lastMac, long current) {
-        return lastMac>0 && lastMac<=current && current-lastMac<MAC_NEAR;
+    /** A partial file waits. Clocks that moved backwards must never postpone a backup. */
+    static boolean held(long covered, boolean full, long current) {
+        return !full && covered>0 && covered<=current && current-covered < HOLD;
     }
 
     /** Last time a Drive copy moved forward, by this phone or by the Mac. */
@@ -185,7 +196,18 @@ final class DriveBackup {
         lastGrant = signature;
         worker.execute(() -> {
             try {
-                boolean fresh = save(store.getWritableDatabase(), grant);
+                SQLiteDatabase db = store.getWritableDatabase();
+                boolean fresh = save(db, grant);
+                if (DriveAccess.save(db, grant)) {
+                    quota.edit().remove("scriptFailures").remove("scriptAt").apply();
+                    // Prove a new access at once. Limits set by Drive still hold.
+                    if (DriveAccess.load(db) != null && (retry.at == 0 || retry.retryManual())) {
+                        failures = 0;
+                        flush = true;
+                        upload(1);
+                        return;
+                    }
+                }
                 store.stats.count(RecorderStats.Count.DRIVE_GRANTS);
                 if (fresh) {
                     boolean expired = retry.newGrant();
@@ -308,7 +330,7 @@ final class DriveBackup {
     static long delay(Reason reason, int failures) {
         if (reason == Reason.ACCESS || reason == Reason.STORAGE || reason == Reason.DAILY)
             return 3600;
-        if (reason == Reason.LOCAL) return INTERVAL;
+        if (reason == Reason.LOCAL || reason == Reason.SCRIPT) return INTERVAL;
         long first = reason == Reason.RATE ? 60 : reason == Reason.REJECTED ? 120 : 30;
         return Math.min(INTERVAL, first << Math.min(failures, 5));
     }
@@ -331,29 +353,49 @@ final class DriveBackup {
         if (retry.at != 0) return;
         try {
             SQLiteDatabase db = store.getWritableDatabase();
-            String slot, target;
-            byte[] key;
-            long after = PixelStore.scalar(db, AFTER), expiry;
+            String slot = null, target = null;
+            byte[] key = null;
+            long after = PixelStore.scalar(db, AFTER), expiry = 0;
             long covered = covered(db, after);
-            boolean near = near(store.lastMacSync(), now());
             if (!pending(db, after, 1)) {
                 flush = false;
                 status = "\nDrive · all saved frames are backed up";
                 return;
             }
-            // A full file goes out at once away from the Mac. The rest of a
-            // backlog waits for the next full file, so no link is half used.
-            if (!flush && (!pending(db, after, minimum) || held(covered, near, now())
-                    && !pending(db, after, near ? BACKLOG_ROWS : MAX_ROWS))) {
-                status = near ? "\nDrive · Mac is backing up, phone on standby"
-                        : "\nDrive · next direct upload within about an hour";
+            // A full file goes out at once. The rest of a backlog waits for
+            // the next full file, so no link is half used.
+            if (!flush && (!pending(db, after, minimum)
+                    || held(covered, pending(db, after, MAX_ROWS), now()))) {
+                status = "\nDrive · next direct upload within about an hour";
                 return;
             }
-            for (int dead = 0; ; dead++) {
+            if (!online()) {
+                retry(Reason.OFFLINE, 0, 0);
+                return;
+            }
+            Exception refused = null;
+            DriveAccess access = DriveAccess.load(db);
+            if (access != null) {
+                try {
+                    key = PhoneArchive.secret(db);
+                    if (key != null) {
+                        target = access.link(now());
+                        expiry = now() + 3600;
+                        quota.edit().putInt("scriptFailures", 0).putLong("scriptAt", now()).apply();
+                    }
+                } catch (IOException | JSONException | GeneralSecurityException | RuntimeException failed) {
+                    refused = failed;
+                    quota.edit().putInt("scriptFailures",
+                            Math.min(SCRIPT_TRIES, quota.getInt("scriptFailures", 0) + 1)).apply();
+                }
+            }
+            for (int dead = 0; target == null || slot != null; dead++) {
                 try (Cursor row = db.rawQuery("SELECT id,url,secret,expires FROM drive_slots " +
                         "WHERE url IS NOT NULL AND expires>? ORDER BY expires DESC,rowid DESC LIMIT 1",
                         new String[]{Long.toString(now() + 60)})) {
                     if (!row.moveToFirst()) {
+                        if (refused instanceof UploadFailure) throw (UploadFailure)refused;
+                        if (refused != null) throw new IOException("Script unavailable");
                         flush = false;
                         status = "\nDrive · waiting for Mac upload slots";
                         return;
@@ -362,10 +404,6 @@ final class DriveBackup {
                     target = row.getString(1);
                     key = row.getBlob(2);
                     expiry = row.getLong(3);
-                }
-                if (!online()) {
-                    retry(Reason.OFFLINE, 0, 0);
-                    return;
                 }
                 // Drive can end an unused session early. Ask before spending
                 // several megabytes of mobile data on it.
@@ -386,7 +424,7 @@ final class DriveBackup {
             }
             // Spend once *before* opening the socket. On a lost response the
             // original frames are sent to a different slot on the next attempt.
-            spend(db, slot);
+            if (slot != null) spend(db, slot);
             store.stats.count(RecorderStats.Count.DRIVE_SPENDS);
             status = "\nDrive · uploading encrypted frames";
             int code = send(target, chunk.body);
@@ -553,7 +591,8 @@ final class DriveBackup {
         EXPIRED(8, "Upload links expired"),
         OFFLINE(9, "Phone offline"),
         CONNECTION(10, "Connection or receipt unavailable"),
-        LOCAL(11, "Local encryption or storage failed");
+        LOCAL(11, "Local encryption or storage failed"),
+        SCRIPT(12, "Your Google script refused the request");
 
         final int id;
         final String label;
@@ -607,6 +646,11 @@ final class DriveBackup {
         final int code;
         final Reason reason;
         final long after;
+        UploadFailure(Reason reason) {
+            this.reason = reason;
+            code = 0;
+            after = 0;
+        }
         UploadFailure(int status, String body, String header) {
             code = status >= 100 && status <= 599 ? status : 0;
             reason = classify(code, body);

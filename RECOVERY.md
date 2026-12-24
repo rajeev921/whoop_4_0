@@ -78,6 +78,14 @@ An expired phone certificate allows offline restoration. Both `check` and `regis
 
 For a rehearsal, append `--base "$HOME/Strap Lab rehearsal"` to each of those four Python commands, using a fresh private destination. This creates a full plaintext local copy. Stop after `check`. The registration command is only for the default installation.
 
+#### Restore from a local copy, without Google
+
+A folder made by [`drive_copy.py`](BACKUPS.md#a-second-copy-on-this-mac) is enough together with the private share. Append `--copy "/path/to/Strap Lab Drive Copy"` to the `verify` and `restore` commands above. Without that tool, download the archive's `Mac` and `Pixel` folders and **Strap Lab Phone Uploads** in a browser and build the same layout: a private folder with one folder `Mac` for the first and one folder `Pixel` for the phone files of the other two. Nothing newer than the copy is restored.
+
+#### If the archive folder is called Strap Lab Archive
+
+That archive is reached through the [script in your Google account](BACKUPS.md#move-the-archive-to-the-scripts-access), so skip rclone. After `prepare`, run `drive_grant.py fingerprint` with the new Mac's runtime, put the result into the script's line `const MAC`, delete the script property `key`, publish a new version under **Manage deployments** and run `phone_drive.py connect ADDRESS`. Then continue with `verify`. A recovery refuses a Drive folder that the backup does not use, because newer readings are in the other one. For a rehearsal with a separate `--base`, add `--rehearsal` to accept it. The phone receives the new key at its next sync.
+
 ### 3. Confirm the same strap before first launch
 
 CoreBluetooth may assign the same physical strap a new identifier on a replacement Mac. If needed, allow Bluetooth for the local runtime and inspect nearby compatible advertisements without connecting.

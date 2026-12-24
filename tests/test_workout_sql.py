@@ -45,6 +45,32 @@ class WorkoutStatements(unittest.TestCase):
                 db.execute(sql('UPDATE_WORKOUT'), (500, 'done', '[]', '[]', '{}', open_id))
                 self.assertIsNone(db.execute(sql('OPEN_WORKOUT')).fetchone())
 
+    def test_naming_a_suggestion_keeps_it(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute(sql('CREATE_WORKOUTS'))
+            ids = [add(db, 'Other', 100 * i, 100 * i + 50, state)
+                   for i, state in enumerate(('suggested', 'done', 'paused', 'dismissed'), 1)]
+            for i in ids:
+                db.execute(sql('CHANGE_TYPE'), ('Ride', i))
+            self.assertEqual(db.execute('SELECT type,state FROM workouts ORDER BY id').fetchall(),
+                             [('Ride', 'done'), ('Ride', 'done'), ('Ride', 'paused'), ('Other', 'dismissed')])
+
+    def test_movement_minutes(self):
+        """The fuller copy of a minute stays, and an old slot is reused."""
+        code = re.findall(r'execSQL\(("(?:CREATE TABLE IF NOT EXISTS|INSERT INTO) exercise_minutes.*?")(?:\)|,\n)', SOURCE, re.S)
+        create, save = (''.join(re.findall(r'"([^"]*)"', c)) for c in code)
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute(create)
+
+            def put(t, windows, kind):
+                db.execute(save, (t // 60 % 21600, t, windows, kind, 0, 0))
+
+            put(600, 5, 1); put(600, 12, 2); put(600, 3, 0)
+            self.assertEqual(db.execute('SELECT * FROM exercise_minutes').fetchall(), [(10, 600, 12, 2, 0, 0)])
+            put(600 + 15 * 86400, 1, 3)
+            put(600, 13, 1)
+            self.assertEqual(db.execute('SELECT * FROM exercise_minutes').fetchall(), [(10, 1296600, 1, 3, 0, 0)])
+
     def test_suggestions_and_labels(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute(sql('CREATE_WORKOUTS'))

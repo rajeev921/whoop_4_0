@@ -16,6 +16,8 @@ import java.util.function.LongSupplier;
 final class Workouts {
     static final String LIVE = "live", PAUSED = "paused", DONE = "done";
     static final String SUGGESTED = "suggested", DISMISSED = "dismissed";
+    // The owner's sleep corrections share the table, but are never workouts.
+    static final String MARK = "mark", ASLEEP = "Asleep", AWAKE = "Awake";
     static final List<String> TYPES = Collections.unmodifiableList(
             Arrays.asList("Run", "Walk", "Ride", "Strength", "Other"));
     static final long STALE = 12 * 3600, MIN_ACTIVE = 60;
@@ -471,16 +473,54 @@ final class Workouts {
                 .put("series", series);
     }
 
+    /** What the wrist did, one letter a minute, or null when nothing is known.
+     * A dash is a minute without detailed motion or in a pause. */
+    static JSONObject motion(Session s, List<ExerciseModel.Minute> minutes) throws JSONException {
+        if (s.end == null) return null;
+        long from = s.start / 60 * 60;
+        char[] kinds = new char[(int)Math.min(STALE / 60 + 1, (s.end - from + 59) / 60)];
+        Arrays.fill(kinds, '-');
+        int known = 0;
+        int[] count = new int[ExerciseModel.KINDS], pace = new int[ExerciseModel.KINDS], paced = new int[ExerciseModel.KINDS];
+        for (ExerciseModel.Minute m : minutes) {
+            long i = (m.t - from) / 60;
+            if (!m.known() || m.t < from || i >= kinds.length || s.paused(Math.max(s.start, m.t))) continue;
+            kinds[(int)i] = ExerciseModel.LETTERS.charAt(m.kind);
+            known++;
+            count[m.kind]++;
+            if (m.steps > 0) {
+                pace[m.kind] += m.steps;
+                paced[m.kind]++;
+            }
+        }
+        if (known == 0) return null;
+        int walk = ExerciseModel.WALK, run = ExerciseModel.RUN;
+        return new JSONObject().put("from", from).put("kinds", new String(kinds)).put("known", known)
+                .put("walk", count[walk]).put("run", count[run]).put("ride", count[ExerciseModel.RIDE])
+                .put("walkPace", paced[walk] == 0 ? JSONObject.NULL : Math.round((double)pace[walk] / paced[walk]))
+                .put("runPace", paced[run] == 0 ? JSONObject.NULL : Math.round((double)pace[run] / paced[run]))
+                .put("steps", pace[walk] + pace[run]);
+    }
+
+    // Minutes expire before pulses do, so the fuller record stays.
+    private static void keepMotion(JSONObject fresh, JSONObject saved) throws JSONException {
+        JSONObject now = fresh.optJSONObject("motion"), before = saved.optJSONObject("motion");
+        if (before != null && (now == null || now.getInt("known") < before.getInt("known"))) {
+            fresh.put("motion", before);
+        }
+    }
+
     /** Samples expire after 30 days. Fewer observed seconds than the saved
      * summary means some have gone, so the saved figures stay. */
     static JSONObject latest(JSONObject fresh, JSONObject saved) throws JSONException {
         if (saved == null) return fresh;
+        keepMotion(fresh, saved);
         if (fresh.getInt("observedSec") >= saved.getInt("observedSec")) {
             if (fresh.isNull("drop") && !saved.isNull("drop")) fresh.put("drop", saved.get("drop"));
             return fresh;
         }
-        for (String key : new String[]{"id", "type", "start", "end", "state", "sets"}) {
-            saved.put(key, fresh.get(key));
+        for (String key : new String[]{"id", "type", "start", "end", "state", "sets", "motion"}) {
+            if (fresh.has(key)) saved.put(key, fresh.get(key));
         }
         // The old figures stay. Do not try these thresholds on them again.
         return saved.put("checked", fresh.get("limits"));
@@ -490,6 +530,8 @@ final class Workouts {
         detail.remove("series");
         detail.remove("five");
         detail.remove("drop");
+        JSONObject motion = detail.optJSONObject("motion");
+        if (motion != null) motion.remove("kinds");
         return shown(detail);
     }
 }

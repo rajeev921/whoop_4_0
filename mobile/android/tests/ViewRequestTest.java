@@ -47,7 +47,24 @@ public final class ViewRequestTest {
         }
     }
 
+    private static void sleep() {
+        String a = "1797120000", b = "1797120900";
+        Action saved = action("strap://sleep/save/s" + a + "-" + b + ",w" + b + "-1797121800", Kind.SLEEP_SAVE);
+        check(saved.marks.size() == 2 && saved.marks.get(0).asleep && !saved.marks.get(1).asleep);
+        check(saved.marks.get(0).start == 1797120000L && saved.marks.get(1).end == 1797121800L);
+        check(action("strap://sleep/auto/w" + a + "-" + b, Kind.SLEEP_AUTO).marks.size() == 1);
+        String many = "strap://sleep/save/s" + a + "-" + b;
+        for (int i = 1; i < 24; i++) many += ",s" + a + "-" + b;
+        action(many, Kind.SLEEP_SAVE);
+        for (String bad : new String[]{many + ",s" + a + "-" + b, "strap://sleep/save/", "strap://sleep/save/x" + a + "-" + b,
+                "strap://sleep/save/s" + a, "strap://sleep/save/s" + a + "-" + b + ",", "strap://sleep/save/s1-2",
+                "strap://sleep/auto/w" + a + "-" + b + ",w" + a + "-" + b, "strap://sleep/drop/s" + a + "-" + b}) {
+            check(ViewRequest.action(bad) == null);
+        }
+    }
+
     private static void actions() {
+        sleep();
         action("strap://record", Kind.RECORD);
         action("strap://stop", Kind.STOP);
         action("strap://sync", Kind.SYNC);

@@ -9,9 +9,10 @@ final class DriveConsent {
     static void start(MainActivity activity) {
         new AlertDialog.Builder(activity).setTitle("Google Drive backup")
             .setMessage("Strap Lab encrypts new recordings and uploads them itself. No other app is needed.\n\n" +
-                    "Near your Mac, the Mac's checked backup is used first. Away from it, the phone uploads " +
-                    "about once an hour, over Wi-Fi or mobile data, with links it received from the Mac. " +
-                    "If the links run out, recordings stay on the phone until it sees the Mac again.")
+                    "The phone uploads about once an hour, or sooner when a full file is waiting, over Wi-Fi " +
+                    "or mobile data. Recordings the Mac has already checked in Drive are not sent again.\n\n" +
+                    "Upload links come from the script in your Google account, so the Mac can be off. " +
+                    "Without that script, the paired Mac supplies them.")
             .setPositiveButton("Back up now",(d,w)->activity.backUpNow())
             .setNegativeButton("Close",null).show();
     }

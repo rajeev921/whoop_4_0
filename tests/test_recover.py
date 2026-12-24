@@ -39,6 +39,9 @@ class Remote:
     def check(self):
         return self.folders
 
+    def in_use(self):
+        return True
+
     def recovery_object(self, name):
         return self.folders, self.items[name]
 
@@ -151,7 +154,7 @@ class Recovery(unittest.TestCase):
     def test_private_installer_requires_matching_digest(self):
         from unittest.mock import Mock
         drive = Mock()
-        drive._read.return_value = drive._folder.return_value = {'id': 'root'}
+        drive.installers.return_value = {'id': 'root'}
         drive._list.return_value = [dict(id='apk', size='3', mimeType=drive_api.BINARY,
                                          sha256Checksum=vault.digest(b'apk'))]
         drive._request.return_value = (b'apk', None)

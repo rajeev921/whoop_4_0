@@ -9,6 +9,10 @@ from unittest.mock import Mock, patch
 import drive_api as api
 
 
+REFUSED = b'{"error":{"details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}'
+UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files?upload_id='
+
+
 class DriveTransport(unittest.TestCase):
     def setUp(self):
         self.drive = api.Drive(Path('.'))
@@ -19,23 +23,47 @@ class DriveTransport(unittest.TestCase):
 
     def test_app_folder_readback_uses_checked_parent_and_rejects_collisions(self):
         self.drive._my_drive = 'rootID'
-        folder = dict(id='native', mimeType=api.FOLDER)
+        folder = dict(self.item, id='native', name=api.PHONE_ROOTS[0], parents=['rootID'], mimeType=api.FOLDER)
+        # The retired helpers left a second folder. Neither place nor number matters.
+        older = dict(folder, id='older', name=api.PHONE_ROOTS[1], parents=['moved'])
+        found = lambda *roots: patch.object(self.drive, '_read', return_value=dict(files=list(roots)))
         item = dict(self.item, name='a'*32+'.slp', parents=['native'])
         with patch.object(self.drive, '_read', return_value={'user': {'permissionId': 'example'}}):
             self.assertEqual(self.drive.owner_stamp(),
                              hashlib.sha256(b'straplab-owner-v1:example').hexdigest())
-        with patch.object(self.drive, '_list', side_effect=[[], [folder], [item]]) as listing:
+        with patch.object(self.drive, '_list', side_effect=[[], [], [item]]) as listing, \
+                found(older, folder) as search:
             self.assertEqual(self.drive.files('Pixel'), [item])
-            self.assertEqual(listing.call_args_list[1].args, ('rootID', 'Strap Lab Pixel Backups'))
+            self.assertEqual([c.args[0] for c in listing.call_args_list], ['phone', 'older', 'native'])
+            for part in (*api.PHONE_ROOTS, 'trashed=false', "'me' in owners"):
+                self.assertIn(part, search.call_args.kwargs['q'])
+        with patch.object(self.drive, '_list', side_effect=[[], [item], []]), found(folder, dict(folder, id='again')):
+            self.assertEqual(self.drive.files('Pixel'), [item])
         with patch.object(self.drive, '_read', return_value=item) as read, \
                 patch.object(self.drive, '_request', return_value=(b'abc', {})):
             self.assertEqual(self.drive.get('Pixel', item['name']), b'abc')
             read.return_value = dict(item, shared=True)
             with self.assertRaises(api.DriveError):
                 self.drive.get('Pixel', item['name'])
-        for result in [[[], [folder, folder]], [[item], [folder], [item]]]:
-            with patch.object(self.drive, '_list', side_effect=result), self.assertRaises(api.DriveError):
+        for result, roots in ([[item], [item]], [folder]), ([[], [item], [item]], [folder, older]):
+            with patch.object(self.drive, '_list', side_effect=result), found(*roots), \
+                    self.assertRaises(api.DriveError):
                 self.drive.files('Pixel')
+        for change in (dict(shared=True), dict(ownedByMe=False), dict(name='Other'), dict(mimeType=api.BINARY),
+                       dict(parents=[]), dict(trashed=True)):
+            with self.subTest(change=change), found(dict(folder, **change)), \
+                    patch.object(self.drive, '_list', return_value=[]), self.assertRaises(api.DriveError):
+                self.drive.files('Pixel')
+            with patch.object(self.drive, '_read', return_value=dict(folder, **change)), \
+                    self.assertRaises(api.DriveError):
+                self.drive.check_phone_folder('native')
+        with patch.object(self.drive, '_read', return_value=dict(files=[folder], nextPageToken='x')), \
+                patch.object(self.drive, '_list', return_value=[]), self.assertRaises(api.DriveError):
+            self.drive.files('Pixel')
+        with patch.object(self.drive, '_read', return_value=folder):
+            self.drive.check_phone_folder('native')
+        with self.assertRaises(api.DriveError):
+            self.drive.check_phone_folder(None)
 
     def test_only_exact_upload_endpoint(self):
         for uri in [
@@ -94,31 +122,90 @@ class DriveTransport(unittest.TestCase):
             response.status = 429
             response.getheader.return_value = None
             response.read.return_value = b''
-            drive._quota_wait(0, 61)
+            drive._quota_wait(0, 200)
             with self.assertRaises(api.DriveRateLimit):
                 drive._request('GET', '/test', auth=False)
             waits = [c.args[0] for c in sleep.call_args_list]
-            self.assertEqual(len(waits), 3)
-            self.assertGreaterEqual(min(waits), 60)
-            self.assertLessEqual(sum(waits), 360)
-            self.assertEqual(drive.quota_waits, 3)
+            self.assertGreaterEqual(waits[0], 200)
+            self.assertTrue(360 - 30 < sum(waits) <= 360)
+            self.assertEqual(drive.quota_waits, len(waits))
             self.assertAlmostEqual(drive.quota_seconds, sum(waits), places=9)
-            with self.assertRaises(api.DriveRateLimit):
-                drive._request('POST', '/test', auth=False)
-            self.assertEqual(conn.call_count, 3)
+            self.assertEqual(conn.call_count, len(waits))
+            for blocked in (lambda: drive._request('POST', '/test', auth=False),
+                            lambda: drive._request('PUT', '/test', b'abc', auth=False)):
+                with self.assertRaises(api.DriveRateLimit):
+                    blocked()
+            self.assertEqual(conn.call_count, len(waits))
 
-    def test_scheduled_read_outlasts_three_realistic_quota_windows(self):
+    def test_request_outlasts_a_refusal_stretch(self):
+        for scheduled in (True, False):
+            clock = [0]
+            with self.subTest(scheduled=scheduled), tempfile.TemporaryDirectory() as work, \
+                    api.background_session(Path(work), scheduled=scheduled) as drive, \
+                    patch.object(api.random, 'random', return_value=0), \
+                    patch.object(api.time, 'sleep',
+                                 side_effect=lambda s: clock.__setitem__(0, clock[0] + s)), \
+                    patch.object(api.http.client, 'HTTPSConnection') as conn:
+                def reply():
+                    refused = clock[0] < 30
+                    response = Mock(status=403 if refused else 200)
+                    response.getheader.return_value = None
+                    response.read.return_value = REFUSED if refused else b'checked'
+                    return response
+
+                conn.return_value.getresponse.side_effect = reply
+                self.assertEqual(drive._request('GET', '/test', auth=False)[0], b'checked')
+                self.assertTrue(30 <= drive.quota_seconds <= 60)
+
+    def test_scheduled_read_is_bounded_by_budget_not_attempts(self):
         with tempfile.TemporaryDirectory() as work, api.background_session(Path(work)) as drive, \
                 patch.object(api.time, 'sleep'), patch.object(api.random, 'random', return_value=.99), \
                 patch.object(api.http.client, 'HTTPSConnection') as conn:
             limited, success = Mock(status=403), Mock(status=200)
             limited.getheader.return_value = None
-            limited.read.return_value = b'{"error":{"details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}'
+            limited.read.return_value = REFUSED
             success.read.return_value = b'checked'
-            conn.return_value.getresponse.side_effect = [limited]*3 + [success]
+            conn.return_value.getresponse.side_effect = [limited]*10 + [success]
             self.assertEqual(drive._request('GET', '/test', auth=False)[0], b'checked')
-            self.assertEqual(drive.quota_waits, 3)
-            self.assertTrue(300 <= drive.quota_seconds <= 360)
+            self.assertEqual(drive.quota_waits, 10)
+            self.assertLessEqual(drive.quota_seconds, 360)
+
+    def test_refusals_leave_socket_and_service_retry_limits_unchanged(self):
+        limited = Mock(status=429)
+        limited.getheader.return_value = None
+        limited.read.return_value = b''
+        down = Mock(status=503)
+        down.getheader.return_value = None
+        for method, reply, calls in [('GET', ConnectionError(), 3 + 3), ('POST', ConnectionError(), 3 + 1),
+                                     ('PUT', ConnectionError(), 3 + 1), ('GET', down, 3 + 6)]:
+            with self.subTest(method=method, calls=calls), patch.object(api.time, 'sleep'), \
+                    patch.object(api.http.client, 'HTTPSConnection') as conn:
+                conn.return_value.getresponse.side_effect = [limited]*3 + [reply]*7
+                with self.assertRaises(api.DriveError) as failure:
+                    self.drive._request(method, '/test', auth=False)
+                self.assertNotIsInstance(failure.exception, api.DriveRateLimit)
+                self.assertEqual(conn.return_value.request.call_count, calls)
+
+    def test_upload_survives_refusals_with_a_fresh_preflight_each_time(self):
+        for scheduled, refusals in [(False, 6), (True, 9)]:
+            done = (json.dumps(self.item).encode(), None)
+            with self.subTest(scheduled=scheduled), tempfile.TemporaryDirectory() as work, \
+                    api.background_session(Path(work), scheduled=scheduled) as drive, \
+                    patch.object(api.time, 'sleep'), patch.object(api.random, 'random', return_value=0), \
+                    patch.object(drive, '_parent', return_value='parent'), \
+                    patch.object(drive, '_list', return_value=[]) as listing, \
+                    patch.object(drive, '_start_slot', return_value=UPLOAD_URL+'x') as slot, \
+                    patch.object(drive, '_request',
+                                 side_effect=[api._UploadLimited(0)]*refusals + [done]):
+                drive.put('Mac', 'safe.slv', b'abc')
+                self.assertEqual((listing.call_count, slot.call_count), (refusals+1,)*2)
+                self.assertGreaterEqual(drive.quota_seconds, 90)
+        with patch.object(api.time, 'sleep'), patch.object(self.drive, '_list', return_value=[]), \
+                patch.object(self.drive, '_start_slot', return_value=UPLOAD_URL+'x'), \
+                patch.object(self.drive, '_request', side_effect=api._UploadLimited(0)) as put:
+            with self.assertRaises(api.DriveRateLimit):
+                self.drive.put('Mac', 'safe.slv', b'abc')
+            self.assertEqual(put.call_count, 7)
 
     def test_retry_after_date_survives_scheduled_worker_restart(self):
         with tempfile.TemporaryDirectory() as work, patch.object(api.time, 'time', return_value=100), \
@@ -136,19 +223,35 @@ class DriveTransport(unittest.TestCase):
             token.assert_not_called()
             sleep.assert_not_called()
 
-    def test_optional_refill_never_waits_out_a_quota_rejection(self):
-        with tempfile.TemporaryDirectory() as work, api.background_session(Path(work)) as drive, \
-                patch.object(api.time, 'sleep') as sleep, \
+    def test_optional_refill_waits_out_short_refusals_within_a_minute(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(api.time, 'sleep') as sleep, \
                 patch.object(api.http.client, 'HTTPSConnection') as conn:
-            response = conn.return_value.getresponse.return_value
-            response.status = 429
-            response.getheader.return_value = None
-            response.read.return_value = b''
-            drive.finish_checks()
-            with self.assertRaises(api.DriveRateLimit):
-                drive._request('POST', '/new-slot', auth=False)
-            sleep.assert_not_called()
-            self.assertEqual(conn.call_count, 1)
+            limited, success = Mock(status=429), Mock(status=200)
+            limited.getheader.return_value = None
+            limited.read.return_value = b''
+            success.read.return_value = b'issued'
+            with api.background_session(Path(work)) as drive:
+                drive.finish_checks()
+                conn.return_value.getresponse.side_effect = [limited, success]
+                self.assertEqual(drive._request('POST', '/new-slot', auth=False)[0], b'issued')
+                self.assertEqual(sleep.call_count, 1)
+                conn.return_value.getresponse.side_effect = [limited]*30
+                with self.assertRaises(api.DriveRateLimit):
+                    drive._request('POST', '/new-slot', auth=False)
+                self.assertLessEqual(sum(c.args[0] for c in sleep.call_args_list), 60)
+                self.assertFalse((Path(work) / 'drive-retry-at').exists())
+            # Never more than the job has left, and a long server hold persists.
+            for left, after in [(3, None), (360, '85')]:
+                sleep.reset_mock()
+                limited.getheader.return_value = after
+                conn.return_value.getresponse.side_effect = [limited]
+                with self.subTest(left=left), api.background_session(Path(work)) as drive:
+                    drive._quota_left = left
+                    drive.finish_checks()
+                    with self.assertRaises(api.DriveRateLimit):
+                        drive._request('POST', '/new-slot', auth=False)
+                    sleep.assert_not_called()
+            self.assertTrue((Path(work) / 'drive-retry-at').exists())
 
     def test_private_parent_and_complete_unique_results(self):
         replies = [dict(files=[self.item, self.item]), dict(incompleteSearch=True, files=[])]
@@ -272,12 +375,12 @@ class DriveTransport(unittest.TestCase):
             response.read.return_value = b'{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}'
             with self.assertRaises(api.DriveRateLimit):
                 self.drive._request('POST', '/dummy', auth=False)
-            self.assertEqual(conn.call_count, 6)
+            self.assertEqual(conn.call_count, 7)
             response.read.return_value = b'{"error":{"errors":[{"reason":"domainPolicy"}]}}'
             with self.assertRaises(api.DriveError) as failure:
                 self.drive._request('POST', '/dummy', auth=False)
             self.assertNotIsInstance(failure.exception, api.DriveRateLimit)
-            self.assertEqual(conn.call_count, 7)
+            self.assertEqual(conn.call_count, 8)
 
     def test_quota_retry_crosses_minute_and_respects_server_delay(self):
         with patch.object(api.http.client, 'HTTPSConnection') as conn, \
@@ -289,8 +392,8 @@ class DriveTransport(unittest.TestCase):
             with self.assertRaises(api.DriveRateLimit):
                 self.drive._request('GET', '/dummy', auth=False)
             delays = [call.args[0] for call in sleep.call_args_list]
-            self.assertEqual(len(delays), 5)
-            self.assertGreaterEqual(sum(delays), 60)
+            self.assertEqual(len(delays), 6)
+            self.assertGreaterEqual(sum(delays), 90)
             self.assertGreaterEqual(min(delays), 7)
             response.status = 503
             response.getheader.return_value = '180'

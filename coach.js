@@ -52,7 +52,7 @@ el('activity').placeholder='Search '+activities.length+' activities or type your
  const metrics=view==='sensor'?{rawMin:['Raw pairs',' min']}:{
   hrv:['Night HRV',' ms'], rhr:['Resting HR',' bpm'], resp:['Breathing',' / min'],
   recovery:['Recovery',' / 100'],cardio:['Cardio',' / 100'],
-  ...(view==='phone'?{restMin:['Quiet rest',' min']}:{asleep:['Sleep',' min']}),
+  ...(view==='phone'?{restMin:['Sleep',' min']}:{asleep:['Sleep',' min']}),
   ...(view==='phone'&&rawRows.some(d=>Number.isFinite(d.asleep))?{asleep:['Mac sleep',' min']}:{}),
   ...(hasActive?{activeMin:['Active min',' min']}:{})
  };
@@ -369,7 +369,7 @@ function pairedNights(c,history){
   row(p.date.slice(5),p.start?sleepSpan(p)+(p.macMotionMin?'*':'')+' · '+(p.recovery??reason):'—',
       m&&m.source!=='planned'?sleepSpan(m):'—');
   if(Array.isArray(p.episodes)){
-   const phone=p.episodes.map(x=>sleepSpan(x)+' · '+x.restMin+'m quiet');
+   const phone=p.episodes.map(x=>sleepSpan(x)+' · '+x.restMin+'m asleep');
    const mac=(m?.episodes||[]).map(x=>sleepSpan(x)+(Number.isFinite(x.asleep)?' · '+x.asleep+'m sleep':''));
    if(phone.length||mac.length)row('Extra',phone.join(' · ')||'—',mac.join(' · ')||'—');
   }
@@ -388,10 +388,10 @@ function renderNights(c,diagnostics){
       diagnostics?.pixelRests?.get(target)||[],c.now);
  }
  const entries=history.map(({date,sleep:n})=>{
-  const extra=(n.episodes||[]).map(x=>'<small>'+(x.kind==='nap'?'Possible nap':'Separate rest')+' · '+sleepSpan(x)+'</small>').join('');
+  const extra=(n.episodes||[]).map(x=>'<small>'+(x.kind==='nap'?'Nap':'Sleep')+' · '+sleepSpan(x)+'</small>').join('');
   const phone=diagnostics?.pixelRests?.get(date)||[];
   const phoneText=phone.length?'<small>Pixel · '+sleepTime(phone.reduce((sum,p)=>sum+p.restMin,0))+
-   ' quiet'+(phone.length>1?' · '+phone.length+' rests':'')+'</small>':'';
+   ' asleep'+(phone.length>1?' · '+phone.length+' sleeps':'')+'</small>':'';
   return '<button type="button" data-date="'+esc(date)+'" aria-controls="restSummary coachNight"><span>'+
    esc(wakeDate.format(new Date(date+'T12:00Z')))+phoneText+
    '<small>'+(phoneText?'Mac · ':'')+(n.source==='planned'?'No main sleep':sleepSpan(n))+'</small>'+extra+
@@ -412,25 +412,25 @@ function renderNights(c,diagnostics){
 }
 function renderNight(night,dateLabel,diagnostics,phone=[],reportAt){
  const observed=night.source!=='planned';
- const label=night.source==='logged'?'Logged rest':'Detected rest';
+ const label=night.source==='logged'?'Logged rest':'Detected sleep';
  const episodes=night.episodes||[], total=sleepTotal(night);
+ const awakeIn=x=>Array.isArray(x.stages)?x.stages.reduce((sum,[a,b,label])=>sum+(label==='Awake'?(b-a)/60:0),0):0;
  const extra=episodes.map(x=>{
-  const classified=x.complete&&Number.isFinite(x.asleep);
-  const detail=classified?sleepTime(x.asleep)+' estimated sleep · '+number(x.covered-x.asleep)+' min awake'+
+  const detail=!x.complete&&x.asleep>0?sleepTime(x.asleep)+' estimated sleep · not enough data for stages':x.complete&&Number.isFinite(x.asleep)?sleepTime(x.asleep)+' estimated sleep · '+number(awakeIn(x))+' min awake'+
    ((x.end-x.start)/60>x.covered?' · '+number((x.end-x.start)/60-x.covered)+' min unclassified':''):
    'Insufficient coverage for a sleep estimate';
-  return '<div class="rest-extra"><b>'+(x.kind==='nap'?'Possible nap':'Separate rest')+' · '+sleepSpan(x)+'</b>'+
-   sleepTime((x.end-x.start)/60)+' rest window<small>'+detail+'</small></div>';
+  return '<div class="rest-extra"><b>'+(x.kind==='nap'?'Nap':'Sleep')+' · '+sleepSpan(x)+(x.marked?' · your times':'')+'</b>'+
+   sleepTime((x.end-x.start)/60)+' in total<small>'+detail+'</small></div>';
  }).join('');
  const localRest=phone.length?'<div class="sleep-summary"><small>'+esc(dateLabel)+' · Pixel</small><strong>'+
-  sleepTime(phone.reduce((sum,p)=>sum+p.restMin,0))+' quiet rest</strong>'+
-  phone.map(p=>'<small>'+sleepSpan(p)+' · '+p.restMin+' min quiet'+(p.provisional?' · provisional':'')+'</small>').join('')+
-  (phone.some(p=>p.end>reportAt)?'<b>The saved Mac report predates this rest. Sync on the same Wi-Fi for newer stages.</b>':'')+'</div>':'';
+  sleepTime(phone.reduce((sum,p)=>sum+p.restMin,0))+' asleep</strong>'+
+  phone.map(p=>'<small>'+sleepSpan(p)+' · '+p.restMin+' min asleep'+(p.provisional?' · provisional':'')+'</small>').join('')+
+  (phone.some(p=>p.end>reportAt)?'<b>The saved Mac report predates this sleep. Sync on the same Wi-Fi for newer stages.</b>':'')+'</div>':'';
  el('restSummary').innerHTML=localRest+'<div class="sleep-summary"><small>'+
   (diagnostics?'Mac report · '+local(reportAt)+' · ':'')+esc(dateLabel)+' · '+
   (observed?label:'Automatic detection')+'</small>'+
   (extra&&Number.isFinite(total)?'<strong>'+sleepTime(total)+' estimated sleep</strong><small>'+
-    (observed?'Day total · Main rest below':'Recorded rests only · No recovery credit')+'</small>':'')+'<strong>'+
+    (observed?'Day total · Main sleep below':'Naps only · Recovery needs a main sleep')+'</small>':'')+'<strong>'+
   (observed?sleepSpan(night):'No main sleep confirmed')+'</strong>'+
   (observed?'<b>'+(night.complete?sleepTime(night.asleep)+' estimated sleep':'Partial coverage')+
    ' · '+text(night.coveragePct,'%')+' classified</b>':'')+
@@ -451,12 +451,12 @@ function renderNight(night,dateLabel,diagnostics,phone=[],reportAt){
    '</div><svg role="img" aria-label="Estimated sleep timeline">'+grid+bars+'</svg></div>'+
    '<div class="sleep-ticks">'+ticks+'</div>';
  }
- const segments=observed?timeline(night,extra?'Main rest':''):'';
- const more=episodes.map(x=>timeline(x,x.kind==='nap'?'Possible nap':'Separate rest')).join('');
+ const segments=observed?timeline(night,extra?'Main sleep':''):'';
+ const more=episodes.map(x=>timeline(x,x.kind==='nap'?'Nap':'Sleep')).join('');
  el('coachNight').innerHTML=(segments||(more?'':note(observed?'Waiting for enough pulse data to draw the night.':'Waiting for a rest with enough coverage.')))+
   (segments?
   Object.entries(shades).map(([k,col])=>'<div class="row detail"><span>'+dot(col)+k+'</span><b>'+text(night.covered?night.minutes[k]:null,' min')+(night.covered?' · '+Math.round(100*night.minutes[k]/night.covered)+'%':'')+'</b></div>').join(''):'')+
-  more+note((segments?(night.motionCoveragePct?'Wrist pulse & motion smoothing · ':'Wrist pulse smoothing · ')+number(night.covered)+' min classified in main rest. Gray areas have missing or conflicting signals. ':'')+
+  more+note((segments?(night.motionCoveragePct?'Wrist pulse & motion smoothing · ':'Wrist pulse smoothing · ')+number(night.covered)+' min classified in the main sleep. Gray areas have missing or conflicting signals. ':'')+
    (diagnostics?'':'Paired coverage counts seconds with matching high-rate frames. Pulse can support stage estimates when waveforms are missing. ')+
    'This experimental model used training data from a different device. Accuracy on this strap is unknown. The beat interval model runs independently.');
 }
@@ -558,7 +558,7 @@ function render(c, diagnostics=null){
    local(raw.start)+'–'+local(raw.start+raw.total)+' Berlin' :
    (observed?local(night.start)+'–'+local(night.end)+' Berlin':'Recent hour');
   diagnostics.night.innerHTML='<h2>Sensor coverage · Mac report</h2><small>'+esc(d.date)+' · '+
-   interval+' · '+(observed?'Main rest':'Recent hour')+
+   interval+' · '+(observed?'Main sleep':'Recent hour')+
    '</small>'+paired+'<small>Coverage counts seconds with matching motion and optical packets. See Strap status for live Pixel readings.</small>'+
    (observed?coverage+support:'');
  }
@@ -568,7 +568,7 @@ function render(c, diagnostics=null){
  let driverHtml='';
  if(drv&&Object.keys(drv).length){
   const items=[['HRV',drv.hrv,' ms'],['Resting HR',drv.rhr,' bpm'],['Respiration',drv.resp,' / min'],
-   ['Quiet rest',drv.rest,' min'],
+   ['Sleep',drv.rest,' min'],
    ['Sleep goal',drv.sleep!=null?{delta:drv.sleep,impact:(drv.sleep-75)/25}:null,'%']];
   const rowsHtml=items.filter(([,val])=>val!=null).map(([label,val,kind])=>{
    const impact=typeof val==='object'?val.impact:val;
@@ -583,7 +583,7 @@ function render(c, diagnostics=null){
     legacyZ!=null?(legacyZ>0?'+':'')+legacyZ.toFixed(1)+'σ ':'';
    return '<div class="drv-row"><span>'+esc(label)+'</span><div class="drv-track"><div class="drv-fill" style="left:'+left.toFixed(1)+'%;width:'+pct.toFixed(1)+'%;background:'+col+'"></div></div><b style="text-align:right;color:'+col+'">'+esc(lbl+arrow)+'</b></div>';
   }).join('');
-  if(rowsHtml)driverHtml='<div class="drivers"><b>Recovery drivers</b>'+rowsHtml+'<small>'+(drv.rest?'Pixel changes from the median of qualifying nights in the previous 7 days. Quiet rest excludes interruptions.':'Vitals show changes from the median of qualifying nights in the previous 7 days. Sleep shows the percentage of your goal reached.')+' Arrows show how each contributes to the score.</small></div>';
+  if(rowsHtml)driverHtml='<div class="drivers"><b>Recovery drivers</b>'+rowsHtml+'<small>'+(drv.rest?'Pixel changes from the median of qualifying nights in the previous 21 days. Sleep includes naps.':'Vitals show changes from the median of qualifying nights in the previous 21 days. Sleep shows the percentage of your goal reached, naps included.')+' Arrows show how each contributes to the score.</small></div>';
  }
  const rhythm=c.opticalRhythm==null?'':detail('Optical rhythm · candidate',text(c.opticalRhythm,' / min'));
  const temperature=detail('Thermal signal · uncalibrated',thermal?.samples?thermal.lo+'–'+thermal.hi+' counts':'No counts');
@@ -603,7 +603,7 @@ function render(c, diagnostics=null){
  dayLens(el('coachHistory'),mergeHistoryDays(c));
  const trendRows=c.trend.map(([date,...scores])=>[date.slice(-2),...scores]);
  el('coachTrend').innerHTML=chart(trendRows,100,['Recovery estimate','Cardio strain'],['#176f5e','#d39e47'])+
-  note('Recovery needs three earlier qualifying nights in seven days. '+(d.recoverySource==='Pixel'?'Pixel compares quiet rest, resting pulse, HRV and breathing against your own typical values.':'The Mac estimate includes sleep goal performance, resting pulse, HRV and breathing.'));
+  note('Recovery needs three earlier qualifying nights in 21 days. '+(d.recoverySource==='Pixel'?'Pixel compares sleep, resting pulse, HRV and breathing against your own typical values.':'The Mac estimate includes sleep goal performance, resting pulse, HRV and breathing.'));
  bindBarScrub('coachTrend',trendRows,['Recovery','Cardio strain']);
  renderNights(c,diagnostics);
  el('coachPlan').innerHTML=detail('Suggested bedtime',local(c.bedtime))+detail('Target wake time',local(c.wake))+

@@ -21,6 +21,10 @@ import retention
 
 
 HEARTBEAT_TTL = 35
+# The strap accepts two readers, then starves both of motion and optics. A phone
+# that was recording when Wi-Fi dropped keeps the strap this long after its last
+# known reading. Its hourly Drive copy, plus the Mac's import, renews this.
+OFFLINE_HOLD = 9000
 ACQUIRE_SECONDS = 120
 HISTORY_INTERVAL = 1800
 HISTORY_LAG = 300
@@ -32,7 +36,8 @@ CHANNELS = {'hr': p.HR, 'battery': p.BATTERY, 'data': p.DATA, 'response': p.RESP
 HISTORY = ('history', 'history-event', 'history-end')
 PULL_ROWS = 512
 SCAN_ROWS = 4096
-WORKOUT_STATES = ('live', 'paused', 'done', 'suggested', 'dismissed')
+# A 'mark' is the owner's sleep correction. It travels like a workout.
+WORKOUT_STATES = ('live', 'paused', 'done', 'suggested', 'dismissed', 'mark')
 MAX_WORKOUT = 64 * 1024
 WORKOUT_REPLY = 256 * 1024
 KEEP = object()
@@ -546,7 +551,7 @@ def _recording_progress(packets, ack, now, prior):
     return False
 
 
-def _heartbeat(db, source, mode, now, controls, recording, phone_history=False):
+def _heartbeat(db, source, mode, now, controls, recording, phone_history=False, caught_up=True):
     """Only this authenticated writer may renew a lease. Only the Mac grants it."""
     row = db.execute("""SELECT source,mode,updated,released,acquiring,due,fallback
                         FROM pixel_lease WHERE slot=1""").fetchone()
@@ -560,7 +565,7 @@ def _heartbeat(db, source, mode, now, controls, recording, phone_history=False):
     elif row and row[0] == source and now - row[2] >= HEARTBEAT_TTL and row[1] != 'off':
         # A dropped Wi-Fi session invalidates both BLE grants. Preserve only
         # the absolute schedule, so repeated gaps can't defer work forever
-        # or extend a Mac window. Check history immediately after a long gap.
+        # or extend a Mac window. A long gap makes a history check due.
         due, fallback = row[5:]
         if now - row[2] >= HISTORY_LAG:
             due, fallback = now, 0
@@ -583,7 +588,12 @@ def _heartbeat(db, source, mode, now, controls, recording, phone_history=False):
         elif released and not acquiring:
             acquiring = now
         failed = acquiring and now - acquiring >= ACQUIRE_SECONDS
-        if not fallback and (failed or now >= due):
+        # History the phone read while away arrives with its backlog, and its
+        # own recovery restarts shortly after each new grant. Judge what is
+        # missing only after both, but never put the check off forever.
+        settled = caught_up and released and now - released >= HISTORY_RETRY
+        if not fallback and (failed or (now >= due and settled)
+                             or now >= due + HISTORY_INTERVAL):
             # A failed phone acquisition can always fall back to standard Mac
             # recording. Only authorized backfill may interrupt a live Pixel.
             if failed or (maintenance and _history_available(db, now)
@@ -666,7 +676,8 @@ def sync(base: Path, request: dict) -> dict:
                                and _recording_progress([proof], proof[0], lease_time, None))
             role = _heartbeat(db, source, request['mode'], lease_time,
                               controls, catching_up or _recording_progress(packets, ack, lease_time, prior),
-                              bool(grant and request.get('historyReady')))
+                              bool(grant and request.get('historyReady')),
+                              len(packets) < 128 and not proof)
         # The transaction and its FULL sync have completed. Read pagination
         # outside the write lock so the receiver can continue processing BLE.
         db.execute("BEGIN")
@@ -762,6 +773,10 @@ def workouts(base: Path, source: str, part=None) -> dict:
                 # Finished workouts of earlier phones, latest phone first. The
                 # position names a phone and a workout, so changes between two
                 # pages cannot shift it. Both parts together stay below 2**53.
+                # Each phone takes over the sleep corrections of the one before,
+                # so only the latest one knows which still count.
+                latest = db.execute("""SELECT max(s.rowid) FROM pixel_workouts w
+                    JOIN pixel_sources s USING(source) WHERE w.source<>?""", (source,)).fetchone()[0]
                 found = db.execute("""SELECT place,body FROM
                     (SELECT ((1048576-s.rowid)<<32)+w.id place,w.body FROM pixel_workouts w
                      JOIN pixel_sources s USING(source) WHERE w.source<>? AND w.body IS NOT NULL)
@@ -774,7 +789,7 @@ def workouts(base: Path, source: str, part=None) -> dict:
                         break
                     following = place
                     item = json.loads(body)
-                    if item[2] is not None:
+                    if item[2] is not None and (item[3] != 'mark' or place >> 32 == 1048576 - latest):
                         sent.append(item)
                 reply.update(rows=sent, next=following, more=more)
     return reply
@@ -787,12 +802,37 @@ class Handoff:
         _schema(db)
         self.signals = {}
         self.preview = db.execute("SELECT coalesce(max(packet_id),0) FROM pixel_packets").fetchone()[0]
+        self.evidence = (None, 0)
 
     def requested(self):
+        now = time.time()
         row = self.db.execute("""SELECT mode, updated FROM pixel_lease
                                  WHERE slot=1""").fetchone()
-        return bool(row and 0 <= time.time()-row[1] < HEARTBEAT_TTL
-                    and row[0] in ('claim', 'live'))
+        if row and 0 <= now-row[1] < HEARTBEAT_TTL:
+            return row[0] in ('claim', 'live')
+        return self.offline_until(now) > now
+
+    def offline_until(self, now):
+        """End of the wait for a phone that records without Wi-Fi, or 0."""
+        mode, updated, fallback = self.db.execute(
+            "SELECT mode,updated,fallback FROM pixel_lease WHERE slot=1").fetchone() or ('off', 0, 0)
+        # Without Wi-Fi the phone connects by itself, even if the link dropped
+        # during the handover. A stop, a paused phone or one that failed to
+        # record and gave the Mac its window leaves nothing to wait for.
+        seen = updated if mode in ('claim', 'live') and not fallback else 0
+        checked, latest = self.evidence
+        if checked is None or not 0 <= now-checked < 30:
+            latest = self.db.execute("""SELECT coalesce(max(a.received),0) FROM
+                  (SELECT packet_id FROM pixel_packets ORDER BY packet_id DESC LIMIT 8192) x
+                  CROSS JOIN packets a ON a.id=x.packet_id WHERE +a.kind IN
+                  ('standard','realtime','motion','optical','pixel-overlap')""").fetchone()[0]
+            self.evidence = (now, latest)
+        # Readings that arrived through Drive prove that it kept recording.
+        # The margin covers two clocks and the frames sent just before a stop.
+        if latest > updated+300:
+            seen = max(seen, latest)
+        # The phone's clock may run ahead by as much as an import accepts.
+        return seen+OFFLINE_HOLD if -300 <= now-seen < OFFLINE_HOLD else 0
 
     def waking_from_standby(self, prior):
         """A sleeping Mac may wake before its Wi-Fi session can reconnect."""
@@ -809,7 +849,9 @@ class Handoff:
         if not self.requested():
             self.signals.clear()
             return False
-        if not self.db.execute("SELECT released FROM pixel_lease WHERE slot=1").fetchone()[0]:
+        # A restored archive has phone readings but no lease yet.
+        row = self.db.execute("SELECT released FROM pixel_lease WHERE slot=1").fetchone()
+        if row and not row[0]:
             with self.db:
                 now = time.time()
                 self.db.execute("""UPDATE pixel_lease SET released=?,
@@ -851,7 +893,13 @@ class Handoff:
         fresh = {name for name, stamp in self.signals.items() if -5 <= now - stamp < 20}
         state['raw'] = 'Pixel stream' if fresh & {'motion', 'optical'} else 'Pixel standby'
         state['pixelSignals'] = sorted(fresh)
-        if 'pulse' in fresh:
+        lease = self.db.execute("SELECT updated FROM pixel_lease WHERE slot=1").fetchone()
+        offline = (0 if lease and 0 <= now-lease[0] < HEARTBEAT_TTL
+                   else self.offline_until(now))
+        if offline:
+            state['state'] = ('Pixel not in contact · Mac takes over at '
+                              + time.strftime('%H:%M', time.localtime(offline)))
+        elif 'pulse' in fresh:
             state['state'] = 'Pixel primary · Mac standby'
         else:
             state['state'] = ('Pixel primary · waiting for pulse' if fresh

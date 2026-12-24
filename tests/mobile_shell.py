@@ -416,7 +416,7 @@ def verify_freshness(page, report):
 
 
 def verify_recovery_progress(page):
-    """Keep the seven-day baseline for the next score distinct from today's score."""
+    """Keep the 21-day baseline for the next score distinct from today's score."""
     card = page.locator('#nightNumbers div').first
     note = page.locator('#nightContext')
 
@@ -445,7 +445,7 @@ def verify_recovery_progress(page):
     assert card.locator('small').inner_text() == '3 of 3 nights'
     # A new valid night replaces an expiring reference instead of advancing the bar.
     show(nextBaselineNights=2)
-    assert 'outside the next seven-day window' in note.inner_text()
+    assert 'outside the next 21-day window' in note.inner_text()
     assert card.locator('.baseline .filled').count() == 2
     assert 'A score can appear' not in note.inner_text()
     # Older app reports provide only the count used to evaluate the current night.
@@ -497,35 +497,34 @@ def verify_offline_metrics(page, report):
     rests = page.locator('#pixelRest')
     assert rests.is_visible() and rests.locator('article').count() == 2
     content = rests.inner_text()
-    for expected in ('Main rest', 'Possible nap', '11:45–12:45', 'limited evidence',
-                     '10m active or unobserved', 'Separate rest'):
+    for expected in ('Main sleep', 'Nap', '11:45–12:45', 'limited evidence',
+                     '10m awake or unobserved', '1h 40m asleep'):
         assert expected in content, expected
-    assert '7h 45m quiet in total' in content
+    assert '7h 45m asleep in total' in content
     assert '7h 45m' in page.locator('#nightNumbers').text_content()
-    assert '55m additional quiet rest' in page.locator('#nightContext').text_content()
+    assert '55m of naps and other sleep' in page.locator('#nightContext').text_content()
     assert page.evaluate("document.getElementById('localLens').lensDays.at(-1).restMin") == 465
     assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,days:[
         {...day,episodes:[{start:day.start,end:day.end,restMin:410},
             {kind:'nap',start:nowSec-3600,end:nowSec,restMin:55},
             {kind:'nap',start:nowSec-3600,end:nowSec,restMin:55}]}]}})""")
-    assert rests.inner_text().count('Possible nap') == 1
+    assert rests.inner_text().count('Nap') == 1
     assert '7h 45m' in page.locator('#nightNumbers').text_content()
     assert page.evaluate('strapLocal(snap)')
-    assert 'Possible nap' not in rests.inner_text()
+    assert 'Nap' not in rests.inner_text()
     assert '6h 50m' in page.locator('#nightNumbers').text_content()
     assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,
         days:[{...day,eligible:false,provisional:true}]}})""")
-    assert 'Unconfirmed rest' in rests.inner_text() and 'Main rest' not in rests.inner_text()
+    assert 'Unconfirmed sleep' in rests.inner_text() and 'Main sleep' not in rests.inner_text()
     assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,days:[{
         ...day,start:Date.UTC(2030,11,14,23,35)/1000,end:Date.UTC(2030,11,15,4,20)/1000,
         restMin:265,breakMin:20,provisional:false}]}})""")
-    assert 'Main rest' in rests.inner_text() and '23:35–04:20' in rests.inner_text()
-    assert '4h 25m quiet' in rests.inner_text() and '20m active or unobserved' in rests.inner_text()
-    assert 'Pixel quiet rest · 23:35–04:20' in page.locator('#nightContext').inner_text()
+    assert 'Main sleep' in rests.inner_text() and '23:35–04:20' in rests.inner_text()
+    assert '4h 25m asleep' in rests.inner_text() and '20m awake or unobserved' in rests.inner_text()
+    assert 'Pixel sleep · 23:35–04:20' in page.locator('#nightContext').inner_text()
     assert page.evaluate("""() => strapLocal({...snap,wellness:{...snap.wellness,
-        days:[{...day,periods:3,breakMin:120}]}})""")
-    assert '3 rest periods' in rests.inner_text() and '2h 0m outside credited rest' in rests.inner_text()
-    assert '3 measured rest periods' in page.locator('#nightContext').inner_text()
+        days:[{...day,marked:true}]}})""")
+    assert 'your times' in rests.inner_text()
     assert page.evaluate('strapLocal(snap)')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.locator('#hubBar [data-hub=today]').click()
@@ -579,6 +578,10 @@ def verify_offline_metrics(page, report):
         assert page.evaluate("""strapLocal({...snap,lastMacSync:nowSec-60,
             retention:{...snap.retention,uploadSlots:4}})""")
         assert '4 unused upload links' in page.locator('#syncCards').inner_text()
+        assert page.evaluate("""strapLocal({...snap,lastMacSync:nowSec-60,
+            retention:{...snap.retention,uploadSlots:0,ownLinks:true}})""")
+        own = page.locator('#syncCards .phone-drive').inner_text()
+        assert 'continue with the Mac off' in own and 'No upload links' not in own
         assert page.locator('#phoneLink').inner_text() == 'Mac offline'
         switch(page, 'Health')
     if len(sys.argv) > 3:
@@ -767,9 +770,9 @@ def verify_phone_first(browser, path, report):
     assert page.locator('#localPulseChart').count() == 0
     assert 'baseline ready' in page.locator('#nightNumbers').inner_text()
     assert 'Awaiting movement' in page.locator('#nightContext').inner_text()
-    assert '3 of 7' in page.locator('#baselineLabel').inner_text()
+    assert '3 of 21' in page.locator('#baselineLabel').inner_text()
     page.locator('#baselineLabel').click()
-    assert page.locator('#baselineList > div').count() == 7
+    assert page.locator('#baselineList > div').count() == 21
     assert page.locator('#baselineList').inner_text().count('Qualified') == 3
     assert 'No verified wake' in page.locator('#baselineList').inner_text()
     assert '7 recorded days' in page.locator('#pixelWeek').inner_text()
@@ -807,8 +810,8 @@ def verify_phone_first(browser, path, report):
         return strapLocal(local);
     }""")
     summary = page.locator('#restSummary').text_content()
-    assert '6h 19m quiet rest' in summary and 'predates' in summary, summary
-    assert '2 rests' in page.locator('#sleepList').text_content()
+    assert '6h 19m asleep' in summary and 'predates' in summary, summary
+    assert '2 sleeps' in page.locator('#sleepList').text_content()
     page.evaluate("sec+=120; strapLocal({now:sec}); strapStatus('No Mac',false)")
     assert 'Saved Pixel' in page.locator('#localAge').inner_text()
     assert page.locator('#nightNumbers b').first.inner_text() == '58'

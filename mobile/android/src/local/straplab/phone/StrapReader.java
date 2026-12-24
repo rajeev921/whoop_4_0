@@ -536,6 +536,7 @@ public final class StrapReader {
         if (history != null) {
             if (!history.paused()) store.stats.count(RecorderStats.Count.INTERRUPTED);
             store.stats.transferEnded(now());
+            store.hold.ended(history,now());
             history = null;
             historyAt = now() + 30_000;
             store.historyStatus("History · paused until next check",false);
@@ -585,6 +586,7 @@ public final class StrapReader {
         }
         if (reader.paused()) {
             store.stats.transferEnded(time);
+            store.hold.ended(reader,time);
             history = null;
             historyAt = time + reader.retryDelay();
         }
@@ -947,6 +949,7 @@ public final class StrapReader {
         ui.post(() -> {
             disconnectRetry.clear();
             stopOnBle();
+            store.hold.clear();
         });
     }
 

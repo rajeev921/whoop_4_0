@@ -195,6 +195,19 @@ class PixelTests(unittest.TestCase):
         self.assertEqual([row[5][0]['reps'] for row in got], [21, 24, 11, 14, 99])
         self.assertEqual(sync.workouts(self.base, 'b'*32, dict(want=0))['rows'][0][5][0]['reps'], 11)
 
+    def test_new_phone_gets_sleep_corrections_only_from_the_latest_phone(self):
+        for source in 'abc':
+            self.send(self.row(1), source=source*32)
+        def mark(key, rev, hours):
+            start = self.now - 3600 * hours
+            return [rev, key, 'Awake', start, start+300, 'mark', [], [], None]
+        sync.workouts(self.base, 'a'*32, dict(rows=[mark(1, 1, 5), mark(2, 2, 3), self.workout(3, 3)]))
+        # The second phone restored both, then the owner removed the first.
+        sync.workouts(self.base, 'b'*32, dict(rows=[mark(1, 1, 5), mark(2, 2, 3), [3, 1]]))
+        rows = sync.workouts(self.base, 'c'*32, dict(want=0))['rows']
+        self.assertEqual([(r[1], r[3]) for r in rows if r[3] == 'mark'], [(self.now - 3 * 3600, 'mark')])
+        self.assertEqual(sum(r[3] != 'mark' for r in rows), 1)
+
     def test_rejects_malformed_control_history_and_bad_clocks(self):
         for row in (self.row(2, 'battery', bytes([101])), self.row(2, 'hr', bytes([16, 65])),
                     self.row(2, 'data', p.command(26)), self.row(2, 'event', p.command(26)),
@@ -282,6 +295,8 @@ class PixelTests(unittest.TestCase):
             self.assertEqual(feed.seq, 1)
             self.assertEqual(state['lastPulse'], self.now)
             clock.return_value += sync.HEARTBEAT_TTL
+            self.assertTrue(self.handoff.released())
+            clock.return_value = self.now + sync.OFFLINE_HOLD
             self.assertFalse(self.handoff.released())
             self.assertEqual(self.send(mode='claim')['role'], 'wait')
             self.assertTrue(self.handoff.released())
@@ -293,7 +308,7 @@ class PixelTests(unittest.TestCase):
             self.send(mode='claim')
             self.assertTrue(self.handoff.released())
             self.send(self.row(1), mode='live')
-            clock.return_value += 300
+            clock.return_value += sync.OFFLINE_HOLD
             self.assertFalse(self.handoff.released())
             self.assertTrue(self.handoff.waking_from_standby(self.now))
             self.assertFalse(self.handoff.waking_from_standby(clock.return_value-1))
@@ -301,6 +316,122 @@ class PixelTests(unittest.TestCase):
             self.assertFalse(self.handoff.requested())
             self.send(mode='off')
             self.assertFalse(self.handoff.waking_from_standby(self.now))
+
+    def live_phone(self, *rows):
+        self.send(mode='claim')
+        self.assertTrue(self.handoff.released())
+        self.assertEqual(self.send(*(rows or [self.row(1)]), mode='live')['role'], 'pixel')
+
+    def test_mac_leaves_the_strap_to_a_phone_that_lost_wifi(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.live_phone()
+            clock.return_value = self.now + sync.HEARTBEAT_TTL
+            state = {}
+            self.assertTrue(self.handoff.released())
+            self.handoff.stream(live.Feed(), state)
+            self.assertEqual(state['state'], 'Pixel not in contact · Mac takes over at '
+                             + time.strftime('%H:%M', time.localtime(self.now + sync.OFFLINE_HOLD)))
+            # A Mac restart must not forget the phone.
+            self.assertTrue(sync.Handoff(self.db).requested())
+            clock.return_value = self.now + sync.OFFLINE_HOLD - 1
+            self.assertTrue(self.handoff.requested())
+            clock.return_value += 1
+            self.assertFalse(self.handoff.requested())
+            clock.return_value = self.now - 60  # small clock correction
+            self.assertTrue(self.handoff.requested())
+            clock.return_value = self.now - 86400
+            self.assertFalse(self.handoff.requested())
+
+    def test_mac_takes_over_at_once_from_a_phone_that_was_not_recording(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            def lost():
+                clock.return_value += sync.HEARTBEAT_TTL
+                return self.handoff.requested()
+            self.live_phone()
+            self.send(mode='off')
+            self.assertFalse(lost())  # stopped by the owner
+            self.live_phone(self.row(2, when=clock.return_value))
+            self.send(mode='standby')
+            self.assertFalse(lost())  # paused, for example Bluetooth is off
+            self.live_phone(self.row(3, when=clock.return_value))
+            for _ in range(sync.ACQUIRE_SECONDS//10+1):
+                clock.return_value += 10
+                role = self.send(mode='live')['role']
+            self.assertEqual(role, 'mac')
+            self.assertFalse(lost())  # it had stopped receiving
+
+    def test_wifi_lost_during_the_handover_still_leaves_the_strap_to_the_phone(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.send(mode='claim')  # no grant yet
+            clock.return_value += sync.HEARTBEAT_TTL
+            self.assertTrue(self.handoff.requested())
+            self.live_phone()
+            clock.return_value += 60
+            self.assertEqual(self.send(mode='live')['role'], 'wait')  # back for a moment
+            clock.return_value += sync.HEARTBEAT_TTL
+            self.assertTrue(self.handoff.requested())
+
+    def test_drive_copies_renew_the_wait_and_end_a_mac_session(self):
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.live_phone()
+            source, = self.db.execute("SELECT source FROM pixel_lease").fetchone()
+            def drive(seq, when, *payload):
+                packets = sync.decode_batch([self.row(seq, *payload, when=when)], self.start,
+                                            clock.return_value)
+                with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    sync.import_paired(self.db, source, packets)
+                clock.return_value += 30
+            clock.return_value = self.now + sync.OFFLINE_HOLD
+            self.assertFalse(self.handoff.requested())
+            drive(2, self.now + 200)  # sent just around the drop
+            self.assertFalse(self.handoff.requested())
+            drive(3, self.now + 3600, 'battery', bytes([80]))
+            self.assertFalse(self.handoff.requested())
+            drive(4, self.now + 3600)
+            self.assertTrue(self.handoff.requested())
+            # A strap history readout at the end of an upload, all other kinds.
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                sync.import_paired(self.db, source, sync.decode_batch(
+                    [self.row(5+j, 'battery', bytes([j % 100]), self.now+3601+j) for j in range(600)],
+                    self.start, clock.return_value))
+            clock.return_value += 30
+            self.assertTrue(self.handoff.requested())
+            clock.return_value = self.now + 3600 + sync.OFFLINE_HOLD
+            self.assertFalse(self.handoff.requested())
+            # A phone clock that runs ahead still counts.
+            drive(605, clock.return_value + 60)
+            self.assertTrue(self.handoff.requested())
+            # Nothing but Drive copies after a restored Mac archive.
+            with self.db:
+                self.db.execute("DELETE FROM pixel_lease")
+            restored = sync.Handoff(self.db)
+            self.assertTrue(restored.released())
+            state = {}
+            restored.stream(live.Feed(), state)
+            self.assertIn('Mac takes over at', state['state'])
+            clock.return_value += 60 + sync.OFFLINE_HOLD
+            self.assertFalse(self.handoff.requested())
+            # Its return needs a fresh grant after the Mac has disconnected.
+            self.assertEqual(self.send(mode='claim')['role'], 'wait')
+            self.assertTrue(self.handoff.released())
+            self.assertEqual(self.send(mode='claim')['role'], 'pixel')
+
+    def test_a_failing_handover_cannot_freeze_the_recorder(self):
+        calls = []
+
+        def broken():
+            calls.append(1)
+            raise RuntimeError
+        self.live_phone()
+        self.handoff.released = broken
+        recorder = continuous.Recorder(self.store, PIN, dict(drops=0, invalid=0, connections=0),
+                                       handoff=self.handoff)
+        with patch.object(continuous, 'bleak_api', return_value=(None, None)):
+            with self.assertRaises(asyncio.TimeoutError):
+                asyncio.run(asyncio.wait_for(recorder.run(), 1))
+        self.assertLessEqual(len(calls), 6)
 
     def test_failed_claim_and_history_both_yield_bounded_slots(self):
         plan = dict(archive_after=True, since=self.start, pending=55, cursor=50)
@@ -330,6 +461,24 @@ class PixelTests(unittest.TestCase):
                 self.assertEqual(self.send(mode='standby')['role'], 'wait')
         self.assertEqual(json.loads(self.db.execute(
             "SELECT v FROM meta WHERE k='history4'").fetchone()[0]), plan)
+
+    def test_mac_waits_for_the_backlog_before_it_fetches_history(self):
+        plan = dict(archive_after=True, since=self.start, pending=55, cursor=50)
+        with self.db:
+            self.db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
+        station.authorize_controls(self.base)
+        with patch.object(sync.time, 'time', return_value=self.now) as clock:
+            self.live_phone()
+            clock.return_value += 3600
+            seq = 2
+            for i in range(24):  # four minutes, past the grace period
+                rows = [self.row(seq+j, when=self.now+seq+j) for j in range(128)]
+                seq += 128
+                self.assertEqual(self.send(*rows, mode='live')['role'], 'wait' if i == 0 else 'pixel')
+                self.assertTrue(self.handoff.released())
+                clock.return_value += 10
+            # The backlog is complete and holds no strap history.
+            self.assertEqual(self.send(self.row(seq, when=clock.return_value), mode='live')['role'], 'mac')
 
     def test_independent_drive_catchup_lease_cannot_ack_or_insert_a_gap(self):
         with patch.object(sync.time, 'time', return_value=self.now) as clock:

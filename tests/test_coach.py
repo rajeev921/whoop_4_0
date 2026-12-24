@@ -159,16 +159,24 @@ class Coach(unittest.TestCase):
             self.assertIn(clue, day['recoveryReason'])
 
     def test_recovery_reference_expires_by_date_and_excludes_partial_outliers(self):
-        current = self.recovery_day(9)
-        prior = [self.recovery_day(d) for d in (1, 2, 8)]
-        coach._daily_recovery(current, prior, 0)
+        current = self.recovery_day(30)
+        prior = [self.recovery_day(d) for d in (7, 8, 9, 29)]
+        coach._daily_recovery(current, prior[:3:2] + prior[3:], 0)
         self.assertEqual(current['recoveryPriorNights'], 2)
+        # The ninth is 21 days ago and leaves the reference tomorrow.
         self.assertEqual(current['recoveryNextNights'], 2)
         self.assertIsNone(current['recovery'])
-        prior.extend([self.recovery_day(7), self.recovery_day(6, rhr=130, resp=None),
-                      self.recovery_day(5, rhr=130, hrv=None), self.recovery_day(4, rhr=130, resp=None)])
+        prior.extend([self.recovery_day(28), self.recovery_day(27, rhr=130, resp=None),
+                      self.recovery_day(26, rhr=130, hrv=None), self.recovery_day(25, rhr=130, resp=None)])
         score, alerts, drivers = coach.recovery_detail(current, prior)
         self.assertEqual((score, alerts, drivers['rhr']['delta']), (50, [], 0))
+
+    def test_naps_raise_recovery_but_not_the_vitals(self):
+        prior = [self.recovery_day(d, sleep=dict(complete=True, performance=75, totalPerformance=75))
+                 for d in (1, 2, 3)]
+        short = self.recovery_day(4, sleep=dict(complete=True, performance=60, totalPerformance=60))
+        napped = self.recovery_day(4, sleep=dict(complete=True, performance=60, totalPerformance=80))
+        self.assertEqual(coach.recovery(napped, prior)[0] - coach.recovery(short, prior)[0], 7)
 
     def test_first_visible_day_has_its_full_reference_window(self):
         today = date(2026, 12, 24)
@@ -178,7 +186,7 @@ class Coach(unittest.TestCase):
             now = coach.stamp(today, '12:00')
             with patch.object(coach, 'blocks', return_value=[]) as blocks:
                 coach.summary(store.db, now)
-                self.assertEqual(blocks.call_args.args[1], coach.stamp(today-timedelta(days=15), '00:00'))
+                self.assertEqual(blocks.call_args.args[1], coach.stamp(today-timedelta(days=16), '00:00'))
             rows = []
             for age in (20, 17, 15, 13):
                 _, samples = self.night_rows(today - timedelta(days=age))
@@ -232,10 +240,11 @@ class Coach(unittest.TestCase):
             t = end + i * 300
             pulse, movement = (60, 4) if -90 <= i < 6 and i != -30 else (83, 40)
             rows.append(dict(t=t, hr=pulse, movement=movement, movementSeconds=299,
+                             phoneMotion=299, phoneMoving=180 if movement == 40 else 0,
                              seconds=300, samples=[(t+j, pulse) for j in range(0, 300, 5)]))
         return end, rows
 
-    def test_automatic_sleep_requires_both_observed_transitions(self):
+    def test_automatic_sleep_requires_an_observed_wake_up(self):
         day = date(2026, 12, 10)
         end, rows = self.night_rows(day)
         night = coach.sleep_summary(day, rows, {}, {}, end + 10800)
@@ -249,10 +258,11 @@ class Coach(unittest.TestCase):
         # The end of a recording does not count as a wake transition.
         early = coach.sleep_summary(day, rows, {}, {}, end + 1800)
         self.assertEqual(early['source'], 'planned')
-        no_start = coach.sleep_summary(day, rows[30:], {}, {}, end + 10800)
-        self.assertEqual(no_start['source'], 'planned')
+        self.assertIn('not confirmed', early['reason'])
+        # Movement alone finds the same night when the pulse hardly changes.
         flat = [dict(row, hr=60, samples=[(t, 60) for t, _ in row['samples']]) for row in rows]
-        self.assertEqual(coach.sleep_summary(day, flat, {}, {}, end + 10800)['source'], 'planned')
+        night = coach.sleep_summary(day, flat, {}, {}, end + 10800)
+        self.assertEqual((night['start'], night['end']), (end - 27000, end + 1800))
 
     def test_manual_bedtime_overrides_and_cached_stages_are_private(self):
         day = date(2026, 12, 10)
@@ -276,19 +286,19 @@ class Coach(unittest.TestCase):
         end, rows = self.night_rows(day)
         gap = end - 7200
         rows = [row for row in rows if row['t'] != gap]
-        sparse = [dict(row, movementSeconds=40) for row in rows]
+        sparse = [dict(row, movementSeconds=40, phoneMotion=40) for row in rows]
         before = coach.sleep_summary(day, sparse, {}, {}, end + 10800)
-        self.assertEqual(before['source'], 'planned')
+        self.assertNotEqual(before['confidence'], 'moderate')
         self.assertEqual(before['motionCoveragePct'], 0)
         after = coach.sleep_summary(day, rows, {}, {}, end + 10800)
         self.assertEqual(after['source'], 'detected')
         self.assertLess(after['motionCoveragePct'], 100)
         self.assertTrue(all(b <= gap or a >= gap + 300 for a, b, _ in after['stages']))
-        # A long gap splits the candidates. Neither has a waking flank on both sides.
+        # A long gap is never counted, and never bridged.
         broken = [r for r in rows if not end - 19100 < r['t'] < end - 11000]
         night = coach.sleep_summary(day, broken, {}, {}, end + 10800)
-        self.assertEqual(night['source'], 'planned')
-        self.assertIsNone(night['performance'])
+        self.assertEqual((night['start'], night['end']), (end - 11000 + 200, end + 1800))
+        self.assertLess(night['totalAsleep'], 60 * 6)
 
     def test_short_rest_does_not_replace_main_night(self):
         day = date(2026, 12, 10)
@@ -298,15 +308,18 @@ class Coach(unittest.TestCase):
         self.assertEqual(night['source'], 'planned')
         self.assertIsNone(night['performance'])
 
-    def test_split_rest_keeps_planned_window(self):
+    def test_a_wake_up_stays_inside_the_night(self):
         day = date(2026, 12, 10)
         end, rows = self.night_rows(day)
         for r in rows:
             if end - 13500 <= r['t'] < end - 12000:
-                r.update(movement=40, hr=83, samples=[(t, 83) for t, _ in r['samples']])
+                r.update(movement=40, phoneMoving=180, hr=83, samples=[(t, 83) for t, _ in r['samples']])
         night = coach.sleep_summary(day, rows, {}, {}, end + 10800)
-        self.assertEqual(night['source'], 'planned')
-        self.assertIn('Multiple', night['reason'])
+        self.assertEqual((night['start'], night['end']), (end - 27000, end + 1800))
+        self.assertEqual(night['wakes'], [[end - 13500, end - 12000], [end - 9000, end - 8700]])
+        self.assertEqual(night['asleep'], 480 - 30)
+        self.assertGreaterEqual(night['minutes']['Awake'], 25)
+        self.assertTrue(night['complete'])
 
     def test_history_supports_rest_without_raw_waveforms(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -316,10 +329,10 @@ class Coach(unittest.TestCase):
                                             value={'maxHR': 180, 'restGoal': 240}))
                 wake = coach.stamp(date(2026, 3, 29), '07:15')
                 start = wake - 14400
-                quiet = ['{"hr":60,"gx":0,"gy":0,"gz":1}',
-                         '{"hr":60,"gx":0.001,"gy":0,"gz":1}']
-                active = ['{"hr":84,"gx":0,"gy":0,"gz":1}',
-                          '{"hr":84,"gx":0.04,"gy":0,"gz":1}']
+                quiet = ['{"contact_raw":1,"hr":60,"gx":0,"gy":0,"gz":1}',
+                         '{"contact_raw":1,"hr":60,"gx":0.001,"gy":0,"gz":1}']
+                active = ['{"contact_raw":1,"hr":84,"gx":0,"gy":0,"gz":1}',
+                          '{"contact_raw":1,"hr":84,"gx":0.04,"gy":0,"gz":1}']
                 sql = "INSERT INTO packets(t, kind, vals) VALUES (?, 'history', ?)"
                 store.db.executemany(sql, (
                     (start + i, (quiet if 0 <= i < 14400 else active)[i % 2])
@@ -570,7 +583,7 @@ class Coach(unittest.TestCase):
                 def fake_blocks(db, lo, hi):
                     return [r for r in synth_rows if lo <= r['t'] < hi]
 
-                def fake_sleep(day, overnight, entry, pref, now):
+                def fake_sleep(day, overnight, entry, pref, now, marks=()):
                     lo_s = coach.stamp(day, '00:00')
                     hi_s = coach.stamp(day, '08:00')
                     return dict(start=lo_s, end=hi_s, complete=True, asleep=460, goal=480,

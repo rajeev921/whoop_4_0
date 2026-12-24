@@ -122,6 +122,12 @@ def offer(base, source, used, *, autonomous=None):
             _check_url(url)
             results.append([token, expires, url])
         grant = dict(key=base64.b64encode(entry[0]).decode('ascii'), slots=results)
+        try:
+            import phone_drive
+            # None tells the phone to drop an access it no longer has.
+            grant['access'] = phone_drive.access(base)
+        except (OSError, ValueError):
+            pass  # Links from the Mac keep working.
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_drive'").fetchone():
             row = db.execute("SELECT owner,autonomous FROM phone_drive WHERE source=?", (source,)).fetchone()
             if row and re.fullmatch('[a-f0-9]{64}', row[0]):
@@ -297,12 +303,15 @@ def _refill(base, drive, sources, completed, counts, *, limit=REFILL):
                 return
             reserved = {token for token, in cache.execute("SELECT id FROM slots")}
             started = time.monotonic()
+            waited = getattr(drive, 'quota_seconds', 0)
             tokens = [secrets.token_hex(16) for _ in range(needed)]
             if (reserved | completed).intersection(tokens):
                 raise OSError('Pixel upload name already in use')
             slots = drive.pixel_slots([token+'.slp' for token in tokens])
             for token in tokens:
-                if time.monotonic() - started >= REFILL_SECONDS:
+                # Quota waits have their own budget. Bound only the issuing time.
+                waiting = getattr(drive, 'quota_seconds', 0) - waited
+                if time.monotonic() - started - waiting >= REFILL_SECONDS:
                     break
                 source = min(sources, key=lambda s: totals.get(s, 0))
                 expires = int(time.time()) + LIFETIME

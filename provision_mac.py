@@ -36,12 +36,12 @@ RUNTIMES = (
     ('sleep-runtime', '3.12', 'requirements-mac-sleep.txt'),
 )
 APP_FILES = """
-    station.py continuous.py pixel_sync.py pixel_drive.py vault.py vault_service.py
+    station.py continuous.py pixel_sync.py pixel_drive.py phone_drive.py drive_grant.py vault.py vault_service.py
     drive_api.py retention.py live.py monitor.py monitor.html archive.py lab.py
     ble_recorder.py ownership.py history4.py evidence.py sleep_worker.py collector.py
     patterns.py patterns.html insights.js protocol.py logbook.py phone.py pocket.html
     exchange.py dashboard.html PROJECT-GOAL.md coach.py coach.html coach.js staging.py
-    stages.json alarm4.py channels.html NOTICE.md mobile/power_report.py
+    sleepmodel.py stages.json alarm4.py channels.html NOTICE.md mobile/power_report.py
 """.split()
 PHONE_FILES = 'bridge.py discover.py outbound.py pair_page.py setup_phone.py'.split()
 
@@ -304,7 +304,8 @@ def register(*, resume=False, allow_vendor_controls=False):
         pending.unlink()
         print('All matching login services are already loaded. No services changed.')
         return
-    tool(drive_api.RCLONE)
+    if not drive_api.scripted(base/'Vault'):
+        tool(drive_api.RCLONE)
     started = pending.stat().st_mtime if 'local.straplab.phone' in active else None
     rows = check(base, phone_started=started)
     drive = drive_api.Drive(base/'Vault')

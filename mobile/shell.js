@@ -85,14 +85,14 @@ function syncHubEmpty() {
     if (hasContent) return;
     const copy = {
         fitness: ['Waiting for Fitness data', 'Start recording or connect to your Mac to view live heart rate, zones and cardio load.'],
-        sleep: ['Waiting for Sleep summary', 'Overnight quiet rest appears on this phone after recording overnight. Four-stage sleep estimates come from your Mac report.'],
+        sleep: ['Waiting for Sleep summary', 'Sleep appears on this phone after recording overnight. Four-stage sleep estimates come from your Mac report.'],
         vitals: ['Waiting for Vitals summary', 'Overnight HRV, resting heart rate, breathing and personal trends appear once a summary is ready or Mac sync completes.']
     }[hub] || ['Waiting for data', 'Return to Today to view live readings.'];
     let dated = '';
     const lastDay = wellness?.days?.at(-1);
     if (lastDay && valid(wellness?.asOf)) {
         const parts = hub === 'sleep'
-            ? [valid(restTotal(lastDay)) ? 'Quiet rest ' + shortDuration(restTotal(lastDay)) : '',
+            ? [valid(restTotal(lastDay)) ? 'Sleep ' + shortDuration(restTotal(lastDay)) : '',
                valid(lastDay.rhr) ? 'RHR ' + number(lastDay.rhr) + ' bpm' : '']
             : hub === 'vitals'
                 ? [valid(lastDay.hrv) ? 'HRV ' + number(lastDay.hrv) + ' ms' : '',
@@ -825,15 +825,16 @@ function renderSync(snap) {
         '<div class="drive-card phone-drive' + (retry ? ' waiting' : '') + '">' +
         '<b>Pixel to Google Drive</b>' +
         '<small>' + esc(snap.driveStatus || 'Waiting for upload status') + '</small>' +
-        '<small>Uploads by itself, about hourly away from the Mac. No other app needed.</small>' +
-        (count(r?.uploadSlots) ? '<small>' + (r.uploadSlots ?
+        '<small>Uploads by itself, about hourly or sooner. No other app needed.</small>' +
+        (r?.ownLinks ? '<small>Gets its own upload links. Uploads continue with the Mac off.</small>' :
+         count(r?.uploadSlots) ? '<small>' + (r.uploadSlots ?
             number(r.uploadSlots)+' unused upload links on this phone' :
             'No upload links left. The Mac must replenish them. Recording continues locally.')+'</small>' : '') +
         (retry ? '<small><b>' + retryLabel + '</b> · Unverified frames stay local</small>' : '') +
         (count(r?.uploaded) ? '<small>' +
             (r.uploaded ? 'Latest directly uploaded frame · ' + number(r.uploaded) : 'No receipt yet') + '</small>' : '') +
         (receipt ? '<small>Last upload receipt · ' + receipt + '</small>' : '') +
-        '<small>Strap Lab Encrypted Archive / Pixel</small></div>' +
+        '<small>' + (r?.ownLinks ? 'Strap Lab Phone Uploads' : 'Strap Lab Encrypted Archive / Pixel') + '</small></div>' +
         detail('Phone storage', number(snap.dbMiB) + ' MiB') +
         (when(snap.lastMacSync) ? detail('Last Mac sync',when(snap.lastMacSync)) : '') +
         detail('Pending Mac sync', count(snap.unsent) ? number(snap.unsent) + ' unsent' : 'Unknown') +
@@ -901,23 +902,23 @@ function recoveryStatus(day, earlier, night) {
     if (valid(day.recovery)) return {value:number(day.recovery), detail:'out of 100'};
     const missing=[!valid(day.hrv)&&'HRV',!valid(day.resp)&&'breathing',
         !valid(day.rhr)&&'resting pulse'].filter(Boolean);
-    const blocked=day.recoveryReason || (!night?'Looking for an hour of quiet, sustained pulse overnight.':
-        day.provisional?'Rest end unconfirmed.':
-        day.restMin<180?'Recovery needs at least 3 hours of quiet rest.':
+    const blocked=day.recoveryReason || (!night?'Looking for sleep in the pulse and movement readings.':
+        day.provisional?'Waking up is not confirmed yet.':
+        day.restMin<180?'Recovery needs at least 3 hours of main sleep.':
         missing.length?'Missing overnight '+missing.join(' and ')+'.':'');
 
     // The score uses only earlier nights. For progress, the phone also
     // includes this night if eligible and removes the oldest calendar day.
     const next=day.nextBaselineNights;
-    if (Number.isInteger(next) && next>=0 && next<=7) {
+    if (Number.isInteger(next) && next>=0 && next<=21) {
         const progress=Math.min(3,next), ready=progress===3, qualifies=day.eligible===true;
         const expired=valid(earlier) && earlier+Number(qualifies)>next;
         const reason=[
             qualifies ? (ready?'This night completes your baseline.':'This night counts.') : blocked,
-            expired && 'One earlier night falls outside the next seven-day window.',
+            expired && 'One earlier night falls outside the next 21-day window.',
             ready && qualifies ? 'A score can appear after the next qualifying night.' :
                 ready ? 'Your baseline is ready. This night still needs to qualify for a score.' :
-                'Scoring needs three earlier qualifying nights within seven days.'
+                'Scoring needs three earlier qualifying nights within 21 days.'
         ].filter(Boolean).join(' ');
         return {value:ready?'Ready':'Baseline', detail:progress+' of 3 nights', progress, reason};
     }
@@ -926,7 +927,7 @@ function recoveryStatus(day, earlier, night) {
     // the oldest reference will still qualify after the date changes.
     if (valid(earlier) && earlier<3) {
         const reason=day.eligible ? (earlier===2?'This is your third qualifying night. ':'This night qualifies. ')+
-            'Scoring needs three earlier nights in the previous seven days.' :
+            'Scoring needs three earlier nights in the previous 21 days.' :
             blocked || 'This night can count toward your next baseline.';
         return {value:'Baseline', progress:earlier, reason,
             detail:number(earlier)+(valid(day.baselineNights)?' of 3 earlier nights':' of 3 nights')};
@@ -937,20 +938,20 @@ function recoveryStatus(day, earlier, night) {
 function renderBaseline(w, today) {
     const root=el('baselineReview'), label=el('baselineLabel'), list=el('baselineList');
     const day=w?.days.at(-1), count=day?.baselineNights;
-    root.hidden=!day || !Number.isInteger(count) || count<0 || count>7;
+    root.hidden=!day || !Number.isInteger(count) || count<0 || count>21;
     if (root.hidden) return;
     const history=new Map([...(Array.isArray(w.priorDays)?w.priorDays:[]),...w.days]
         .filter(d=>d?.date && d.date<today).map(d=>[d.date,d]));
-    label.textContent='Pixel baseline · '+count+' of 7 earlier nights qualified';
+    label.textContent='Pixel baseline · '+count+' of 21 earlier nights qualified';
     const rows=[];
-    for(let n=1;n<=7;n++){
+    for(let n=1;n<=21;n++){
         const key=new Date(Date.parse(today)-n*86400000).toISOString().slice(0,10);
         const d=history.get(key);
         const date=new Date(key+'T12:00:00Z').toLocaleDateString('en-GB',
             {weekday:'short',day:'numeric',month:'short',timeZone:'UTC'});
         const reason=d?.eligible?'Qualified':d?.recoveryReason ||
             (d?.observedMin?'Insufficient overnight evidence':'No phone summary');
-        const detail=[valid(d?.restMin)?shortDuration(d.restMin)+' quiet rest':'',
+        const detail=[valid(d?.restMin)?shortDuration(d.restMin)+' main sleep':'',
             valid(d?.motionMin)&&valid(d.restMin)?shortDuration(d.motionMin)+' motion coverage':'',
             valid(d?.hrvWindows)?number(d.hrvWindows)+' HRV windows':'',
             valid(d?.respWindows)?number(d.respWindows)+' breathing windows':''].filter(Boolean);
@@ -967,8 +968,8 @@ function renderBaseline(w, today) {
     list.replaceChildren(...rows);
 }
 
-// One wake date, several independent intervals. Credit quiet minutes only,
-// never elapsed time, duplicates, or an interruption already in the main rest.
+// One wake date, several independent sleeps. Credit minutes asleep only,
+// never elapsed time, duplicates, or a wake-up already in the main sleep.
 function restPeriods(day) {
     const periods=[];
     for (const p of [day,...(Array.isArray(day.episodes)?day.episodes:[])]) {
@@ -996,19 +997,19 @@ function renderPixelRest(days, clock) {
         const article=document.createElement('article');
         const title=document.createElement('h3');
         title.textContent=clock.day.format(periods[0].end*1000)+
-            (periods.length>1?' · '+shortDuration(restTotal(day))+' quiet in total':'');
+            (periods.length>1?' · '+shortDuration(restTotal(day))+' asleep in total':'');
         article.append(title);
         for (const p of periods) {
             const row=document.createElement('div'), label=document.createElement('b');
             const times=document.createElement('span'), info=document.createElement('small');
             row.className='rest-row';
-            label.textContent=p===day ? (p.provisional?'Unconfirmed rest':'Main rest') :
-                p.kind==='nap' ? 'Possible nap' : 'Separate rest';
+            label.textContent=p===day ? (p.provisional?'Unconfirmed sleep':'Main sleep') :
+                p.kind==='nap' ? 'Nap' : 'Sleep';
             times.textContent=clock.time.format(p.start*1000)+'–'+clock.time.format(p.end*1000);
-            info.textContent=[shortDuration(p.restMin)+' quiet', p.periods>1?p.periods+' rest periods':'',
+            info.textContent=[shortDuration(p.restMin)+' asleep', p.marked===true?'your times':'',
                 p.provisional ? 'waiting for wake evidence' :
                 p.confidence==='limited' ? 'limited evidence' : '',
-                valid(p.breakMin) && p.breakMin>0 ? shortDuration(p.breakMin)+(p.periods>1?' outside credited rest':' active or unobserved') : ''
+                valid(p.breakMin) && p.breakMin>0 ? shortDuration(p.breakMin)+' awake or unobserved' : ''
             ].filter(Boolean).join(' · ');
             row.append(label,times,info);
             article.append(row);
@@ -1120,7 +1121,7 @@ function refreshOverview() {
     week.hidden=!observed.length;
     week.textContent='Pixel · '+observed.length+(observed.length===1?' recorded day':' recorded days')+' in the last 7'+
         (nights.length?' · '+shortDuration(Math.round(nights.reduce((s,d)=>s+restTotal(d),0)/nights.length))+
-        ' average quiet rest across '+nights.length+' confirmed '+(nights.length===1?'night':'nights'):'');
+        ' average sleep across '+nights.length+' confirmed '+(nights.length===1?'night':'nights'):'');
     const sourced=trends.some(d=>d.macKeys.length);
     el('phoneTrends').hidden=!trends.length;
     el('trendSource').hidden=!sourced && !!w && current;
@@ -1162,19 +1163,19 @@ function refreshOverview() {
     };
     const stats=[
         ['Recovery',recovery.value,recovery.detail,recPct,'#7bf0c9'],
-        [useMac?'Sleep':'Quiet rest',shortDuration(duration),day.provisional?'provisional':
-            extras>0?(night?'day total':'possible nap'):night?'estimated':'awaiting data',sleepPct,'#c9b4ff'],
+        ['Sleep',shortDuration(duration),day.provisional?'provisional':
+            extras>0?(night?'with naps':'nap only'):night?'estimated':'awaiting data',sleepPct,'#c9b4ff'],
         ['Cardio',number(activity.cardio),(useMac && activity!==mac?'Pixel · ':'')+shortDuration(activity.observedMin)+' observed',cardioPct,'#ffd27d']
     ];
     el('nightNumbers').innerHTML=stats.map(([label,value,info,pct,col],i)=>
         '<div><span class="num-top"><span>'+label+'</span>'+miniRing(pct,col)+'</span><b>'+value+'</b><small>'+info+'</small>'+
         (valid(recovery.progress) && !i ? '<span class="baseline" aria-hidden="true">'+
             [1,2,3].map(n=>'<i class="'+(recovery.progress>=n?'filled':'')+'"></i>').join('')+'</span>' : '')+'</div>').join('');
-    const summary=extras>0 ? (night?'Main rest · '+phoneTime(day.start)+'–'+phoneTime(day.end)+' · '+
+    const summary=extras>0 ? (night?'Main sleep · '+phoneTime(day.start)+'–'+phoneTime(day.end)+' · '+
         shortDuration(useMac?day.mainAsleep:day.restMin)+'\n':'')+
-        shortDuration(extras)+(useMac?' additional sleep':' additional quiet rest') :
-        night?(useMac?'Mac sleep window · ':'Pixel quiet rest · ')+phoneTime(day.start)+'–'+phoneTime(day.end):'';
-    el('nightContext').textContent=[summary, !useMac && day?.periods>1 ? day.periods+' measured rest periods' : '', !useMac && day?.macMotionMin>0 ? 'Includes synced Mac movement' : '', recovery.reason].filter(Boolean).join('\n');
+        shortDuration(extras)+' of naps and other sleep' :
+        night?(useMac?'Mac sleep window · ':'Pixel sleep · ')+phoneTime(day.start)+'–'+phoneTime(day.end):'';
+    el('nightContext').textContent=[summary, !useMac && day?.macMotionMin>0 ? 'Includes synced Mac movement' : '', recovery.reason].filter(Boolean).join('\n');
     renderBaseline(w,today);
     renderPixelRest(w?.days || [],clock);
     const pb=el('pixelBrief');
@@ -1202,7 +1203,7 @@ function refreshOverview() {
     el('restCoverage').textContent=[
         valid(native?.dayMotionMin)?'Pixel today · '+shortDuration(native.observedMin)+' pulse · '+
             shortDuration(native.dayMotionMin)+' motion':'',
-        !useMac && valid(native?.restMin)?'Quiet rest · '+
+        !useMac && valid(native?.restMin)?'Main sleep · '+
             (native.motionMin>0?shortDuration(native.motionMin)+' with motion data':'pulse only')+
             (native.macMotionMin>0?' · '+shortDuration(native.macMotionMin)+' from Mac movement':'')+
             (native.historyMotionMin>0?' · '+shortDuration(native.historyMotionMin)+' from strap history':''):''

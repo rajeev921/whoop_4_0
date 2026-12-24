@@ -662,6 +662,11 @@ public final class MainActivity extends Activity implements RecorderService.View
             case WORKOUT_TYPE: changeWorkout(store -> store.workoutType(action.id, action.type)); break;
             case WORKOUT_KEEP: changeWorkout(store -> store.workoutKeep(action.id)); break;
             case WORKOUT_DISMISS: changeWorkout(store -> store.workoutDismiss(action.id)); break;
+            case SLEEP_SAVE: changeStore(store -> store.sleepMarks(action.marks), "Sleep not updated."); break;
+            case SLEEP_AUTO:
+                changeStore(store -> store.sleepAuto(action.marks.get(0).start, action.marks.get(0).end),
+                        "Sleep not updated.");
+                break;
             case WORKOUT_DELETE:
                 confirm("Delete this workout?",
                         "Its saved summary is removed from this phone and cannot be restored.",
@@ -680,14 +685,16 @@ public final class MainActivity extends Activity implements RecorderService.View
         prompt.show();
     }
 
-    private void changeWorkout(Predicate<PixelStore> change) {
+    private void changeWorkout(Predicate<PixelStore> change) { changeStore(change, "Workout not updated."); }
+
+    private void changeStore(Predicate<PixelStore> change, String failure) {
         LOCAL_IO.execute(() -> {
             boolean changed;
             try { changed = change.test(PixelStore.get(this)); }
             catch (RuntimeException unavailable) { changed = false; }
             boolean saved = changed;
             ui.post(() -> {
-                if (!saved && visible) Toast.makeText(this, "Workout not updated.", Toast.LENGTH_SHORT).show();
+                if (!saved && visible) Toast.makeText(this, failure, Toast.LENGTH_SHORT).show();
                 refreshSummary();
                 reloadView();
             });

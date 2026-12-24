@@ -93,6 +93,13 @@ public final class WorkoutCopyTest {
         check(WorkoutCopy.restored(back("Swim", 1000, 1600, "done"), 900, 5000) == null);
         check(WorkoutCopy.restored(back("Run", 1000, 999, "done"), 900, 5000) == null);
         check(WorkoutCopy.restored(back("Run", 1000, 1600, "done"), 900, 1200) == null);
+        // Sleep corrections return as they were, without workout details.
+        s = WorkoutCopy.restored(back("Asleep", 1200, 1800, "mark"), 900, 5000);
+        check(s.start == 1200 && s.end == 1800 && s.state.equals("mark") && s.pauses.isEmpty());
+        check(WorkoutCopy.restored(back("Awake", 1200, 1800, "mark"), 900, 5000) != null);
+        check(WorkoutCopy.restored(back("Run", 1200, 1800, "mark"), 900, 5000) == null);
+        check(WorkoutCopy.restored(back("Asleep", 1200, 1800, "done"), 900, 5000) == null);
+        check(WorkoutCopy.restored(back("Asleep", 1200, 1800, "mark"), 1500, 5000) == null);
     }
 
     public static void main(String[] args) throws JSONException {

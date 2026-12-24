@@ -44,7 +44,7 @@ import java.util.function.UnaryOperator;
  * cursors. No preference write or UI refresh can advance either cursor. */
 final class PixelStore extends SQLiteOpenHelper {
     // Checked against the packaged manifest by the offline builder.
-    private static final int REPORT_BUILD = 45;
+    private static final int REPORT_BUILD = 49;
     private static final long MIB = 1024L * 1024, DAY = 86400;
     private static final String NAME = "pixel-v1.sqlite";
     private static PixelStore instance;
@@ -168,6 +168,7 @@ final class PixelStore extends SQLiteOpenHelper {
     }
     private final SharedPreferences prefs;
     final RecorderStats stats = new RecorderStats(SystemClock.elapsedRealtime());
+    final HistoryHold hold = new HistoryHold();
     final PhoneDrain phoneDrain;
     private final DriveBackup drive;
     private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor();
@@ -221,7 +222,11 @@ final class PixelStore extends SQLiteOpenHelper {
     private ZoneCache zoneCache;
     private TimelineCache timelineCache;
     private final PixelWellness.Waves waves = new PixelWellness.Waves();
+    // Writer thread only. Finished minutes wait for the next coverage write.
+    private final ExerciseModel.Stream movement = new ExerciseModel.Stream();
+    private final List<ExerciseModel.Minute> moved = new ArrayList<>();
     private volatile boolean hasCoverage;
+    private volatile boolean hasMinutes;
     private volatile boolean hasHistoryMotion;
     private volatile boolean deferOpenBlock;
     private boolean blockScheduled; // accessed only on writer
@@ -244,16 +249,20 @@ final class PixelStore extends SQLiteOpenHelper {
         final ZoneId zone;
         final int[] limits;
         final PixelWellness result;
+        final int corrected;
 
-        Nightly(long asOf, ZoneId zone, int[] limits, long cutoff, PixelWellness result) {
+        Nightly(long asOf, ZoneId zone, int[] limits, long cutoff, PixelWellness result, int corrected) {
             this.asOf = asOf;
             this.zone = zone;
             this.limits = limits;
             this.cutoff = cutoff;
             this.result = result;
+            this.corrected = corrected;
         }
     }
     private volatile Nightly nightly;
+    // Counts sleep corrections. Raised on the writer after each one.
+    private volatile int corrected;
     // The live or paused workout. Replaced only on the writer thread.
     private volatile Workouts.Session openWorkout;
     private volatile boolean copyWorkouts;
@@ -401,6 +410,14 @@ final class PixelStore extends SQLiteOpenHelper {
             hasCoverage = true;
         } catch (RuntimeException unavailable) {
             hasCoverage = false;
+        }
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS exercise_minutes(slot INTEGER PRIMARY KEY," +
+                    " t INTEGER, windows INTEGER, kind INTEGER, steps INTEGER, gym INTEGER)");
+            db.execSQL("CREATE INDEX IF NOT EXISTS exercise_times ON exercise_minutes(t)");
+            hasMinutes = true;
+        } catch (RuntimeException unavailable) {
+            hasMinutes = false;
         }
         try {
             db.execSQL("CREATE TABLE IF NOT EXISTS wellness_history(slot INTEGER PRIMARY KEY," +
@@ -926,7 +943,12 @@ final class PixelStore extends SQLiteOpenHelper {
             try {
                 for (Reading frame : group) {
                     if (frame.ms >= cutoff && "data".equals(frame.channel)) {
-                        saveCoverage(waves.accept(frame.ms / 1000, frame.raw));
+                        PixelWellness.Bin block = waves.accept(frame.ms / 1000, frame.raw);
+                        if (hasMinutes && waves.motion(frame.raw)) {
+                            ExerciseModel.Minute m = movement.accept(frame.ms / 1000, waves.clock(), frame.raw);
+                            if (m != null) moved.add(m);
+                        }
+                        saveCoverage(block);
                     }
                 }
                 if (waves.armCheckpoint()) {
@@ -966,20 +988,50 @@ final class PixelStore extends SQLiteOpenHelper {
     }
 
     private void saveCoverage(PixelWellness.Bin b) {
-        if (b == null || b.motion + b.paired == 0) return;
-        // At most 4,320 small rows, no raw bytes. Only this Pixel contributes.
-        long slot = b.t / 300 % (15 * 288);
-        getWritableDatabase().execSQL(
-                "INSERT INTO wellness_motion VALUES(?,?,?,?,?) ON CONFLICT(slot) DO UPDATE SET " +
-                "motion=MIN(300,excluded.motion + CASE WHEN t=excluded.t THEN motion ELSE 0 END)," +
-                "moving=MIN(300,excluded.moving + CASE WHEN t=excluded.t THEN moving ELSE 0 END)," +
-                "paired=MIN(300,excluded.paired + CASE WHEN t=excluded.t THEN paired ELSE 0 END)," +
-                "t=excluded.t WHERE excluded.t>=t",
-                new Object[]{slot, b.t, b.motion, b.moving, b.paired});
+        boolean covered = b != null && b.motion + b.paired > 0;
+        // Finished minutes normally share the block's commit.
+        if (!covered && moved.size() < 5) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransactionNonExclusive();
+        try {
+            // At most 4,320 small rows, no raw bytes. Only this Pixel contributes.
+            if (covered) {
+                long slot = b.t / 300 % (15 * 288);
+                db.execSQL(
+                        "INSERT INTO wellness_motion VALUES(?,?,?,?,?) ON CONFLICT(slot) DO UPDATE SET " +
+                        "motion=MIN(300,excluded.motion + CASE WHEN t=excluded.t THEN motion ELSE 0 END)," +
+                        "moving=MIN(300,excluded.moving + CASE WHEN t=excluded.t THEN moving ELSE 0 END)," +
+                        "paired=MIN(300,excluded.paired + CASE WHEN t=excluded.t THEN paired ELSE 0 END)," +
+                        "t=excluded.t WHERE excluded.t>=t",
+                        new Object[]{slot, b.t, b.motion, b.moving, b.paired});
+            }
+            saveMinutes(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        if (!covered) return;
         stats.count(RecorderStats.Count.COVERAGE_WRITES);
         // A rollover can commit after analysis for the new slot has started.
         // Invalidate wellness independently of pulse/zone/timeline caches.
         wellness.coverageChanged();
+    }
+
+    // At most 15 days of small rows, no raw bytes. A failure loses these
+    // minutes and nothing else.
+    private void saveMinutes(SQLiteDatabase db) {
+        try {
+            for (ExerciseModel.Minute m : moved) {
+                db.execSQL("INSERT INTO exercise_minutes VALUES(?,?,?,?,?,?) ON CONFLICT(slot) DO UPDATE SET " +
+                        "t=excluded.t,windows=excluded.windows,kind=excluded.kind,steps=excluded.steps," +
+                        "gym=excluded.gym WHERE excluded.t>t OR excluded.t=t AND excluded.windows>windows",
+                        new Object[]{m.t / 60 % (15 * 1440), m.t, m.windows, m.kind, m.steps, m.gym});
+            }
+        } catch (RuntimeException unavailable) {
+            hasMinutes = false; // until the next start
+        } finally {
+            moved.clear();
+        }
     }
 
     // Keep the seven-column journal readable, including old rows with a single
@@ -1162,7 +1214,7 @@ final class PixelStore extends SQLiteOpenHelper {
                 used,
                 historyReady && grant != null && canRecordRaw(), reportCounters(db, reports.fields(link)),
                 comparison(reports), powerReport(reports),recoverable,
-                reports.driveAware ? Boolean.FALSE : null,liveProof,
+                reports.driveAware ? drive.independent(db) : null,liveProof,
                 workoutPart(db, reports.workouts));
     }
 
@@ -1214,6 +1266,10 @@ final class PixelStore extends SQLiteOpenHelper {
             try {
                 for (int i = 0; i < sessions.size(); i++) {
                     Workouts.Session s = sessions.get(i);
+                    if (Workouts.MARK.equals(s.state)) {
+                        insert(db, s, null);
+                        continue;
+                    }
                     if (scalar(db, WorkoutCopy.TAKEN, s.end, s.start) > 0) continue;
                     change(db, WorkoutCopy.YIELD, s.end, s.start);
                     insert(db, s, summaries.get(i));
@@ -1226,7 +1282,6 @@ final class PixelStore extends SQLiteOpenHelper {
     }
 
     void backUpNow() { drive.backUpNow(); }
-    long lastMacSync() { return lastMacSync; }
 
     private JSONArray powerReport(PixelSync.Reports<ReverseSession> reports) {
         long now = SystemClock.elapsedRealtime();
@@ -1334,6 +1389,8 @@ final class PixelStore extends SQLiteOpenHelper {
         }
         openPulses.wrote(first, last);
         if (updated == null || grant == null || !updated.sameArchive(grant)) historyReady = false;
+        if (updated == null || grant == null || !updated.sameArchive(grant)
+                || updated.across != grant.across) hold.clear();
         grant = updated;
         boolean advanced = reply.since > cutoff;
         if (advanced) {
@@ -1404,15 +1461,21 @@ final class PixelStore extends SQLiteOpenHelper {
             derived.weights(bins.tailMap(first).values(), limits,
                     (dirty, zones) -> readWeights(db, dirty, zones));
         }
+        int known = corrected;
+        List<SleepModel.Mark> corrections = marks(db, lo);
         PixelWellness result = new PixelWellness(new ArrayList<>(bins.values()), zone, now,
-                b -> respiratory(db, b.t));
-        nightly = new Nightly(now, zone, limits, boundary, result);
+                corrections, b -> respiratory(db, b.t));
+        JSONArray marks = new JSONArray();
+        for (SleepModel.Mark m : corrections) {
+            if (m.end > now - 16 * DAY) marks.put(new JSONArray().put(m.start).put(m.end).put(m.asleep));
+        }
+        nightly = new Nightly(now, zone, limits, boundary, result, known);
         int baselineNights = result.days.get(result.days.size()-1).baselineNights;
         Object stressVal = nullable(result.stress);
         Object stressAtVal = result.stress == null ? JSONObject.NULL : result.stressAt;
         return new JSONObject().put("asOf", now).put("zone", zone.getId()).put("phoneFirst", true)
                 .put("days", daysJson(result.days)).put("priorDays", daysJson(result.priorDays))
-                .put("baselineNights", baselineNights)
+                .put("baselineNights", baselineNights).put("sleepMarks", marks)
                 .put("stress", stressVal).put("stressAt", stressAtVal)
                 .put("stressSource", result.stress == null ? JSONObject.NULL :
                         result.stressHistory ? "history" : "pixel")
@@ -1471,17 +1534,35 @@ final class PixelStore extends SQLiteOpenHelper {
         return bins;
     }
 
+    // The owner's corrections live beside the workouts, so that the Mac and
+    // Drive hold a copy. The order of entry decides between two of them.
+    private static List<SleepModel.Mark> marks(SQLiteDatabase db, long from) {
+        List<SleepModel.Mark> marks = new ArrayList<>();
+        try (Cursor row = db.rawQuery(SLEEP_MARKS, args(from))) {
+            while (row.moveToNext()) {
+                marks.add(new SleepModel.Mark(row.getLong(0), row.getLong(1), Workouts.ASLEEP.equals(row.getString(2))));
+            }
+        }
+        return marks;
+    }
+
     private static JSONArray daysJson(List<PixelWellness.Day> days) throws JSONException {
         JSONArray recent = new JSONArray();
         for (PixelWellness.Day d : days) {
-            JSONArray episodes = episodesJson(d);
+            JSONArray episodes = episodesJson(d.episodes), unsure = episodesJson(d.unsure), wakes = new JSONArray();
+            for (long[] w : d.wakes) wakes.put(new JSONArray().put(w[0]).put(w[1]));
+            JSONArray steps = new JSONArray();
+            for (long[] s : d.recoverySteps) steps.put(new JSONArray().put(s[0]).put(s[1]).put(s[2]));
             JSONArray inputs = new JSONArray();
             if (d.recoveryInputs != null) for (double value : d.recoveryInputs) inputs.put(value);
             recent.put(new JSONObject().put("date", d.date.toString())
                     .put("periods",d.periods).put("recoveryInputs",inputs)
+                    .put("recoverySteps", steps)
                     .put("start", d.restMin == null ? JSONObject.NULL : d.start)
                     .put("end", d.restMin == null ? JSONObject.NULL : d.end)
                     .put("episodes", episodes).put("breakMin", d.breakMin)
+                    .put("unsure", unsure).put("wakes", wakes).put("awakeMin", d.awakeMin)
+                    .put("totalMin", nullable(d.totalMin)).put("marked", d.marked)
                     .put("confidence", d.confidence == null ? JSONObject.NULL : d.confidence)
                     .put("restMin", nullable(d.restMin)).put("provisional", d.provisional)
                     .put("motionMin", d.motionMin).put("rawMin", nullable(d.rawMin))
@@ -1498,11 +1579,11 @@ final class PixelStore extends SQLiteOpenHelper {
         return recent;
     }
 
-    private static JSONArray episodesJson(PixelWellness.Day day) throws JSONException {
+    private static JSONArray episodesJson(List<PixelWellness.Episode> sleeps) throws JSONException {
         JSONArray episodes = new JSONArray();
-        for (PixelWellness.Episode e : day.episodes) {
+        for (PixelWellness.Episode e : sleeps) {
             episodes.put(new JSONObject().put("kind", e.kind).put("start", e.start)
-                    .put("end", e.end).put("restMin", e.restMin));
+                    .put("end", e.end).put("restMin", e.restMin).put("marked", e.marked));
         }
         return episodes;
     }
@@ -1912,6 +1993,7 @@ final class PixelStore extends SQLiteOpenHelper {
             out.put("driveStatus", drive.status().trim());
             out.put("syncMessage", syncMessage.trim());
             out.put("historyStatus", historyMessage);
+            out.put("historyStopped", hold.stopped());
             out.put("warning", (warning + lost).trim());
             JSONObject assessment = wellness(now);
             if (assessment != null) out.put("wellness", assessment);
@@ -1933,7 +2015,7 @@ final class PixelStore extends SQLiteOpenHelper {
     private static final String OPEN_WORKOUT = "SELECT id,type,start,end,state,pauses,sets,summary " +
             "FROM workouts WHERE state IN ('live','paused') ORDER BY id DESC LIMIT 1";
     private static final String WORKOUT_ROW = "SELECT id,type,start,end,state,pauses,sets,summary " +
-            "FROM workouts WHERE id=? AND state<>'dismissed'";
+            "FROM workouts WHERE id=? AND state NOT IN ('dismissed','mark')";
     private static final String LIST_WORKOUTS = "SELECT id,type,start,end,state,pauses,sets,summary " +
             "FROM workouts WHERE start>=? AND state IN ('done','suggested') ORDER BY start DESC,id DESC";
     private static final String INSERT_WORKOUT = "INSERT INTO workouts" +
@@ -1943,7 +2025,9 @@ final class PixelStore extends SQLiteOpenHelper {
     // The start guards against a reused id, the state against a later delete.
     private static final String SAVE_SUMMARY = "UPDATE workouts " +
             "SET summary=? WHERE id=? AND start=? AND state<>'dismissed'";
-    private static final String CHANGE_TYPE = "UPDATE workouts SET type=? WHERE id=? AND state<>'dismissed'";
+    // Naming the type of a suggestion also keeps it.
+    private static final String CHANGE_TYPE = "UPDATE workouts SET type=?," +
+            "state=CASE state WHEN 'suggested' THEN 'done' ELSE state END WHERE id=? AND state<>'dismissed'";
     private static final String KEEP_WORKOUT = "UPDATE workouts " +
             "SET state='done' WHERE id=? AND state='suggested'";
     private static final String DISMISS_WORKOUT = "UPDATE workouts " +
@@ -1952,11 +2036,19 @@ final class PixelStore extends SQLiteOpenHelper {
     private static final String DELETE_WORKOUT = "UPDATE workouts " +
             "SET state='dismissed',end=coalesce(end,max(start,?)),sets='[]',summary=NULL " +
             "WHERE id=? AND state<>'dismissed'";
+    private static final String SLEEP_MARKS = "SELECT start,end,type FROM workouts " +
+            "WHERE state='mark' AND end>? ORDER BY id";
+    // A correction replaces earlier ones that it covers completely.
+    private static final String REPLACE_MARKS = "DELETE FROM workouts " +
+            "WHERE state='mark' AND start>=? AND end<=?";
+    private static final String CLEAR_MARKS = "DELETE FROM workouts " +
+            "WHERE state='mark' AND start<? AND end>?";
     private static final String DISCARD_WORKOUT = "DELETE FROM workouts WHERE id=?";
     // rawQuery binds text. Compare columns directly so integer affinity applies.
-    private static final String COVERED = "SELECT start,end FROM workouts WHERE end IS NULL OR end>?";
+    private static final String COVERED = "SELECT start,end FROM workouts " +
+            "WHERE state<>'mark' AND (end IS NULL OR end>?)";
     private static final String OVERLAPS = "SELECT count(*) " +
-            "FROM workouts WHERE start<? AND (end IS NULL OR end>?)";
+            "FROM workouts WHERE start<? AND (end IS NULL OR end>?) AND state<>'mark'";
     private static final String PULSES = "SELECT sec,bpm FROM samples WHERE sec>=? AND sec<=? " +
             "AND bpm BETWEEN 30 AND 240 ORDER BY sec";
     private static final String LAST_PULSE = "SELECT coalesce(max(sec),-1) FROM samples " +
@@ -2191,6 +2283,40 @@ final class PixelStore extends SQLiteOpenHelper {
         }, false);
     }
 
+    /** Saves the owner's sleep times together, or none of them. */
+    boolean sleepMarks(List<SleepModel.Mark> marks) {
+        long now = System.currentTimeMillis() / 1000;
+        if (!SleepModel.valid(marks, Math.max((cutoff + 999) / 1000, now - 30 * DAY), now)) return false;
+        return changeSleep(db -> {
+            for (SleepModel.Mark m : marks) {
+                change(db, REPLACE_MARKS, m.start, m.end);
+                insert(db, new Workouts.Session(0, m.asleep ? Workouts.ASLEEP : Workouts.AWAKE, m.start,
+                        m.end, Workouts.MARK, new ArrayList<>(), new ArrayList<>()), null);
+            }
+        });
+    }
+
+    /** Back to the app's own times for one stretch. */
+    boolean sleepAuto(long from, long to) {
+        return from < to && changeSleep(db -> change(db, CLEAR_MARKS, to, from));
+    }
+
+    private interface SleepChange { void run(SQLiteDatabase db) throws JSONException; }
+
+    private boolean changeSleep(SleepChange step) {
+        return onWriter(() -> {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransactionNonExclusive();
+            try {
+                step.run(db);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+            wellness.coverageChanged();
+            corrected++;
+            return true;
+        }, false);
+    }
+
     /** One view of stored data for the page, or null when it can be retried. */
     String view(String name) {
         if (name == null) return null;
@@ -2215,7 +2341,7 @@ final class PixelStore extends SQLiteOpenHelper {
     private Nightly nightly(long now, ZoneId zone) {
         wellness(now);
         Nightly last = nightly;
-        return last != null && last.zone.equals(zone) && last.limits == thresholds
+        return last != null && last.corrected == corrected && last.zone.equals(zone) && last.limits == thresholds
                 && last.cutoff == cutoff && Instant.ofEpochSecond(last.asOf).atZone(zone).toLocalDate()
                 .equals(Instant.ofEpochSecond(now).atZone(zone).toLocalDate()) ? last : null;
     }
@@ -2319,13 +2445,20 @@ final class PixelStore extends SQLiteOpenHelper {
         days.addAll(analysed.result.days);
         for (PixelWellness.Day day : days) {
             if (!day.date.equals(date)) continue;
-            out.put("episodes", episodesJson(day));
-            if (day.restMin == null) continue;
+            out.put("episodes", episodesJson(day.episodes));
+            long from = day.restMin == null ? Long.MAX_VALUE : day.start, to = day.restMin == null ? 0 : day.end;
+            for (List<PixelWellness.Episode> sleeps : Arrays.asList(day.episodes, day.unsure)) {
+                for (PixelWellness.Episode e : sleeps) {
+                    from = Math.min(from, e.start);
+                    to = Math.max(to, e.end);
+                }
+            }
+            if (to == 0) continue;
             Map<Long, double[]> vitals = new TreeMap<>();
             for (double[] v : day.vitals) vitals.put((long)v[0], new double[]{v[1], v[2]});
-            long lo = Math.max((day.start - 1800) / 300 * 300, (cutoff + 999) / 1000);
-            out.put("start", day.start).put("end", day.end).put("bins", DayViews.night(day.start, day.end,
-                    now, loadBins(db, lo, day.end + 1800, cutoff), vitals));
+            long lo = Math.max((from - 1800) / 300 * 300, (cutoff + 999) / 1000);
+            if (day.restMin != null) out.put("start", day.start).put("end", day.end);
+            out.put("bins", DayViews.night(from, to, now, loadBins(db, lo, to + 1800, cutoff), vitals));
         }
         return out;
     }
@@ -2344,8 +2477,9 @@ final class PixelStore extends SQLiteOpenHelper {
             return Workouts.current(kept, s);
         }
         long held = s.open() ? 0 : scalar(db, HELD, from, to);
-        JSONObject result = Workouts.latest(Workouts.detail(s, pulses(db, s.start, to), now, limits),
-                kept);
+        JSONObject fresh = Workouts.detail(s, pulses(db, s.start, to), now, limits);
+        if (!s.open()) fresh.put("motion", Workouts.json(Workouts.motion(s, minutes(db, s.start / 60 * 60, s.end))));
+        JSONObject result = Workouts.latest(fresh, kept);
         if (!s.open()) {
             String text = result.put("held", held).toString();
             if (!text.equals(saved)) {
@@ -2381,6 +2515,19 @@ final class PixelStore extends SQLiteOpenHelper {
         return new JSONObject().put("items", items);
     }
 
+    private List<ExerciseModel.Minute> minutes(SQLiteDatabase db, long from, long to) {
+        List<ExerciseModel.Minute> result = new ArrayList<>();
+        if (!hasMinutes) return result;
+        try (Cursor row = db.rawQuery("SELECT t,windows,kind,steps,gym FROM exercise_minutes " +
+                "WHERE t>=? AND t<? ORDER BY t", args(from, to))) {
+            while (row.moveToNext()) {
+                result.add(new ExerciseModel.Minute(row.getLong(0), row.getInt(1), row.getInt(2),
+                        row.getInt(3), row.getInt(4)));
+            }
+        }
+        return result;
+    }
+
     // At most once per completed five-minute boundary, and only with rests
     // analysed in that same slot. Reads here, then inserts on the writer.
     private void findWorkouts(SQLiteDatabase db, long now) throws JSONException {
@@ -2414,10 +2561,12 @@ final class PixelStore extends SQLiteOpenHelper {
                     p[0] == 0 ? null : (double)p[1] / p[0], p[0], p[2],
                     b == null || b.motion < 60 ? null : b.activeFraction()));
         }
-        for (WorkoutFinder.Found found : WorkoutFinder.find(windows, resting, excluded, limits, hi)) {
+        for (WorkoutFinder.Found found : WorkoutFinder.find(minutes(db, lo, hi), windows, resting,
+                excluded, limits, hi)) {
             Workouts.Session s = new Workouts.Session(0, found.type, found.start, found.end,
                     Workouts.SUGGESTED, new ArrayList<>(), new ArrayList<>());
             Workouts.Pulses pulses = pulses(db, s.start, s.end + Workouts.DROP_TAIL);
+            JSONObject wrist = Workouts.motion(s, minutes(db, s.start / 60 * 60, s.end));
             if (!onWriter(() -> {
                 SQLiteDatabase out = getWritableDatabase();
                 // A workout may have been saved since the covered spans were read.
@@ -2425,7 +2574,8 @@ final class PixelStore extends SQLiteOpenHelper {
                     long id = insert(out, s, null);
                     Workouts.Session stored = new Workouts.Session(id, s.type, s.start, s.end, s.state,
                             s.pauses, s.sets);
-                    change(out, SAVE_SUMMARY, Workouts.detail(stored, pulses, now, limits).toString(), id, s.start);
+                    change(out, SAVE_SUMMARY, Workouts.detail(stored, pulses, now, limits)
+                            .put("motion", Workouts.json(wrist)).toString(), id, s.start);
                 }
                 return true;
             }, false)) return;

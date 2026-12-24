@@ -84,6 +84,31 @@ class WorkoutCopyStatements(unittest.TestCase):
         self.assertEqual(db.execute(sql('YIELD'), (450, 350)).rowcount, 1)
         self.assertEqual(db.execute("SELECT state FROM workouts ORDER BY id").fetchall(), [('done',), ('live',)])
 
+    def test_sleep_corrections_replace_each_other_and_stay_out_of_workouts(self):
+        db = self.store()
+        install(db)
+        run = add(db, 'Run', 100, 200, 'done')
+        first = add(db, 'Asleep', 1200, 1800, 'mark')
+        other = add(db, 'Awake', 3000, 3300, 'mark')
+        listed = [row[0] for row in db.execute(statement('LIST_WORKOUTS', STORE), ('0',))]
+        self.assertEqual(listed, [run])
+        self.assertIsNone(db.execute(statement('WORKOUT_ROW', STORE), (str(first),)).fetchone())
+        self.assertEqual(db.execute(statement('OVERLAPS', STORE), ('9000', '1000')).fetchone(), (0,))
+        self.assertEqual(db.execute(statement('COVERED', STORE), ('0',)).fetchall(), [(100, 200)])
+        # A saved workout may cover the same time as a correction.
+        self.assertEqual(db.execute(sql('TAKEN'), (1800, 1200)).fetchone(), (0,))
+        held = max(r[0] for r in pending(db, 0))
+        # A wider correction takes the place of the one inside it.
+        db.execute(statement('REPLACE_MARKS', STORE), (900, 2100))
+        wider = add(db, 'Awake', 900, 2100, 'mark')
+        marks = statement('SLEEP_MARKS', STORE)
+        self.assertEqual(db.execute(marks, ('0',)).fetchall(), [(3000, 3300, 'Awake'), (900, 2100, 'Awake')])
+        self.assertEqual(db.execute(marks, ('2100',)).fetchall(), [(3000, 3300, 'Awake')])
+        # The Mac hears of both the removal and the new one.
+        self.assertEqual([r[1:] for r in pending(db, held)], [(first, None), (wider, 'Awake')])
+        db.execute(statement('CLEAR_MARKS', STORE), (3000, 900))
+        self.assertEqual([r[0] for r in db.execute('SELECT id FROM workouts ORDER BY id')], [run, other])
+
 
 if __name__ == '__main__':
     unittest.main()

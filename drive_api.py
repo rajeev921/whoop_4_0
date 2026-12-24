@@ -1,6 +1,7 @@
 """Private, append-only Drive transport for Strap Lab's encrypted archives.
 
-Use the Mac's configured Drive identity. Never persist credentials, follow
+Use the Mac's configured Drive identity, or access lent by the owner's script.
+The saved folder binding decides which. Never persist credentials, follow
 redirects, modify existing objects, or log bearer tokens or upload URLs.
 """
 import configparser
@@ -8,6 +9,7 @@ from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 import hashlib
 import http.client
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -22,8 +24,15 @@ _LOCAL_RCLONE = Path.home() / 'Library' / 'Application Support' / 'Strap Lab' / 
 RCLONE = str(_LOCAL_RCLONE) if _LOCAL_RCLONE.is_file() else '/opt/homebrew/bin/rclone'
 HOST = 'www.googleapis.com'
 ROOT_NAME = 'Strap Lab Encrypted Archive'
-# Created by Android under drive.file. It cannot traverse the Mac's private tree.
-PHONE_ROOT = 'Strap Lab Pixel Backups'
+# Everything in this tree was made with the script's access, which sees nothing
+# else. The two names must differ, or rclone would find an ambiguous archive.
+SCRIPT_ROOT = 'Strap Lab Archive'
+INSTALLERS = 'Strap Lab Installers'
+# Files are never deleted, so the newest mark tells whether a tree is in use.
+MARK = re.compile(r'(left|used)-([0-9]{6})[.]slm')
+# Folders outside the Mac's private tree that only hold files from the phone.
+# The owner's upload script makes the first. The second is from the retired helpers.
+PHONE_ROOTS = ('Strap Lab Phone Uploads', 'Strap Lab Pixel Backups')
 FOLDER = 'application/vnd.google-apps.folder'
 BINARY = 'application/octet-stream'
 FIELDS = ('id,name,parents,mimeType,ownedByMe,shared,trashed,webViewLink,'
@@ -91,6 +100,50 @@ def _token():
         raise DriveError('Drive grant unavailable') from None
 
 
+def scripted(root, login=None):
+    """Does this binding use the script? A new Mac without one does once it has a key."""
+    try:
+        saved = json.loads((Path(root)/'drive-folders.json').read_bytes())
+        return saved.get('Root', {}).get('name') == SCRIPT_ROOT
+    except FileNotFoundError:
+        return os.path.lexists(Path(login or root)/'drive-grant.key')
+    except (ValueError, AttributeError):
+        raise DriveError('Invalid private Drive binding') from None
+
+
+def marks(entries):
+    """Sorted (number, 'left' or 'used') of an archive's Mac folder."""
+    return sorted((int(m[2]), m[1]) for item in entries if (m := MARK.fullmatch(item['name'])))
+
+
+def in_use(entries, name):
+    """Only the original archive is in use without a mark."""
+    found = marks(entries)
+    return found[-1][1] == 'used' if found else name != SCRIPT_ROOT
+
+
+def _lent(base, script):
+    """Returns a token and how many seconds it may be used."""
+    import drive_grant
+    for wait in (5, 20, 0):
+        try:
+            token, left = drive_grant.borrow(base, script)
+        except drive_grant.phone_drive.Refused as refused:
+            if refused.reason == 'busy' and wait:
+                time.sleep(wait)
+                continue
+            raise DriveError(str(refused)) from None
+        except (OSError, ValueError):
+            raise DriveError('The script lent no access') from None
+        if left <= 120:
+            # Google may repeat a token until it ends.
+            if wait:
+                time.sleep(left + 5)
+                continue
+            raise DriveError('The lent access is about to end')
+        return token, min(900, left - 60)
+
+
 def _json(raw):
     try:
         data = json.loads(raw)
@@ -135,9 +188,9 @@ def _session(url):
 
 
 @contextmanager
-def background_session(root, *, scheduled=True):
+def background_session(root, *, scheduled=True, login=None):
     """Share a transport for consecutive GETs on a single vault worker."""
-    drive = Drive(root)
+    drive = Drive(root, login=login) if login else Drive(root)
     drive._reuse_reads = True
     # One budget for the entire job, including phone reconciliation and cleanup.
     drive._quota_left = 360 if scheduled else None
@@ -153,8 +206,13 @@ def background_session(root, *, scheduled=True):
 class Drive:
     """One local vault, bound to three private Drive folders by ID."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, login=None):
         self.root = Path(root)
+        # The installation's Vault holds the script's keys. A binding under
+        # test or recovery lives elsewhere.
+        self.login = Path(login or root)
+        self.script = None
+        self._life = 900
         self.path = self.root / 'drive-folders.json'
         self._bearer = None
         self._started = 0
@@ -171,11 +229,16 @@ class Drive:
 
     def finish_checks(self):
         """Only speculative grant creation remains in this scheduled job."""
-        self._quota_left = 0
+        self._quota_left = min(60, self._quota_left or 0)
+
+    def _quota_limit(self):
+        """Waits for one operation. The job budget ends a scheduled one first."""
+        return 6 if self._quota_left is None else 24
 
     def _quota_wait(self, attempt, after, *, exhausted=False):
-        # A burst of near-immediate retries also spends the project's quota.
-        delay = max(after, min(120, 60 * 2**attempt)) + 15 * random.random()
+        # The client's per-minute quota is shared. Refusals usually clear within
+        # seconds, so long sleeps only spend the job's budget.
+        delay = max(after + random.random(), min(20, 5 * 2**attempt) * (1 + random.random() / 2))
         if self._quota_left is not None:
             if exhausted or delay > self._quota_left:
                 self._paused = True
@@ -200,10 +263,15 @@ class Drive:
             body = json.dumps(body).encode()
             headers['Content-Type'] = 'application/json'
         refreshed = False
-        for attempt in range(6):
+        failures = refusals = 0
+        limit = self._quota_limit()
+        while True:
             if auth:
-                if not self._bearer or time.monotonic() - self._started > 900:
-                    self._bearer = _token()
+                if not self._bearer or time.monotonic() - self._started > self._life:
+                    if scripted(self.root, self.login):
+                        self._bearer, self._life = _lent(self.login.parent, self.script)
+                    else:
+                        self._bearer, self._life = _token(), 900
                     self._started = time.monotonic()
                 headers['Authorization'] = 'Bearer ' + self._bearer
             # Never risk an ambiguous write on a stale pooled socket.
@@ -225,8 +293,9 @@ class Drive:
             except (OSError, http.client.HTTPException):
                 # Retry a lost read from byte zero. An interrupted write may
                 # already have succeeded, so never replay it on socket errors.
-                if method == 'GET' and attempt < 2:
-                    time.sleep(2**attempt + random.random())
+                if method == 'GET' and failures < 2:
+                    time.sleep(2**failures + random.random())
+                    failures += 1
                     continue
                 raise DriveError('Drive connection interrupted') from None
             except ValueError:
@@ -246,16 +315,17 @@ class Drive:
                 after = _retry_seconds(retry_after)
                 if method == 'PUT' and path.startswith(UPLOAD + '?'):
                     raise _UploadLimited(after)
-                self._quota_wait(attempt, after, exhausted=attempt >= 5)
+                self._quota_wait(refusals, after, exhausted=refusals >= limit)
+                refusals += 1
                 continue
-            if attempt < 5 and 500 <= status <= 599:
-                delay = max(2**attempt, _retry_seconds(retry_after))
+            if failures < 5 and 500 <= status <= 599:
+                delay = max(2**failures, _retry_seconds(retry_after))
                 if delay > 120:
                     raise DriveError('Drive service temporarily unavailable')
                 time.sleep(delay + random.random())
+                failures += 1
                 continue
             raise DriveError(f'Drive request failed (HTTP {status})')
-        raise DriveError('Drive retry budget exhausted')
 
     def _read(self, path, **params):
         return _json(self._request('GET', path + '?' + urlencode(params))[0])
@@ -321,10 +391,48 @@ class Drive:
             raise DriveError('No verified Drive folder link')
         return item
 
+    def _script_home(self, create):
+        """My Drive itself is hidden from the script's access. Its ID is the
+        parent of the archive folder."""
+        def find():
+            reply = self._read(FILES, q=f"'root' in parents and name='{SCRIPT_ROOT}' and trashed=false",
+                               spaces='drive', corpora='user', fields='incompleteSearch,files(id,parents)')
+            if reply.get('incompleteSearch') or not isinstance(reply.get('files'), list):
+                raise DriveError('Incomplete Drive listing')
+            return reply['files']
+        found = find()
+        if not found and create:
+            # A saved ID keeps a repeated request or run from making two, even
+            # while Google does not list the first one yet.
+            saved = self.root/'archive-folder-id'
+            if not saved.is_file():
+                ids = self._read(FILES + '/generateIds', count=1, space='drive')['ids']
+                with tempfile.NamedTemporaryFile(mode='w', dir=self.root, delete=False) as out:
+                    out.write(_safe_id(ids[0]))
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(out.name, saved)
+            unique = _safe_id(saved.read_text())
+            try:
+                self._request('POST', FILES + '?fields=id',
+                              dict(id=unique, name=SCRIPT_ROOT, mimeType=FOLDER, parents=['root']))
+            except DriveError as failure:
+                if 'HTTP 409' not in str(failure):
+                    raise
+            found = [self._read(FILES + '/' + unique, fields='id,parents')]
+        if len(found) != 1:
+            raise DriveError('Ambiguous Drive names' if found else 'Private Drive folder missing')
+        parents = found[0].get('parents') or [None]
+        return _safe_id(parents[0])
+
     def _resolve(self, create):
-        parent = _safe_id(self._read(FILES + '/root', fields='id').get('id'))
+        if scripted(self.root, self.login):
+            parent = self._script_home(create)
+            root = self._folder(parent, SCRIPT_ROOT, False)
+        else:
+            parent = _safe_id(self._read(FILES + '/root', fields='id').get('id'))
+            root = self._folder(parent, ROOT_NAME, create)
         self._my_drive = parent
-        root = self._folder(parent, ROOT_NAME, create)
         return {'Root': root, **{k: self._folder(root['id'], k, create)
                                  for k in ('Mac', 'Pixel')}}
 
@@ -372,6 +480,29 @@ class Drive:
         self._folders = current
         return current
 
+    def installers(self, create=False):
+        """The private folder with the phone app's installers."""
+        if self._folders is None:
+            self.check()
+        parent = (self._folders['Root']['id'] if scripted(self.root, self.login)
+                  else self._my_drive)
+        return self._folder(parent, INSTALLERS, create)
+
+    def in_use(self):
+        """Does the backup use this archive, or the other one?"""
+        own = self.files('Mac')
+        name = self._folders['Root']['name']
+        if not in_use(own, name) or name == SCRIPT_ROOT:
+            return in_use(own, name)
+        # The original gets no mark if the switch came after its access ended.
+        # Whoever reaches it later can see the other archive too.
+        for root in self._list(self._my_drive, SCRIPT_ROOT):
+            for mac in self._list(root['id'], 'Mac'):
+                other, mine = marks(self._list(mac['id'])), marks(own)
+                if other and other[-1][1] == 'used' and other[-1][0] > (mine[-1][0] if mine else 0):
+                    return False
+        return True
+
     def _parent(self, folder):
         if folder not in ('Mac', 'Pixel'):
             raise DriveError('Invalid archive folder')
@@ -387,6 +518,29 @@ class Drive:
         identifier = _safe_id(owner.get('permissionId') if isinstance(owner, dict) else None)
         return hashlib.sha256(b'straplab-owner-v1:' + identifier.encode('ascii')).hexdigest()
 
+    def _phone_roots(self):
+        """Every such folder, wherever it is. A new script starts its own."""
+        names = ' or '.join(f"name='{name}'" for name in PHONE_ROOTS)
+        reply = self._read(FILES, q=f"mimeType='{FOLDER}' and trashed=false and 'me' in owners and ({names})",
+                           spaces='drive', corpora='user', pageSize=100,
+                           fields=f'nextPageToken,incompleteSearch,files({FIELDS})')
+        roots = reply.get('files')
+        if reply.get('incompleteSearch') or reply.get('nextPageToken') or not isinstance(roots, list):
+            raise DriveError('Incomplete Drive listing')
+        for root in roots:
+            self._phone_folder(root)
+        return roots
+
+    def _phone_folder(self, item):
+        parents = item.get('parents') if isinstance(item, dict) else None
+        self._validate(item, parents[0] if parents else None)
+        if item.get('mimeType') != FOLDER or item.get('name') not in PHONE_ROOTS:
+            raise DriveError('Expected a phone upload folder')
+
+    def check_phone_folder(self, identifier):
+        """The upload script must work in this same Drive account."""
+        self._phone_folder(self._read(FILES + '/' + _safe_id(identifier), fields=FIELDS))
+
     def files(self, folder):
         parent = self._parent(folder)
         self._listed.pop(parent, None)
@@ -397,13 +551,10 @@ class Drive:
             # A single combined inventory is also consumed by disaster recovery.
             # Never resolve a duplicate name to whichever folder was listed last.
             self._native.clear()
-            roots = self._list(self._my_drive, PHONE_ROOT)
-            if roots:
-                root = roots[0]
-                if len(roots) != 1 or root.get('mimeType') != FOLDER:
-                    raise DriveError('Ambiguous independent backup folder')
+            for root in self._phone_roots():
                 extra = self._list(root['id'])
-                if any(obj['name'] in self._listed[parent] for obj in extra):
+                if any(obj['name'] in self._listed[parent] or obj['name'] in self._native
+                       for obj in extra):
                     raise DriveError('Duplicate phone archive name')
                 self._listed[root['id']] = {}
                 for obj in extra:
@@ -449,7 +600,8 @@ class Drive:
         parent = self._parent(folder)
         # Recheck the immutable name after a rejected session. Never replay a
         # write on an ambiguous transport failure. A later inventory resolves it.
-        for attempt in range(4):
+        limit = self._quota_limit()
+        for attempt in count():
             existing = self._list(parent, _safe_name(name))
             if existing:
                 self._verify(existing[0], name, data)
@@ -460,9 +612,7 @@ class Drive:
                                        headers={'Content-Type': BINARY})[0]
                 break
             except _UploadLimited as exc:
-                self._quota_wait(attempt, exc.after, exhausted=attempt == 3)
-        else:
-            raise DriveRateLimit('Drive upload retries exhausted')
+                self._quota_wait(attempt, exc.after, exhausted=attempt >= limit)
         item = _json(result)
         self._validate(item, parent)
         self._verify(item, name, data)

@@ -16,7 +16,7 @@ const PARTS = {
     quality:['Signal quality','sensor','quality'], battery:['Phone battery','sensor','battery'],
     storage:['Storage and backup','sensor','storage'], about:['Theme and privacy','sensor','about']
 };
-const ui = {stack:['today'], range:14, metric:'hrv', night:'bpm', date:null, open:{}, theme:'auto', reps:0};
+const ui = {stack:['today'], range:14, metric:'hrv', night:'bpm', date:null, open:{}, theme:'auto', reps:0, draft:null, saved:null, answered:{}};
 const views = {};
 let native = null, storage = null, wave = {motion:0, optical:0}, reps = null;
 
@@ -129,7 +129,7 @@ const plot = o => chart([o.label, o.P, o.x, o.y, o.extra, o.h], w => {
     let s = o.under ? o.under(x, y, B) : '';
     for (const v of o.yt || []) s += '<line x1="0" x2="' + x.end + '" y1="' + f(y(v)) + '" y2="' + f(y(v)) + '" stroke="var(--line)"/><text x="' + w +
         '" y="' + f(y(v) + 4) + '" text-anchor="end">' + (o.fmt ? o.fmt(v) : v) + '</text>';
-    for (const [t, label, anchor] of o.xt || []) s += '<text x="' + f(x(t)) + '" y="' + (h - 4) + '" text-anchor="' + (anchor || 'middle') + '">' + label + '</text>';
+    for (const [t, label, anchor] of o.xt || []) s += '<text x="' + f(!anchor && x(t) < 18 ? 0 : x(t)) + '" y="' + (h - 4) + '" text-anchor="' + (anchor || (x(t) < 18 ? 'start' : 'middle')) + '">' + label + '</text>';
     s += stroke(o.P, o.c)(x, y) + (o.over ? o.over(x, y, B) : '');
     s += lonely(o.P).map(p => '<circle cx="' + f(x(p[0])) + '" cy="' + f(y(p[1])) + '" r="2.5" fill="var(--' + o.c + ')"/>').join('');
     const last = o.P.filter(p => valid(p[1])).pop();
@@ -179,11 +179,11 @@ const zones = (z, all = false) => {
 
 /* ---------- days ---------- */
 const METRICS = {
-    recovery:{n:'Recovery', u:'/ 100', c:'recovery', d:0, about:'Compares last night with your own previous seven nights: HRV, resting pulse, breathing and quiet rest. It needs three qualifying nights.'},
-    hrv:{n:'HRV', u:'ms', c:'hrv', d:0, about:'Variation between beats while you rest, as filtered RMSSD, from the five-minute windows of your main rest with at least 60 good beat pairs.'},
-    rhr:{n:'Resting pulse', u:'bpm', c:'rhr', d:1, about:'Your settled overnight pulse during the main rest.'},
+    recovery:{n:'Recovery', u:'/ 100', c:'recovery', d:0, about:'Compares last night’s HRV, resting pulse and breathing, and all your sleep that day, with your own previous 21 nights. Naps add to the sleep part. Exercise lowers it for the rest of the day, as an estimate. It needs three qualifying nights.'},
+    hrv:{n:'HRV', u:'ms', c:'hrv', d:0, about:'Variation between beats while you rest, as filtered RMSSD, from the five-minute windows of your main sleep with at least 60 good beat pairs.'},
+    rhr:{n:'Resting pulse', u:'bpm', c:'rhr', d:1, about:'Your settled overnight pulse during the main sleep.'},
     resp:{n:'Breathing', u:'/ min', c:'resp', d:1, about:'Estimated from the rhythm in your beat intervals during rest. The strap does not measure breath directly.'},
-    rest:{n:'Quiet rest', u:'', c:'rest', d:0, about:'Lower pulse with quieter movement over completed five-minute windows. Lying awake and still can count as rest.'},
+    rest:{n:'Sleep', u:'', c:'rest', d:0, about:'Night and naps together, estimated from movement and pulse in five-minute steps. Lying awake and very still can look like sleep. Correct the times on the Sleep screen when they are wrong.'},
     cardio:{n:'Cardio load', u:'/ 100', c:'cardio', d:0, bar:1, about:'Time in each pulse zone, with higher zones counting more. Strength work is under-counted, because pulse rises less.'}
 };
 const NIGHTLY = ['recovery','hrv','rhr','resp'];
@@ -224,14 +224,15 @@ const usual = k => {
     const prior = good(days().slice(-31, -1).map(d => d[k]));
     return prior.length >= 7 ? [quantile(prior, .2), quantile(prior, .8)] : null;
 };
-const week = k => { const a = good(days().slice(-8, -1).map(d => d[k])); return a.length >= 3 ? middle(a) : null; };
+// The same three weeks that recovery compares with.
+const typical = k => { const a = good(days().slice(-22, -1).map(d => d[k])); return a.length >= 3 ? middle(a) : null; };
 const verdict = k => {
     const v = latest(k), band = usual(k);
     if (!valid(v)) return k === 'cardio' ? 'No reading today' : 'No reading last night';
     return !band ? 'Range needs 7 days' : v < band[0] ? 'Below your range' : v > band[1] ? 'Above your range' : 'In your range';
 };
 const change = k => {
-    const v = latest(k), base = week(k);
+    const v = latest(k), base = typical(k);
     return valid(v) && valid(base) ? sign(v - base, k === 'rest' ? 0 : METRICS[k].d) + (k === 'rest' ? ' min' : '') : '';
 };
 const spark = (k, n = 14, cls = 'sp') => {
@@ -268,6 +269,104 @@ function drivers() {
     if (overview?.useMac || !valid(mine()?.recovery) || !Array.isArray(x) || x.length !== 8 || !x.every(valid)) return [];
     return [['hrv', 14 / 3 * x[0], x[4]], ['rhr', -14 / 3 * x[1], x[5]], ['resp', -14 / 3 * x[2], x[6]], ['rest', 5 * x[3], x[7]]].map(([k, points, delta]) => ({k, points, delta}));
 }
+/* ---------- sleep ---------- */
+const sleepDay = date => [...(wellness?.days || []), ...(wellness?.priorDays || [])].find(d => d.date === date);
+function sleepsOf(d) {
+    return d ? restPeriods(d).map(p => {
+        const main = p === d, hour = +hm(p.start).slice(0, 2);
+        return {start:p.start, end:p.end, min:p.restMin, main, marked:p.marked === true, open:main && d.provisional === true,
+            name:main ? hour >= 6 && hour < 18 ? 'Main sleep' : 'Night' : p.kind === 'nap' ? 'Nap' : 'Sleep',
+            wakes:main && Array.isArray(d.wakes) ? d.wakes.filter(w => Array.isArray(w) && w.every(valid) && w[1] > w[0]) : []};
+    }) : [];
+}
+const sleepDates = () => days().slice(-14).filter(d => (valid(d.from) && valid(d.to)) || sleepsOf(sleepDay(d.date)).length).map(d => d.date);
+const napCount = n => n + (n === 1 ? ' nap' : ' naps');
+// Minutes from midnight. The evening before counts down to zero.
+const clockMinutes = t => { const x = (t - midnight(t)) / 60; return x > 1080 ? x - 1440 : x; };
+const clockText = m => { m = ((Math.round(m / 5) * 5 % 1440) + 1440) % 1440; return String(m / 60 | 0).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); };
+function usualTime(key, date) {
+    const others = days().slice(-22).filter(d => d.date !== date && valid(d[key])).map(d => clockMinutes(d[key]));
+    return others.length < 5 ? '' : 'usually ' + clockText(middle(others));
+}
+const signature = d => JSON.stringify([d?.start, d?.end, d?.restMin, d?.episodes]);
+const updating = date => !!ui.saved && ui.saved.date === date && recent(ui.saved.t, 45) && ui.saved.sig === signature(sleepDay(date));
+// A short still spell that might have been a nap. The owner decides.
+function napAsk(date) {
+    const u = native && (sleepDay(date)?.unsure || []).find(p => valid(p?.start) && valid(p.end) && p.end > p.start && !recent(ui.answered[p.start], 60));
+    if (!u) return '';
+    const link = (kind, label, cls) => act('sleep/save/' + kind + u.start + '-' + u.end, label, cls, ' data-answer="' + u.start + '"');
+    return card('<h2>Did you nap at ' + hm(u.start) + '?</h2><p style="margin:3px 0 0"><small>You were still from ' + hm(u.start) + ' to ' + hm(u.end) + '. It is not counted yet.</small></p><div class="pair">' +
+        link('s', 'Yes, count it', 'btn') + link('w', 'No', 'btn q') + '</div>');
+}
+const key = (colour, label, o = 1) => '<span class="key"><i style="background:var(--' + colour + ');opacity:' + o + '"></i>' + label + '</span>';
+const plain = (ic, a, b, c, d, colour) => '<div class="row"><span class="ico"' + (colour ? ' style="color:var(--' + colour + ')"' : '') + '>' + icon(ic) + '</span><span><b>' + a + '</b><small>' + b + '</small></span><span class="r"><b>' + c + '</b><small>' + d + '</small></span></div>';
+
+/* A draft of the owner's corrections. a and b are the times shown before,
+   c and d the ones chosen now. */
+function draft(date) {
+    const d = sleepDay(date), sig = signature(d), D = ui.draft?.date === date ? ui.draft : null;
+    if (D?.sig === sig) return D;
+    const list = sleepsOf(d).map(p => ({...p, a:p.start, b:p.end, c:p.start, d:p.end}));
+    if (!D || !corrections().length)
+        return ui.draft = {date, sig, open:-1, from:midnight(d?.end || d?.episodes?.[0]?.end || secs()), list};
+    // New readings arrived while editing. Keep what the owner chose and take
+    // the app's new times for everything else.
+    const open = D.list[D.open];
+    D.list = D.list.filter(p => {
+        if (p.added) return true;
+        const i = list.findIndex(q => q.start < p.b && p.a < q.end);
+        if (i < 0) {
+            // Nothing of it is left in the app, so the whole time is the owner's.
+            p.added = !p.gone && (p.c !== p.a || p.d !== p.b);
+            return p.gone || p.added;
+        }
+        const [q] = list.splice(i, 1);
+        Object.assign(p, q, {c:p.c === p.a ? q.a : p.c, d:p.d === p.b ? q.b : p.d});
+        return true;
+    });
+    const own = D.list.filter(p => !p.gone && (p.added || p.c !== p.a || p.d !== p.b));
+    D.list.push(...list.filter(q => !own.some(p => p.c < q.d && q.c < p.d)));
+    D.open = D.list.indexOf(open);
+    D.sig = sig;
+    return D;
+}
+// All awake spans come first, because the last of two corrections wins and a
+// sleep may now cover the old place of another.
+function corrections() {
+    const awake = [], asleep = [], put = (kind, a, b) => { if (b > a) (kind === 'w' ? awake : asleep).push(kind + a + '-' + b); };
+    for (const p of ui.draft?.list || []) {
+        if (p.added) { if (!p.gone) put('s', p.c, p.d); continue; }
+        if (p.gone) { put('w', p.a, p.b); continue; }
+        if (p.c === p.a && p.d === p.b) continue;
+        if (!p.main || p.d <= p.a || p.c >= p.b) { put('w', p.a, p.b); put('s', p.c, p.d); continue; }
+        put('w', p.a, p.c); put('w', p.d, p.b);
+        // Fix the new end itself, so that the sleep starts or stops exactly there.
+        if (p.c !== p.a) put('s', p.c, Math.max(p.a, p.c + 300));
+        if (p.d !== p.b) put('s', Math.min(p.b, p.d - 300), p.d);
+    }
+    return [...awake, ...asleep];
+}
+const fits = (q, list) => q.d - q.c >= 600 && q.d - q.c <= 50400 && q.d <= secs() && q.d >= ui.draft.from && q.d < ui.draft.from + 90000 &&
+    !list.some(p => p !== q && !p.gone && p.c < q.d && q.c < p.d);
+function moveTime(i, side, by) {
+    const list = ui.draft.list, p = list[i], step = Math.sign(by) * 300;
+    for (let n = 0; n < Math.abs(by) / 300; n++) { p[side] += step; if (!fits(p, list)) { p[side] -= step; break; } }
+}
+function addNap() {
+    const D = ui.draft, now = Math.floor(secs() / 300) * 300, hint = (sleepDay(D.date)?.unsure || [])[0];
+    const tries = [...(hint ? [[hint.start, hint.end]] : []), ...Array.from({length:48}, (_, i) => { const c = Math.min(D.from + 50400, now - 1800) + (i >> 1) * (i & 1 ? 1800 : -1800); return [c, c + 1800]; })];
+    for (const [c, d] of tries) {
+        const p = {name:'Nap', added:true, a:c, b:d, c, d, min:0};
+        if (fits(p, D.list)) { D.list.push(p); D.open = D.list.length - 1; return; }
+    }
+}
+// The day whose sleep a saved correction touches, else the day it ended.
+function markDay(m) {
+    const near = [...(wellness?.days || []), ...(wellness?.priorDays || [])].find(d => sleepsOf(d).some(p => m[0] <= p.end && m[1] >= p.start));
+    return near?.date || zoned().date.format(m[1] * 1000);
+}
+const marksOn = date => (Array.isArray(wellness?.sleepMarks) ? wellness.sleepMarks : []).filter(m => valid(m?.[0]) && valid(m[1]) && markDay(m) === date);
+
 const fresh = (name, seconds) => views[name] && recent(views[name].asOf, seconds) ? views[name] : null;
 const daily = () => fresh('day', 86400);
 const workouts = () => (views.workouts?.items || []).filter(s => s.state === 'done');
@@ -278,8 +377,13 @@ function rests() {
     const all = [...(overview?.w?.priorDays || []), ...(overview?.w?.days || [])];
     return all.flatMap(d => restPeriods(d).map(p => ({...p, main:p === d})));
 }
+// The phone retries a failed batch within a minute, so its status line alone is
+// no alarm. It names a cause here only once history has stayed stopped.
+const historyHeld = () => directEnabled && ({check:'Saved readings keep failing their check. They stay on the strap and the phone keeps trying.',
+    position:'The phone cannot find its place in the strap\'s history. Open the app on your home Wi-Fi so your Mac can help it continue.',
+    mac:'The software on your Mac is too old to continue. Update it. The readings stay on the strap.'})[storage?.historyStopped] || '';
 function alerts() {
-    const out = [], hold = storage?.historyStatus || '';
+    const out = [], held = historyHeld();
     const add = (title, text, link) => out.push(card('<div><b>' + title + '</b><small>' + text + '</small></div>' + (link || ''), 'alert'));
     if (native && !directEnabled && !macLive()) {
         const last = lastReading();
@@ -287,19 +391,44 @@ function alerts() {
         add('Recording is off', (last ? 'Last pulse saved ' + (recent(last.t, 86400) ? hm(last.t) : dayName(last.t)) + '. ' : '') +
             (/paused|unavailable|Bluetooth/i.test(reason) ? esc(reason) + '. ' : '') + 'Nothing new is saved on this phone.', act('record', 'Record'));
     }
-    if (/unverified|verification failed|update the Mac/i.test(hold)) add('Strap history stopped', esc(hold.replace(/^History · /, '')), '<button class="btn" data-go="storage">Details</button>');
+    if (held) add('Strap history stopped', held, '<button class="btn" data-go="storage">Details</button>');
     if (directEnabled && charge && recent(charge.ms / 1000, 180) && charge.value <= 25)
         add('Strap charge is low', 'Motion, optical and history capture start above 25%. Pulse can continue.');
     if (localData?.warning) add('Phone storage', esc(localData.warning), '<button class="btn" data-go="storage">Details</button>');
     return out;
 }
 const workoutRow = s => '<button class="row" data-go="session:' + s.id + '"><span class="ico">' + icon(s.type) + '</span><span><b>' + esc(s.type) + '</b><small>' +
-    hm(s.start) + ' to ' + hm(s.end) + (valid(s.avg) ? ', ' + Math.round(s.avg) + ' avg' : '') + '</small></span><span class="r"><b>' + minutes(s.activeSec) + '</b>' + trace(s.trace) + '</span></button>';
+    hm(s.start) + ' to ' + hm(s.end) + (valid(s.avg) ? ', ' + Math.round(s.avg) + ' avg' : '') + (valid(pace(s.motion)) ? ', ' + pace(s.motion) + ' steps/min' : '') + '</small></span><span class="r"><b>' + minutes(s.activeSec) + '</b>' + trace(s.trace) + '</span></button>';
+const KINDS = {r:['run','cardio'], w:['walk','resp'], d:['ride','pulse'], g:['strength-like','rest'], m:['machine-like','stress'], s:['still','dim'], o:['other movement','dim']};
+const pace = m => m?.runPace && m.run >= m.walk ? m.runPace : m?.walkPace;
+// Movement recorded for at least half of it. Otherwise no kind is claimed.
+const sure = s => !!s.motion && s.motion.known >= (s.end - s.start) / 120;
+// Why the phone asks. It never claims more than the wrist showed.
+function reason(s) {
+    const m = s.motion, long = Math.round((s.end - s.start) / 60), steps = m ? m.walk + m.run : 0;
+    if (!sure(s)) return 'Raised pulse. Detailed movement is missing, so the type is unknown.';
+    return s.type === 'Run' ? 'Running steps for ' + m.run + ' of ' + long + ' minutes.' : s.type === 'Walk' ? 'Steps for ' + steps + ' of ' + long + ' minutes.' :
+        s.type === 'Ride' ? 'Vibration like a road, no steps, raised pulse.' : s.type === 'Strength' ? 'Repeated arm movement and raised pulse.' : 'Raised pulse, ' + (steps ? 'steps for only ' + steps + ' of ' + long + ' minutes.' : 'no steps.');
+}
 function ask() {
-    const s = suggested()[0];
-    return !s || !native ? '' : card('<div class="row" style="padding:0;min-height:0"><span class="ico">' + icon(s.type) + '</span><span><b>Was this ' + (s.type === 'Walk' ? 'a walk' : 'exercise') + '?</b><small>' +
-        dayName(s.start) + ', ' + hm(s.start) + ' to ' + hm(s.end) + ', from pulse and movement</small></span></div><div class="pair">' +
-        act('workout/' + s.id + '/keep', 'Yes, keep it', 'btn') + act('workout/' + s.id + '/dismiss', 'Not exercise', 'btn q') + '</div>');
+    const s = suggested()[0], one = s && sure(s) ? {Run:'a run', Walk:'a walk', Ride:'a ride', Strength:'strength training'}[s.type] : null;
+    return !s || !native ? '' : card('<div class="row" style="padding:0;min-height:0"><span class="ico">' + icon(s.type) + '</span><span><b>' + (one ? 'Looks like ' + one : 'What was this?') + '</b><small>' +
+        dayName(s.start) + ', ' + hm(s.start) + ' to ' + hm(s.end) + '. ' + reason(s) + '</small></span></div>' + (one ? '<div class="pair">' + act('workout/' + s.id + '/keep', 'Yes, ' + one, 'btn') +
+        act('workout/' + s.id + '/dismiss', 'Not exercise', 'btn q') + '</div>' : '') + '<div class="types" style="margin-top:12px;grid-template-columns:repeat(' + (one ? 4 : 5) + ',1fr)">' +
+        TYPES.filter(t => !one || t !== s.type).map(t => act('workout/' + s.id + '/type/' + t, icon(t) + t, '')).join('') + '</div>' + (one ? '' : act('workout/' + s.id + '/dismiss', 'Not exercise', 'btn q wide')));
+}
+/* Exercise since waking lowers the morning score for the rest of the day. A
+   workout as heavy as the usual whole day takes 5 points, all of them at most
+   15. The next night's pulse and HRV then show the real effect. */
+const heavy = load => -Math.log(1 - Math.min(load, 99.9) / 100);
+function strain(score) {
+    const night = sleepsOf(mine()).find(p => p.main), usualDay = middle(good(days().slice(-8, -1).map(d => d.cardio))), known = good(days().slice(-8, -1).map(d => d.cardio)).length;
+    if (!valid(score) || known < 3 || !(usualDay > 0)) return [];
+    let spent = 0;
+    return workouts().filter(s => valid(s.load) && s.start >= Math.max(midnight(), night?.end || 0)).sort((a, b) => a.start - b.start).map(s => {
+        spent = Math.min(15, spent + 5 * heavy(s.load) / heavy(usualDay));
+        return {s, spent, score:Math.max(0, Math.round(score - spent))};
+    });
 }
 
 /* ---------- charts over a day ---------- */
@@ -312,7 +441,7 @@ function pulseDay(h = 138) {
     const lo = Math.min(...A), hi = Math.max(...A);
     return plot({h, label:'Pulse over 24 hours', x, y:[Math.min(45, lo - 4), Math.max(110, hi + 6)], P, c:'pulse', extra:[rest.length, sport.length], yt:[60, 100, 140, 180].filter(t => t < Math.max(110, hi + 6)), xt:ticks(...x, 6),
         under:(...a) => shade.map(s => s(...a)).join(''),
-        say:i => [valid(P[i][1]) ? Math.round(P[i][1]) + ' bpm' : 'No reading', hm(P[i][0]) + (rest.some(p => P[i][0] >= p.start && P[i][0] < p.end) ? ', resting' : '') +
+        say:i => [valid(P[i][1]) ? Math.round(P[i][1]) + ' bpm' : 'No reading', hm(P[i][0]) + (rest.some(p => P[i][0] >= p.start && P[i][0] < p.end) ? ', asleep' : '') +
             (sport.find(p => P[i][0] + 300 > p.start && P[i][0] < p.end) ? ', ' + sport.find(p => P[i][0] + 300 > p.start && P[i][0] < p.end).type.toLowerCase() : '')]});
 }
 function loadDay() {
@@ -347,29 +476,29 @@ today() {
     if (openWorkout()) out.push('<button class="card" data-go="live"><span class="head"><h2>' + esc(openWorkout().type) + ' in progress</h2><small>' + (openWorkout().state === 'paused' ? 'paused' : 'open') + '</small></span><span class="big mid">' + live('time') + '</span></button>');
     if (!o?.day && !localData?.lastPulse && !data) return [...out, card('<h2>Record on this phone</h2><p style="margin:5px 0 12px"><small>Choose Standard or Allow controls, then confirm only your own strap. You can record away from a Mac.</small></p>' + act('record', 'Record', 'btn wide')), card(more('report', 'Full report, every reading'), 'list'), footer];
     if (o?.day) {
+        const night = o.duration, load = o.activity?.cardio, naps = o.useMac ? 0 : sleepsOf(mine()).filter(p => !p.main).length, steps = o.useMac ? [] : mine()?.recoverySteps || [], worked = strain(score), now = worked.length ? worked.at(-1).score : score;
         const text = valid(score) ? '<b>Recovery</b>' + (prior.length >= 3 ? 'Higher than ' + under + ' of your last ' + prior.length + ' days.' : 'Out of 100.') +
-            (best.length ? '<small>' + (best[0].points > .5 ? METRICS[best[0].k].n + ' helped most. ' : '') + (best[3].points < -.5 ? 'Your ' + name(best[3].k) + ' held it back.' : '') + '</small>' : '') :
+            (best.length ? '<small>' + (best[0].points > .5 ? METRICS[best[0].k].n + ' helped most. ' : '') + (best[3].points < -.5 ? 'Your ' + name(best[3].k) + ' held it back.' : '') + '</small>' : '') + (worked.length && now < score ? '<small>' + score + ' before exercise, ' + now + ' after.</small>' : steps.length > 1 ? '<small>Updated ' + hm(steps.at(-1)[0]) + ', after your nap.</small>' : '') :
             '<b>' + (valid(r.progress) ? 'Recovery starts soon' : 'Recovery pending') + '</b>' + esc(r.detail) + (r.reason ? '<small>' + esc(r.reason) + '</small>' : '');
-        const night = o.duration, load = o.activity?.cardio;
-        out.push('<button class="card hero" data-go="metric:recovery"><span class="score"><span class="g">' + ring(valid(score) ? score : valid(r.progress) ? r.progress * 100 / 3 : 0, 'pulse') +
-            '<b class="' + (valid(score) ? '' : 'sub') + '">' + (valid(score) ? score : valid(r.progress) ? r.progress + ' of 3' : '—') + '</b></span><span class="p">' + text + '</span></span><span class="three sep">' +
-            fact(o.useMac ? 'Mac sleep' : 'Quiet rest', valid(night) ? span(night) : '—', valid(night) ? Math.round(night / goal() * 100) + '% of ' + span(goal()) : 'no rest yet') +
+        out.push('<button class="card hero" data-go="metric:recovery"><span class="score"><span class="g">' + ring(valid(score) ? now : valid(r.progress) ? r.progress * 100 / 3 : 0, 'pulse') +
+            '<b class="' + (valid(score) ? '' : 'sub') + '">' + (valid(score) ? now : valid(r.progress) ? r.progress + ' of 3' : '—') + '</b></span><span class="p">' + text + '</span></span><span class="three sep">' +
+            fact(o.useMac ? 'Mac sleep' : 'Sleep', valid(night) ? span(night) : '—', !valid(night) ? 'none found yet' : naps ? 'with ' + napCount(naps) : Math.round(night / goal() * 100) + '% of ' + span(goal())) +
             fact('Cardio load', valid(load) ? number(load) : '—', valid(usualNow) ? 'usual by now ' + Math.round(usualNow) : 'of 100') +
             fact('Active', valid(active) ? Math.round(active) + ' min' : '—', done.length ? done.length + (done.length === 1 ? ' workout' : ' workouts') : 'zone 1 and up') + '</span></button>');
     }
     if (v?.bins) {
         const A = good(v.bins.map(b => b[1])), from = v.asOf - 86400;
-        const events = [...done.map(s => [s.start, workoutRow(s)]), ...rests().filter(p => p.end > Math.max(from, midnight() - 6 * 3600)).map(p => [p.end, '<button class="row" data-tab="sleep"><span class="ico">' +
-            icon(p.main ? 'sleep' : 'nap') + '</span><span><b>' + (p.main ? (p.provisional ? 'Resting, end not confirmed' : 'Main rest ended') : p.kind === 'nap' ? 'Possible nap' : 'Separate rest') + '</b><small>' + hm(p.start) + ' to ' + hm(p.end) +
-            '</small></span><span class="r"><b>' + span(p.restMin) + '</b><small>quiet rest</small></span></button>'])].sort((a, b) => b[0] - a[0]);
-        out.push(card(head('Your day', A.length ? 'five-minute averages ' + Math.round(Math.min(...A)) + ' to ' + Math.round(Math.max(...A)) : '') + read('Pulse, 24 hours', 'violet = rest, amber = exercise') + pulseDay() +
+        const events = [...done.map(s => [s.start, workoutRow(s)]), ...(o?.w?.days || []).slice(-2).flatMap(sleepsOf).filter(p => p.end > Math.max(from, midnight() - 6 * 3600)).map(p => [p.end, '<button class="row" data-tab="sleep"><span class="ico" style="color:var(--rest)">' +
+            icon(p.main ? 'sleep' : 'nap') + '</span><span><b>' + p.name + (p.open ? ', end not confirmed' : '') + '</b><small>' + hm(p.start) + ' to ' + hm(p.end) +
+            '</small></span><span class="r"><b>' + span(p.min) + '</b><small>asleep</small></span></button>'])].sort((a, b) => b[0] - a[0]);
+        out.push(card(head('Your day', A.length ? 'five-minute averages ' + Math.round(Math.min(...A)) + ' to ' + Math.round(Math.max(...A)) : '') + read('Pulse, 24 hours', 'violet = sleep, amber = exercise') + pulseDay() +
             (events.length ? '<div style="margin-top:8px">' + events.map(e => e[1]).join('') + '</div>' : '')));
     }
     out.push('<button class="card" data-go="pulse"><span class="head"><h2>' + live('pulseTitle') + '</h2><small>' + live('pulseState') + '</small></span><span style="display:flex;align-items:flex-end;gap:8px"><b class="big">' + live('bpm') +
         '</b><span class="unit">' + live('zone') + '</span></span><span class="three sep">' + fact('HRV, 5 min', live('hrv'), live('hrvNote')) + fact('Average, 5 min', live('mean'), live('meanNote')) + fact('Last beat gap', live('rr'), live('rrNote')) + '</span></button>');
-    out.push(ask());
+    out.push(ask(), napAsk(today()));
     if (o?.day) out.push('<div class="lab"><h2>Last night against your usual</h2><small>' + (usual('hrv') ? 'shaded = your range' : '') + '</small></div>', '<div class="grid">' + ['hrv','rhr','resp','rest'].map(k => {
-        const d = D.find(x => x.k === k), note = [change(k), d ? (Math.abs(d.points) < .5 ? 'no real change' : d.points > 0 ? 'raised recovery' : 'lowered recovery') : change(k) ? 'against 7 nights' : verdict(k)].filter(Boolean).join(', ');
+        const d = D.find(x => x.k === k), by = d ? sign(d.delta, k === 'rest' ? 0 : METRICS[k].d) + (k === 'rest' ? ' min' : '') : change(k), note = [by, d ? (Math.abs(d.points) < .5 ? 'no real change' : d.points > 0 ? 'raised recovery' : 'lowered recovery') : by ? 'against your usual' : verdict(k)].filter(Boolean).join(', ');
         return '<button class="card tile" data-go="metric:' + k + '"><span class="t">' + METRICS[k].n + '</span><b class="v">' + show(k, latest(k)) + (valid(latest(k)) ? unit(k) : '') + '</b>' + spark(k) + '<em>' + note + '</em></button>';
     }).join('') + '</div>');
     if (v?.bins && loadDay()) out.push('<button class="card" data-go="metric:cardio"><span class="head"><h2>Load through the day</h2><small>of 100</small></span>' + loadDay() + '</button>');
@@ -390,6 +519,9 @@ exercise() {
         xt:L.map((d, i) => [i, i === L.length - 1 ? 'Today' : weekday(d.date)]), say:i => [valid(sums[i]) ? sums[i] + ' min' : 'No reading', weekday(L[i].date) + ' ' + short(L[i].date)], label:'Active minutes per day'}) +
         '<div class="three sep">' + fact('Workouts', recentOnes.length) + fact('Longest', recentOnes.length ? minutes(Math.max(...recentOnes.map(s => s.activeSec))) : '—') +
         fact('Highest', good(recentOnes.map(s => s.max)).length ? Math.max(...good(recentOnes.map(s => s.max))) + ' bpm' : '—') + '</div>'));
+    const byType = TYPES.map((t, i) => [t, recentOnes.filter(s => s.type === t).reduce((a, s) => a + s.activeSec, 0), ['cardio','resp','pulse','rest','stress'][i]]).filter(x => x[1]);
+    if (byType.length > 1) out.push(card(head('By type', 'last 7 days') + '<div class="stack" style="height:14px" role="img" aria-label="Exercise time by type">' + byType.map(x => '<i style="flex:' + x[1] + ';background:var(--' + x[2] + ')"></i>').join('') + '</div><div class="keys">' +
+        byType.map(x => '<span><i style="display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;background:var(--' + x[2] + ')"></i>' + x[0] + ' <b>' + minutes(x[1]) + '</b></span>').join('') + '</div>'));
     if (list.length) {
         let day = '';
         out.push('<div class="lab"><h2>Workouts</h2><small>tap for details</small></div>', card(list.slice(0, ui.open.all ? 200 : 8).map(s => {
@@ -397,7 +529,7 @@ exercise() {
             day = label;
             return h + workoutRow(s);
         }).join('') + (list.length > 8 && !ui.open.all ? '<button class="srow go" data-all><b>Show all ' + list.length + '</b>' + icon('go') + '</button>' : ''), 'list'));
-    } else if (views.workouts) out.push(card('<h2>No workouts yet</h2><p><small>Start one above. Longer active periods are also suggested here for you to confirm.</small></p>'));
+    } else if (views.workouts) out.push(card('<h2>No workouts yet</h2><p><small>Start one above. Walks, runs and rides it recognises appear here for you to confirm.</small></p>'));
     const z = localData?.zones;
     if (Array.isArray(z) && z.length === 6 && z.every(valid) && z.some(n => n)) out.push(card(head('Time in each zone', 'today') + zones(z) + kv('Below zone 1', span(z[0] / 60))));
     if (L.length > 1 && total) {
@@ -444,6 +576,14 @@ session(id) {
         out.push(card(read('Pulse during the ' + (s.type === 'Other' ? 'workout' : s.type === 'Strength' ? 'session' : esc(s.type.toLowerCase())), 'bands = zones') + plot({h:172, label:'Pulse during the workout', x, y:[Math.min(lo - 4, 92), top], P, c:'pulse', end:false, yt:limits().filter(t => t < top), under:zoneBands,
             xt:[0, 1, 2, 3].map(j => [x[0] + j * (x[1] - x[0]) / 3, hm(x[0] + j * (x[1] - x[0]) / 3), j ? j > 2 ? 'end' : 'middle' : 'start']), say:i => [valid(P[i][1]) ? Math.round(P[i][1]) + ' bpm, ' + (zoneOf(P[i][1]) ? 'zone ' + zoneOf(P[i][1]) : 'below zone 1') : 'No reading', hm(P[i][0])]})));
     }
+    const m = s.motion, runs = [];
+    if (m?.kinds) {
+        for (const c of m.kinds) if (runs.at(-1)?.[0] === c) runs.at(-1)[1]++; else runs.push([c, 1]);
+        const seen = [...new Set(m.kinds)].filter(c => KINDS[c]), moved = [m.run && fact('Running', m.run + ' min', valid(m.runPace) ? m.runPace + ' steps/min' : ''), m.walk && fact('Walking', m.walk + ' min', valid(m.walkPace) ? m.walkPace + ' steps/min' : ''), m.steps && fact('Steps', m.steps.toLocaleString(), 'estimated')].filter(Boolean);
+        out.push(card(head('Movement by minute', m.known + ' of ' + m.kinds.length + ' recorded') + '<div class="stack" style="height:16px;gap:1px" role="img" aria-label="Movement by minute">' + runs.map(([c, n]) => '<i title="' + (KINDS[c]?.[0] || 'not recorded') + ', ' + n + ' min" style="flex:' + n + ';min-width:0;background:var(--' + (KINDS[c]?.[1] || 'track') + ')' + (c === 's' ? ';opacity:.4' : '') + '"></i>').join('') +
+            '</div><div class="ends" style="margin-top:5px"><small>' + hm(s.start) + '</small><small>' + hm(s.end) + '</small></div><div class="keys">' + seen.map(c => '<span><i style="display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;background:var(--' + KINDS[c][1] + ')' + (c === 's' ? ';opacity:.4' : '') + '"></i>' + KINDS[c][0] + '</span>').join('') + '</div>' +
+            (moved.length ? '<div class="three sep">' + moved.join('') + '</div>' : '')));
+    }
     if (z.some(n => n)) out.push(card('<h2 style="margin-bottom:6px">Time in each zone</h2>' + zones(z, true)));
     const d = s.drop;
     if (d && valid(d.at0)) {
@@ -459,64 +599,93 @@ session(id) {
     }
     if (s.five?.length) out.push(card('<h2 style="margin-bottom:4px">Every 5 minutes</h2><table><tr><th>Minutes</th><th>Average</th><th>Highest</th></tr>' + s.five.map(r => '<tr><td>' + Math.round(r[0] / 60) + ' to ' + Math.round(r[1] / 60) + '</td><td>' +
         (valid(r[2]) ? Math.round(r[2]) : '—') + '</td><td>' + (valid(r[3]) ? r[3] : '—') + '</td></tr>').join('') + '</table>'));
-    if (native) out.push(card('<h2 style="margin-bottom:10px">Type</h2><div class="types">' + TYPES.map(t => act('workout/' + s.id + '/type/' + t, icon(t) + t, '', t === s.type ? ' aria-current="true"' : '')).join('') + '</div>' + kv('Pulse recorded', full + '% of the workout') + act('workout/' + s.id + '/delete', 'Delete workout', 'btn q wide warn')));
+    // The same shares as WorkoutFinder.
+    const long = (s.end - s.start) / 60, looks = !sure(s) ? null : m.run >= 3 && m.run >= .3 * long && m.walk + m.run >= .6 * long ? 'Run' : m.walk + m.run >= .6 * long ? 'Walk' : m.ride >= .6 * long ? 'Ride' : null;
+    if (native) out.push(card('<h2 style="margin-bottom:10px">Type</h2>' + (looks && looks !== s.type ? '<p style="margin-bottom:10px"><small>Your movement looks more like a ' + looks.toLowerCase() + '.</small></p>' : '') + '<div class="types">' + TYPES.map(t => act('workout/' + s.id + '/type/' + t, icon(t) + t, '', t === s.type ? ' aria-current="true"' : '')).join('') + '</div>' + kv('Pulse recorded', full + '% of the workout') + act('workout/' + s.id + '/delete', 'Delete workout', 'btn q wide warn')));
     out.push(footer);
     return out;
 },
 sleep() {
-    const L = days().slice(-14), nights = L.filter(d => valid(d.from) && valid(d.to)), dates = nights.map(d => d.date), date = dates.includes(ui.date) ? ui.date : dates.at(-1), row = L.find(d => d.date === date), isToday = date === today();
+    const L = days().slice(-14), nights = L.filter(d => valid(d.from) && valid(d.to)), dates = sleepDates(), date = dates.includes(ui.date) ? ui.date : dates.at(-1), row = L.find(d => d.date === date), isToday = date === today();
     const out = [bar('Sleep', date ? dateText(date, {weekday:'long', day:'numeric', month:'long'}) : '', dates.length > 1 ? '<button class="nav" data-night="-1" aria-label="Earlier night"' + (dates.indexOf(date) > 0 ? '' : ' disabled') + '>' + icon('back') + '</button><button class="nav" data-night="1" aria-label="Later night"' + (dates.indexOf(date) < dates.length - 1 ? '' : ' disabled') + '>' + icon('go') + '</button>' : '')];
-    const mainDay = [...(overview?.w?.priorDays || []), ...(overview?.w?.days || [])].find(d => d.date === date), v = date && views['night:' + date], g = goal();
-    if (!row) out.push(card('<h2>No confirmed rest yet</h2><p style="margin-top:4px"><small>' + esc(overview?.recovery?.reason || 'Rest appears here after recording overnight on this phone.') + '</small></p>', 'hero night'));
+    const d = date && sleepDay(date), S = sleepsOf(d), main = S.find(p => p.main), naps = S.filter(p => !p.main), v = date && views['night:' + date], g = goal();
+    const missing = native ? '<button class="btn q wide" style="margin-top:12px" data-go="edit:' + today() + '">Add my sleep times</button>' : '';
+    if (!row || !S.length) out.push(card('<h2>No sleep found yet</h2><p style="margin-top:4px"><small>' + esc(overview?.recovery?.reason || 'Sleep appears here after recording overnight on this phone.') + '</small></p>' + missing, 'hero night'));
     else {
-        const rest = mainDay?.restMin ?? row.rest, B = v?.bins || [], k = ui.night, index = {bpm:1, hrv:3, resp:4}[k], colour = {bpm:'pulse', hrv:'hrv', resp:'resp'}[k], word = {bpm:' bpm', hrv:' ms', resp:' / min'}[k], P = B.map(b => [b[0], valid(b[index]) ? b[index] : null]), A = good(P.map(p => p[1]));
-        const inside = B.filter(b => b[0] >= row.from && b[0] < row.to), seen = inside.filter(b => valid(b[1])).length;
-        let calmest = [0, 0, 0], start = null;
-        for (const b of [...inside, [row.to, null, 1]]) {
-            if (valid(b[2]) && b[2] <= .12) start ??= b[0];
-            else { if (start !== null && b[0] - start > calmest[0]) calmest = [b[0] - start, start, b[0]]; start = null; }
+        const total = restTotal(d), B = v?.bins || [], k = ui.night, index = {bpm:1, hrv:3, resp:4}[k], colour = {bpm:'pulse', hrv:'hrv', resp:'resp'}[k], word = {bpm:' bpm', hrv:' ms', resp:' / min'}[k], P = B.map(b => [b[0], valid(b[index]) ? b[index] : null]), A = good(P.map(p => p[1]));
+        const during = t => S.some(p => t >= p.start && t < p.end && !p.wakes.some(w => t >= w[0] && t < w[1])), inside = B.filter(b => during(b[0])), seen = inside.filter(b => valid(b[1])).length;
+        const x = B.length ? [B[0][0], B.at(-1)[0] + 300] : [Math.min(...S.map(p => p.start)) - 1800, Math.max(...S.map(p => p.end)) + 1800];
+        let calmest = [0, 0, 0], start = null, last = null;
+        for (const b of [...inside, [Infinity, null, 1]]) {
+            if (start !== null && !(b[0] === last + 300 && valid(b[2]) && b[2] <= .12)) { if (last + 300 - start > calmest[0]) calmest = [last + 300 - start, start, last + 300]; start = null; }
+            if (valid(b[2]) && b[2] <= .12) { start ??= b[0]; last = b[0]; }
         }
         let plotted = '<p style="padding:18px 0"><small>' + (v ? 'No readings of this kind for this night.' : 'Loading the night…') + '</small></p>';
         if (A.length) {
-            const lo = Math.min(...A), hi = Math.max(...A), pad = Math.max(k === 'resp' ? .5 : 3, (hi - lo) * .12), low = P.find(p => p[1] === (k === 'hrv' ? hi : lo)), num = x => k === 'resp' ? x.toFixed(1) : Math.round(x);
-            const x = [B[0][0], B.at(-1)[0] + 300];
-            plotted = read({bpm:'Lowest ', hrv:'Highest ', resp:'Slowest '}[k] + num(low[1]) + ' at ' + hm(low[0]), 'bars = movement') + plot({h:182, label:{bpm:'Overnight pulse', hrv:'Overnight HRV', resp:'Overnight breathing'}[k], x, y:[lo - pad - (hi - lo + 2 * pad) * .42, hi + pad], P, c:colour, yt:hi > lo ? [lo, (lo + hi) / 2, hi] : [lo], fmt:num, end:false, xt:ticks(...x, 2),
-                extra:B.map(b => b[2]), under:(sx, sy, H) => '<rect x="' + f(sx(row.from)) + '" width="' + f(sx(row.to) - sx(row.from)) + '" height="' + H + '" rx="4" fill="var(--band)" fill-opacity=".55"/>' + B.map(b => valid(drift(b)) ? '<rect x="' + f(sx(b[0] + 150) - 1.2) + '" width="2.4" y="' + f(H - Math.max(1.5, b[2] * 32)) + '" height="' + f(Math.max(1.5, b[2] * 32)) + '" fill="var(--dim)" fill-opacity=".7"/>' : '').join(''),
-                over:k === 'bpm' ? null : (sx, sy) => P.filter(p => valid(p[1])).map(p => '<circle cx="' + f(sx(p[0])) + '" cy="' + f(sy(p[1])) + '" r="3.5" fill="var(--' + colour + ')"/>').join(''),
-                say:i => [valid(P[i][1]) ? num(P[i][1]) + word : 'No reading', hm(P[i][0]) + (valid(B[i][2]) ? ', movement ' + Math.round(B[i][2] * 100) + '%' : '')]});
+            const lo = Math.min(...A), hi = Math.max(...A), pad = Math.max(k === 'resp' ? .5 : 3, (hi - lo) * .12), num = x => k === 'resp' ? x.toFixed(1) : Math.round(x);
+            const slept = P.filter(p => valid(p[1]) && during(p[0])), best = slept.reduce((a, p) => !a || (k === 'hrv' ? p[1] > a[1] : p[1] < a[1]) ? p : a, null);
+            plotted = read(best ? {bpm:'Lowest ', hrv:'Highest ', resp:'Slowest '}[k] + num(best[1]) + ' at ' + hm(best[0]) : '') + plot({h:172, label:{bpm:'Pulse during sleep', hrv:'HRV during sleep', resp:'Breathing during sleep'}[k], x, y:[lo - pad - (hi - lo + 2 * pad) * .42, hi + pad], P, c:colour, yt:hi > lo ? [lo, (lo + hi) / 2, hi] : [lo], fmt:num, end:false, xt:ticks(...x, x[1] - x[0] > 50400 ? 4 : 2),
+                extra:[S, B.map(b => b[2])], under:(sx, sy, H) => S.map(p => '<rect x="' + f(sx(p.start)) + '" width="' + f(sx(p.end) - sx(p.start)) + '" height="' + H + '" rx="4" fill="var(--band)" fill-opacity=".55"/>').join('') + B.map(b => valid(drift(b)) ? '<rect x="' + f(sx(b[0] + 150) - .9) + '" width="1.8" y="' + f(H - Math.max(1.5, b[2] * 32)) + '" height="' + f(Math.max(1.5, b[2] * 32)) + '" fill="var(--dim)" fill-opacity=".7"/>' : '').join(''),
+                over:k === 'bpm' ? null : (sx, sy) => P.filter(p => valid(p[1])).map(p => '<circle cx="' + f(sx(p[0])) + '" cy="' + f(sy(p[1])) + '" r="3" fill="var(--' + colour + ')"/>').join(''),
+                say:i => [valid(P[i][1]) ? num(P[i][1]) + word : 'No reading', hm(P[i][0]) + (during(P[i][0]) ? ', asleep' : '') + (valid(B[i][2]) ? ', movement ' + Math.round(B[i][2] * 100) + '%' : '')]});
         }
-        out.push('<section class="card hero night"><div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px"><div><b class="big">' + span(rest) + '</b></div><small style="text-align:right">' + hm(row.from) + ' to ' + hm(row.to) + '<br>' + Math.round(rest / g * 100) + '% of ' + span(g) + '</small></div><div style="margin:16px 0 12px">' +
-            pick('night', [['bpm', 'Pulse'], ['hrv', 'HRV'], ['resp', 'Breathing']], k) + '</div>' + plotted + '<div class="three sep">' + fact('Awake or moving', valid(mainDay?.breakMin) ? span(mainDay.breakMin) : '—', mainDay?.periods > 1 ? mainDay.periods + ' rest periods' : '') +
-            fact('Longest still', calmest[0] ? span(calmest[0] / 60) : '—', calmest[0] ? hm(calmest[1]) + ' to ' + hm(calmest[2]) : '') + fact('Pulse recorded', inside.length ? Math.round(seen / inside.length * 100) + '%' : '—', mainDay?.confidence === 'limited' ? 'limited evidence' : '') + '</div></section>');
+        const awake = valid(d.awakeMin) ? d.awakeMin : null, wakes = main?.wakes.length || 0, lost = main && awake !== null ? (main.end - main.start) / 60 - main.min - awake : 0;
+        out.push('<section class="card hero night"><div class="ends" style="align-items:flex-end"><b class="big">' + span(total) + '</b><small style="text-align:right">' + (updating(date) ? 'updating…' : naps.length ? 'asleep, with ' + napCount(naps.length) : 'asleep') + '<br>' + Math.round(total / g * 100) + '% of ' + span(g) + '</small></div><div style="margin:16px 0 14px">' +
+            pick('night', [['bpm', 'Pulse'], ['hrv', 'HRV'], ['resp', 'Breathing']], k) + '</div>' + sleepBar(x, S, d.unsure) + plotted + '<div class="keys">' + key('rest', 'asleep') + key('cardio', 'awake') + key('dim', 'movement') + '</div>' +
+            (main ? '<div class="three sep">' + fact('Fell asleep', hm(main.start), usualTime('from', date)) + fact('Woke up', main.open ? '—' : hm(main.end), main.open ? 'not confirmed yet' : usualTime('to', date)) +
+                fact('Awake', awake === null ? '—' : span(awake), wakes ? wakes + (wakes === 1 ? ' time' : ' times') : awake === 0 ? 'no long wake-ups' : '') + '</div>' : '') + '</section>');
+        out.push(napAsk(date));
+        out.push(card('<div class="head" style="margin-bottom:2px;align-items:center"><h2>What was counted</h2>' + (native ? '<button class="link" data-go="edit:' + date + '">Correct times</button>' : '') + '</div>' +
+            S.map(p => plain(p.main ? 'sleep' : 'nap', p.name, hm(p.start) + ' to ' + hm(p.end), span(p.min), p.marked ? 'your times' : p.open ? 'not confirmed' : p.main && d.confidence === 'limited' ? 'limited evidence' : 'found by the app', 'rest')).join('') +
+            (B.length ? '<div class="sep" style="padding-bottom:0">' + kv('Longest still', calmest[0] ? span(calmest[0] / 60) + ', ' + hm(calmest[1]) + ' to ' + hm(calmest[2]) : '—') + kv('Pulse recorded while asleep', inside.length ? Math.round(seen / inside.length * 100) + '%' : '—') + (lost >= 10 ? kv('No signal during the night', span(lost)) : '') + '</div>' : '')));
         const bed = isToday && data?.coach && recent(data.now, 86400) && valid(data.coach.bedtime) && valid(data.coach.wake) && data.coach.wake > secs();
         out.push('<div class="grid">' + ['hrv','rhr','resp'].map(m => '<button class="card tile" data-go="metric:' + m + '"><span class="t">' + METRICS[m].n + '</span><b class="v">' + show(m, row[m]) + (valid(row[m]) ? unit(m) : '') + '</b>' + spark(m) + '<em>' + (isToday ? verdict(m) : esc(row.night || '')) + '</em></button>').join('') +
             (bed ? '<section class="card tile"><span class="t">Tonight</span><b class="v">' + hm(data.coach.bedtime) + '</b><p style="margin-top:6px"><small>Suggested bedtime for waking at ' + hm(data.coach.wake) + ', from the Mac report.</small></p></section>' :
-                '<button class="card tile" data-go="metric:rest"><span class="t">Quiet rest, whole day</span><b class="v">' + show('rest', row.rest) + '</b>' + spark('rest') + '<em>' + (isToday ? verdict('rest') : 'This phone') + '</em></button>') + '</div>');
-        const extra = mainDay ? restPeriods(mainDay).filter(p => p !== mainDay) : [];
-        if (extra.length) out.push(card('<h2 style="margin-bottom:4px">Other rests that day</h2>' + extra.map(p => kv((p.kind === 'nap' ? 'Possible nap, ' : 'Separate rest, ') + hm(p.start) + ' to ' + hm(p.end), span(p.restMin))).join('')));
+                '<button class="card tile" data-go="metric:rest"><span class="t">Sleep, whole day</span><b class="v">' + show('rest', row.rest) + '</b>' + spark('rest') + '<em>' + (isToday ? verdict('rest') : 'This phone') + '</em></button>') + '</div>');
     }
+    if (L.some(d => valid(d.rest))) out.push(sleepBars(L));
     if (nights.length) out.push(nightsCard(L, nights));
     const m = data?.coach?.today;
     if (m?.sleep?.complete && valid(m.sleep.asleep) && m.sleep.minutes && (!date || m.date === date)) {
         const n = m.sleep.minutes, S = [['Light', '.45'], ['Deep', '1'], ['REM', '.7']];
-        out.push(card(head('Phone and Mac', 'Mac stages are experimental') + (row ? kv('Phone, main quiet rest', span(mainDay?.restMin ?? row.rest)) : '') + kv('Mac, estimated sleep', span(m.sleep.asleep)) + '<div class="stack" style="margin:10px 0 9px" role="img" aria-label="Mac sleep stages">' +
+        out.push(card(head('Phone and Mac', 'Mac stages are experimental') + (row ? kv('Phone, main sleep', span(d?.restMin ?? row.rest)) : '') + kv('Mac, main sleep', span(m.sleep.asleep)) + '<div class="stack" style="margin:10px 0 9px" role="img" aria-label="Mac sleep stages">' +
             S.map(([k, o]) => n[k] > 0 ? '<i style="flex:' + n[k] + ';background:var(--rest);opacity:' + o + '"></i>' : '').join('') + (n.Awake > 0 ? '<i style="flex:' + n.Awake + ';background:var(--z0)"></i>' : '') + '</div><div class="three four">' + [...S.map(s => s[0]), 'Awake'].map(k => fact(k, valid(n[k]) ? span(n[k]) : '—')).join('') + '</div>'));
     }
-    out.push(card(more('rests', 'Rest details and baseline nights'), 'list'), footer);
+    out.push(card(more('rests', 'Sleep details and baseline nights'), 'list'), footer);
+    return out;
+},
+edit(date) {
+    const D = draft(date), list = D.list, marks = corrections(), changed = p => p.c !== p.a || p.d !== p.b, i0 = list.findIndex(p => p.main && !p.gone);
+    const steps = (i, side) => { const p = list[i], b = (by, label) => '<button data-step="' + i + ',' + side + ',' + by + '" aria-label="' + Math.abs(by) / 60 + ' minutes ' + (by < 0 ? 'earlier' : 'later') + '">' + label + '</button>';
+        return '<div class="step">' + b(-1800, '−30') + b(-300, '−5') + '<b>' + hm(p[side]) + '</b>' + b(300, '+5') + b(1800, '+30') + '</div>'; };
+    const was = (p, side, base) => { const by = (p[side] - p[base]) / 60; return by ? 'was ' + hm(p[base]) + ', now ' + span(Math.abs(by)) + (by > 0 ? ' later' : ' earlier') : p.marked ? 'your earlier change' : 'app found ' + hm(p[base]); };
+    const out = [sub('Correct times', dateText(date, {weekday:'long', day:'numeric', month:'long'}))];
+    if (i0 >= 0) out.push(card(head('Fell asleep', was(list[i0], 'c', 'a')) + steps(i0, 'c')), card(head('Woke up', was(list[i0], 'd', 'b')) + steps(i0, 'd')));
+    const rows = list.map((p, i) => i === i0 || p.gone ? '' : '<button class="srow go" data-open="' + i + '" aria-expanded="' + (D.open === i) + '"><b>' + hm(p.c) + ' to ' + hm(p.d) + '</b><small>' + (p.added ? 'added by you' : changed(p) ? 'changed by you' : D.open === i ? 'Close' : 'Edit') + '</small></button>' +
+        (D.open === i ? '<div class="sub"><small>Fell asleep</small>' + steps(i, 'c') + '<small>Woke up</small>' + steps(i, 'd') + '<button class="btn q wide warn" data-drop="' + i + '">' + (p.added ? 'Remove' : 'I was not asleep') + '</button></div>' : '')).join('');
+    out.push(card('<h2 style="margin-bottom:4px">' + (i0 < 0 ? 'Sleep' : 'Naps') + '</h2>' + rows + (list.length < 8 ? '<button class="srow go" data-nap><b class="accent">' + (i0 < 0 ? 'Add sleep' : 'Add a nap') + '</b></button>' : '')));
+    const total = list.filter(p => !p.gone).reduce((a, p) => a + (!p.added && !changed(p) ? p.min : p.main && p.c < p.b && p.d > p.a ? Math.max(0, p.min + (p.a - p.c + p.d - p.b) / 60) : (p.d - p.c) / 60), 0);
+    out.push(card('<div class="two">' + fact('Total sleep', total ? span(total) : '—') + fact('Recovery', valid(days().find(d => d.date === date)?.recovery) ? days().find(d => d.date === date).recovery : '—', marks.length ? 'updates after you save' : '') + '</div>'));
+    out.push('<div class="pair" style="margin:4px 12px 10px"><button class="btn c" data-discard' + (marks.length ? '' : ' disabled') + '>Undo</button>' +
+        (marks.length && marks.length <= 24 ? act('sleep/save/' + marks.join(','), 'Save', 'btn', ' data-saved') : '<button class="btn" disabled>Save</button>') + '</div>');
+    const old = marksOn(date);
+    if (old.length) out.push(card('<h2>You corrected this day before</h2><p style="margin:3px 0 12px"><small>Your times win over the app’s own until you remove them.</small></p>' +
+        act('sleep/auto/s' + Math.min(...old.map(m => m[0])) + '-' + Math.max(...old.map(m => m[1])), 'Use the app’s times again', 'btn q wide', ' data-saved')));
+    out.push(footer);
     return out;
 },
 trends() {
     const k = ui.metric, n = ranges().some(r => r[0] === ui.range) ? ui.range : 14, m = METRICS[k], now = good(column(k).slice(-n)), before = good(column(k).slice(-2 * n, -n));
     const D = days(), weekEnd = (new Date(D.at(-1).date + 'T12:00:00Z').getUTCDay() + 6) % 7, cal = Array.from({length:21 + weekEnd + 1}, (_, i) => { const date = shiftDate(D.at(-1).date, i - 21 - weekEnd); return D.find(d => d.date === date) || {date}; }), cv = sorted(cal.map(d => d[k]));
     const act7 = new Map(dayActivity().map(d => [d.date, d.sum]));
-    const avg = (from, to, x) => mean(D.slice(from, to).map(d => d[x])), rows = [['Quiet rest', 'rest', span], ['Resting pulse', 'rhr', v => v.toFixed(1) + ' bpm'], ['HRV', 'hrv', v => v.toFixed(0) + ' ms'], ['Breathing', 'resp', v => v.toFixed(1) + ' / min'], ['Cardio load', 'cardio', v => v.toFixed(0)], ['Pulse recorded', 'observed', span]];
+    const avg = (from, to, x) => mean(D.slice(from, to).map(d => d[x])), rows = [['Sleep', 'rest', span], ['Resting pulse', 'rhr', v => v.toFixed(1) + ' bpm'], ['HRV', 'hrv', v => v.toFixed(0) + ' ms'], ['Breathing', 'resp', v => v.toFixed(1) + ' / min'], ['Cardio load', 'cardio', v => v.toFixed(0)], ['Pulse recorded', 'observed', span]];
     const out = [bar('Trends'), card('<div class="head" style="margin-bottom:2px"><h2>' + m.n + '</h2><small>' + verdict(k) + '</small></div><div style="margin:2px 0 12px"><b class="big mid">' + show(k, latest(k)) + '</b> <span class="unit">' + m.u + '</span></div>' + pick('range', ranges(), n) + '<div style="height:12px"></div>' +
         read(now.length ? 'Typical ' + show(k, middle(now)) : 'Building', usual(k) ? 'shaded = your range' : 'range after 7 days') + metricChart(k, n) + (now.length ? '<div class="three sep">' + fact('Lowest', show(k, sorted(now)[0])) + fact('Highest', show(k, sorted(now).at(-1))) + fact('Period before', before.length > 3 ? show(k, middle(before)) : '—') + '</div>' : '')),
         card(Object.keys(METRICS).map(x => '<button class="mrow" data-metric="' + x + '" aria-pressed="' + (x === k) + '" style="--c:var(--' + METRICS[x].c + ')"><b>' + METRICS[x].n + '</b>' + spark(x, 30, '') + '<span class="r"><b>' + show(x, latest(x)) + '</b><small>' + (METRICS[x].u || 'last night') + '</small></span></button>').join(''), 'list')];
     if (cv.length > 3) out.push(card(head(m.n + ' by day', 'stronger = higher') + '<div class="cal" style="--c:var(--' + m.c + ')">' + ['M','T','W','T','F','S','S'].map(d => '<u>' + d + '</u>').join('') + cal.map((d, i) => {
         const v = d[k];
         return '<span class="' + (i === cal.length - 1 ? 'now' : '') + '" style="--o:' + (valid(v) ? f((.08 + .42 * (v - cv[0]) / ((cv.at(-1) - cv[0]) || 1)) * 10) / 10 : 0) + '" title="' + short(d.date) + '">' + (!valid(v) ? '·' : k === 'rest' ? (v / 60).toFixed(1) : v.toFixed(k === 'resp' ? 1 : 0)) + '</span>';
-    }).join('') + '</div>' + (k === 'rest' ? '<p style="margin-top:8px"><small>Hours of quiet rest.</small></p>' : '')));
+    }).join('') + '</div>' + (k === 'rest' ? '<p style="margin-top:8px"><small>Hours of sleep, naps included.</small></p>' : '')));
     out.push(card('<h2 style="margin-bottom:4px">Last 7 days and the 7 before</h2><table><tr><th>Average per day</th><th>Last 7</th><th>Before</th></tr>' + rows.map(([t, x, g]) => {
         const a = avg(-7, undefined, x), b = avg(-14, -7, x);
         return '<tr><td>' + t + '</td><td><b>' + (valid(a) ? g(a) : '—') + '</b></td><td>' + (valid(b) ? g(b) : '—') + '</td></tr>';
@@ -527,10 +696,10 @@ trends() {
 device() {
     const s = storage || {}, r = s.retention, rows = s.phoneDrain?.rows || [], last = rows.find(x => valid(x?.end) && valid(x.durationMs) && (valid(x.perHour) || valid(x.mahPerHour))), c = daily()?.coverage;
     const status = (ok, a, b, go) => '<button class="srow" data-go="' + go + '"><i class="st' + (ok ? '' : ' w') + '"></i><b>' + a + '</b><small>' + b + '</small></button>';
-    const hist = (s.historyStatus || '').replace(/^History · /, ''), drive = s.driveStatus || 'waiting for status';
+    const held = historyHeld(), hist = held ? 'stopped' : (s.historyStatus || '').replace(/^History · /, '').replace(/^unverified batch.*|.*(copy unverified|verification failed).*/, 'checking a batch again').replace(/^range changed.*/, 'checking its place again'), drive = s.driveStatus || 'waiting for status';
     const out = [bar('Device'), ...alerts(), card('<div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px"><div><small>Strap charge</small><div><b class="big">' + live('charge') + '</b></div></div><small style="text-align:right">' + live('chargeNote') + '</small></div>' +
         (native ? directEnabled ? act('stop', 'Stop recording', 'btn q wide', ' style="margin-top:14px"') : act('record', 'Record', 'btn wide', ' style="margin-top:14px"') : '') + (el('recorderStatus').textContent ? '<p style="margin-top:10px"><small>' + esc(el('recorderStatus').textContent) + '</small></p>' : '')),
-        card(status(directEnabled || macLive(), 'Strap', live('link'), 'quality') + (storage ? status(!/unverified|failed|update the Mac|sync with/i.test(hist), 'Strap history', esc(hist || 'waiting'), 'storage') +
+        card(status(directEnabled || macLive(), 'Strap', live('link'), 'quality') + (storage ? status(!held && !/sync with enrolled/i.test(hist), 'Strap history', esc(hist || 'waiting'), 'storage') +
             status(!(r?.retryAt > 0), 'Google Drive', esc(drive), 'storage') : '') +
             status(online || recent(s.lastMacSync, 60), 'Mac', s.lastMacSync > 0 ? live('mac') : macPaired ? 'paired' : 'not paired', 'storage') + (valid(s.dbMiB) ? status(!s.warning, 'Phone storage', number(s.dbMiB) + ' MiB', 'storage') : ''), 'list')];
     if (Array.isArray(c) && c.length === 96) {
@@ -548,16 +717,33 @@ device() {
     return out;
 },
 metric(k) {
-    const m = METRICS[k], v = latest(k), n = ranges().some(r => r[0] === ui.range) ? ui.range : 14, D = drivers(), row = days().at(-1), base = week(k), day = mine(), z = localData?.zones;
+    const m = METRICS[k], v = latest(k), n = ranges().some(r => r[0] === ui.range) ? ui.range : 14, D = drivers(), row = days().at(-1), base = typical(k), day = mine(), z = localData?.zones;
     const reason = k === 'recovery' && !valid(v) ? overview?.recovery : null;
-    const out = [sub(m.n, k === 'cardio' ? 'Today' : 'Last night'), card('<div class="head" style="margin-bottom:6px"><div><b class="big">' + show(k, v) + '</b> <span class="unit">' + m.u + '</span></div><small>' + (reason ? esc(reason.detail) : verdict(k)) + '</small></div><small>' + (reason ? esc(reason.reason || '') : valid(v) && valid(base) ? change(k) + ' against your 7-day middle value of ' + show(k, base) : '') + '</small>')];
+    const out = [sub(m.n, k === 'cardio' ? 'Today' : 'Last night'), card('<div class="head" style="margin-bottom:6px"><div><b class="big">' + show(k, v) + '</b> <span class="unit">' + m.u + '</span></div><small>' + (reason ? esc(reason.detail) : verdict(k)) + '</small></div><small>' + (reason ? esc(reason.reason || '') : valid(v) && valid(base) ? change(k) + ' against your usual ' + show(k, base) : '') + '</small>')];
+    if (k === 'recovery' && valid(v)) {
+        const band = usual(k), best = [...D].sort((a, b) => b.points - a.points)[0], now = strain(v).at(-1)?.score ?? v;
+        out[1] = card('<span class="score"><span class="g">' + ring(now, 'pulse') + '<b>' + now + '</b></span><span class="p"><b>' + (band ? verdict(k) : 'Out of 100') + '</b>' + (best?.points > .5 ? (best.k === 'hrv' ? 'HRV' : METRICS[best.k].n) + ' helped most.' : '') +
+            '<small>' + (D.length && valid(day?.baselineNights) ? 'Compared with ' + day.baselineNights + ' of your last 21 nights' : valid(base) ? change(k) + ' against your usual ' + show(k, base) : '') + (now < v ? '. ' + v + ' before exercise.' : '') + '</small></span></span>', 'hero');
+    }
     if (k === 'recovery' && D.length) out.push(card(head('What moved it', Math.abs(50 + D.reduce((a, d) => a + d.points, 0) - v) > 1 ? 'points added to 50, score limited to ' + v : 'points added to 50') + D.map(d => '<div class="driver"><span>' + METRICS[d.k].n + '</span><div class="ax"><i class="' + (d.points < 0 ? 'down' : 'up') + '" style="width:' + f(Math.max(1, Math.min(49, Math.abs(d.points) / 15 * 49))) + '%;background:var(--' + METRICS[d.k].c + ')"></i></div><div class="r"><b>' + sign(d.points, 1) + '</b><small>' +
         sign(d.delta, d.k === 'rest' ? 0 : METRICS[d.k].d) + (d.k === 'rest' ? ' min' : ' ' + METRICS[d.k].u) + '</small></div></div>').join('') + '<div class="ends"><small>Lowered</small><small>Raised</small></div>'));
+    if (k === 'recovery' && D.length) {
+        const steps = (Array.isArray(day.recoverySteps) ? day.recoverySteps : []).filter(x => Array.isArray(x) && x.length === 3 && x.every(valid)), S = sleepsOf(day), first = S.find(p => p.main), worked = strain(v);
+        // Naps and exercise in the order they happened. Each row is the score at that time.
+        const after = {Run:'your run', Walk:'your walk', Ride:'your ride', Strength:'strength training'}, spentBy = t => worked.filter(x => x.s.end <= t).at(-1)?.spent || 0, sleptBy = t => (steps.filter(x => x[0] <= t).at(-1) || steps[0])?.[2] ?? v;
+        const at = t => Math.max(0, Math.round(sleptBy(t) - spentBy(t)));
+        const events = [...steps.map((x, i) => [x[0], plain(i ? 'nap' : 'sleep', i ? 'After your nap' : 'After the night', i ? 'plus ' + span(x[1] - steps[i - 1][1]) : span(x[1]) + ' of sleep', at(x[0]), hm(x[0]), 'rest')]),
+            ...worked.map(x => [x.s.end, plain(x.s.type, 'After ' + (after[x.s.type] || 'exercise'), minutes(x.s.activeSec) + ', load ' + f(x.s.load), at(x.s.end), hm(x.s.end), 'cardio')])].sort((a, b) => a[0] - b[0]);
+        if (events.length > 1) out.push(card(head('How it changed today') + events.map(e => e[1]).join('') +
+            (worked.length ? '<p style="margin-top:8px"><small>An estimate. Exercise as heavy as your usual whole day takes 5 points. Tonight\'s pulse and HRV show the real effect.</small></p>' : '')));
+        out.push(card('<h2 style="margin-bottom:4px">How sure is this</h2>' + kv('Sleep times', first?.marked ? 'yours' : day.confidence === 'moderate' ? 'clear' : 'limited evidence') +
+            kv('Movement recorded while asleep', valid(day.motionMin) && day.restMin > 0 ? Math.min(100, Math.round(day.motionMin / day.restMin * 100)) + '%' : '—') + (valid(day.hrvWindows) ? kv('Five-minute windows for HRV', day.hrvWindows) : '') + (valid(day.baselineNights) ? kv('Nights compared', day.baselineNights) : '')));
+    }
     if (k === 'cardio') {
         if (daily() && loadDay()) out.push(card('<h2 style="margin-bottom:6px">Through the day</h2>' + loadDay()));
         if (Array.isArray(z) && z.length === 6) out.push(card('<h2 style="margin-bottom:6px">Today by zone</h2>' + zones(z)));
     }
-    if (k === 'rest' && day && restPeriods(day).length) out.push(card(restPeriods(day).map(p => kv(p === day ? 'Main rest' : p.kind === 'nap' ? 'Possible nap' : 'Separate rest', hm(p.start) + ' to ' + hm(p.end) + ', ' + span(p.restMin))).join('') + kv('Goal', span(goal()))));
+    if (k === 'rest' && day && restPeriods(day).length) out.push(card(restPeriods(day).map(p => kv(sleepsOf(day).find(s => s.start === p.start)?.name || 'Sleep', hm(p.start) + ' to ' + hm(p.end) + ', ' + span(p.restMin))).join('') + kv('Goal', span(goal()))));
     const L = days().slice(-n).filter(d => valid(d[k])).reverse();
     out.push(card(pick('range', ranges(), n) + '<div style="height:12px"></div>' + read(L.length ? 'Typical ' + show(k, middle(L.map(d => d[k]))) : 'Building', usual(k) ? 'shaded = your range' : 'range after 7 days') + metricChart(k, n) + (L.length ? '<details data-k="table"' + (ui.open.table ? ' open' : '') + '><summary>Show as table</summary><table>' +
         L.map(d => '<tr><td>' + weekday(d.date) + ' ' + short(d.date) + '</td><td>' + show(k, d[k]) + '</td></tr>').join('') + '</table></details>' : '')));
@@ -592,13 +778,46 @@ breathe() {
     return [sub('Breathe', 'In 4 seconds, out 6'), '<div class="disc">Ready</div>', '<p style="text-align:center" class="left">2:00</p>', '<div style="padding:24px 12px"><button class="btn wide" data-breathe>Start two minutes</button></div>', '<footer style="text-align:center">Follow a comfortable pace. Stop if it feels uncomfortable.</footer>'];
 }
 };
+// Night, wake-ups and naps on one line, on the same time scale as the chart below.
+function sleepBar(x, S, unsure) {
+    const parts = [...S.map(p => ({...p, kind:'sleep'})), ...(unsure || []).filter(p => valid(p?.start) && valid(p.end)).map(p => ({...p, kind:'unsure', name:'Not counted', min:(p.end - p.start) / 60, wakes:[]}))].sort((a, b) => a.start - b.start);
+    return read(S.map(p => p.name).filter((n, i, a) => a.indexOf(n) === i).map((n, i) => { const c = S.filter(p => p.name === n).length; return c > 1 ? c + ' ' + n.toLowerCase() + 's' : i ? n.toLowerCase() : n; }).join(' and '), parts.some(p => p.kind === 'unsure') ? 'dashed = not counted' : '') +
+        chart(['sleep', x, parts.map(p => [p.start, p.end, p.wakes, p.kind])], w => {
+            const sx = lin(x[0], x[1], 2, w - 34), at = t => Math.max(0, Math.min(w - 30, sx(t)));
+            let s = '<rect width="' + (w - 30) + '" height="30" rx="8" fill="var(--track)"/>';
+            parts.forEach((p, i) => {
+                const a = at(p.start), size = Math.max(6, at(p.end) - a);
+                s += '<g data-i="' + i + '"><rect x="' + f(a) + '" width="' + f(size) + '" height="30" rx="' + Math.min(6, size / 2) + '" ' + (p.kind === 'unsure' ? 'fill="none" stroke="var(--rest)" stroke-width="1.5" stroke-dasharray="3 3"' : 'fill="var(--rest)"') + '/>' +
+                    p.wakes.map(q => '<rect x="' + f(at(q[0])) + '" width="' + f(Math.max(3, at(q[1]) - at(q[0]))) + '" height="30" fill="var(--cardio)"/>').join('') + '</g>';
+            });
+            return {svg:'<svg viewBox="0 0 ' + w + ' 38" height="38" role="img" tabindex="0" aria-label="Sleep and naps">' + s + '</svg>', xs:parts.map(p => (at(p.start) + at(p.end)) / 2),
+                say:i => [parts[i].name + ', ' + span(parts[i].min), hm(parts[i].start) + ' to ' + hm(parts[i].end)]};
+        });
+}
+function sleepBars(L) {
+    const V = L.map(d => { const S = sleepsOf(sleepDay(d.date)), main = S.find(p => p.main); return S.length ? [main?.min || 0, S.reduce((a, p) => a + p.min, 0) - (main?.min || 0)] : valid(d.rest) ? [d.rest, 0] : null; });
+    const g = goal(), some = V.filter(Boolean), typical = middle(some.map(v => v[0] + v[1]));
+    return card(head('Last 14 days', 'dashed = goal ' + span(g)) + read(span(typical) + ' typical', 'nights and naps') + chart(['slept', V, g, L.map(d => d.date)], w => {
+        const B = 100, step = w / L.length, bw = Math.min(20, step - 5), y = lin(0, Math.max(g * 1.1, ...some.map(v => v[0] + v[1])), B, 4), mid = i => step * (i + .5);
+        let s = '<line x1="0" x2="' + w + '" y1="' + f(y(g)) + '" y2="' + f(y(g)) + '" stroke="var(--dim)" stroke-dasharray="3 4"/>';
+        V.forEach((v, i) => {
+            if (!v) { s += '<rect x="' + f(mid(i) - bw / 2) + '" y="' + (B - 2) + '" width="' + f(bw) + '" height="2" fill="var(--track)"/>'; return; }
+            const rect = (from, to, o) => { const top = y(to), h = y(from) - top; return h > 1 ? '<rect x="' + f(mid(i) - bw / 2) + '" y="' + f(top) + '" width="' + f(bw) + '" height="' + f(h) + '" rx="' + Math.min(4, f(h / 2)) + '" fill="var(--rest)" fill-opacity="' + o + '"/>' : ''; };
+            const gap = (y(0) - y(1)) ? 2 / (y(0) - y(1)) : 0;
+            s += '<g data-i="' + i + '">' + rect(0, v[0], 1) + (v[1] ? rect(v[0] ? v[0] + gap : 0, v[0] + v[1], .5) : '') + '</g>';
+        });
+        s += '<text x="0" y="118">' + short(L[0].date) + '</text><text x="' + w + '" y="118" text-anchor="end">' + (L.at(-1).date === today() ? 'Today' : short(L.at(-1).date)) + '</text>';
+        return {svg:'<svg viewBox="0 0 ' + w + ' 122" height="122" role="img" tabindex="0" aria-label="Sleep over 14 days">' + s + '</svg>', xs:L.map((_, i) => mid(i)),
+            say:i => [V[i] ? span(V[i][0] + V[i][1]) : 'No reading', weekday(L[i].date) + ' ' + short(L[i].date) + (V[i]?.[1] ? ', naps ' + span(V[i][1]) : '')]};
+    }) + '<div class="keys">' + key('rest', 'night') + key('rest', 'naps', .5) + '</div>');
+}
 function nightsCard(L, nights) {
-    const clock = t => { const m = midnight(t), x = (t - m) / 60; return x > 1080 ? x - 1440 : x; };
+    const clock = clockMinutes;
     const row = d => ({bed:clock(d.from), end:clock(d.from) + (d.to - d.from) / 60}), N = nights.map(row), bed = middle(N.map(n => n.bed)), end = middle(N.map(n => n.end));
     const lo = Math.floor(Math.min(...N.map(n => n.bed)) / 60) * 60, hi = Math.ceil(Math.max(...N.map(n => n.end)) / 60) * 60, few = nights.length < 7, last7 = days().slice(-7).filter(d => valid(d.rest));
     const label = m => { m = ((Math.round(m) % 1440) + 1440) % 1440; return String(m / 60 | 0).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); };
     const vary = Math.round(middle(N.map(n => Math.abs(n.bed - bed)))), miss = last7.reduce((a, d) => a + Math.max(0, goal() - d.rest), 0);
-    return card(head('14 nights', few ? nights.length + ' recorded so far' : 'shaded = usual window') + read(span(middle(nights.map(d => d.rest))) + ' typical rest') + chart(['nights', L.map(d => [d.date, d.from, d.to])], w => {
+    return card(head('Sleep times', few ? nights.length + ' recorded so far' : 'shaded = usual window') + read(span(middle(nights.map(d => d.rest))) + ' typical sleep') + chart(['nights', L.map(d => [d.date, d.from, d.to])], w => {
         const R = 19, h = L.length * R + 22, x = lin(lo, hi, 46, w);
         let s = few ? '' : '<rect x="' + f(x(bed)) + '" width="' + f(x(end) - x(bed)) + '" height="' + L.length * R + '" fill="var(--band)" rx="4"/>';
         const step = hi - lo > 720 ? 240 : 180;
@@ -607,7 +826,7 @@ function nightsCard(L, nights) {
             s += '<text y="' + (i * R + 13) + '">' + (i === L.length - 1 ? 'Today' : weekday(d.date)) + '</text>';
             if (valid(d.from) && valid(d.to)) { const n = row(d); s += '<rect data-i="' + i + '" x="' + f(x(n.bed)) + '" y="' + (i * R + 5) + '" width="' + f(x(n.end) - x(n.bed)) + '" height="9" rx="4.5" fill="var(--rest)" fill-opacity="' + (i === L.length - 1 ? 1 : .6) + '"/>'; }
         });
-        return {svg:'<svg viewBox="0 0 ' + w + ' ' + h + '" height="' + h + '" role="img" tabindex="0" aria-label="Rest times, 14 nights">' + s + '</svg>', rows:R, xs:L,
+        return {svg:'<svg viewBox="0 0 ' + w + ' ' + h + '" height="' + h + '" role="img" tabindex="0" aria-label="Sleep times, 14 nights">' + s + '</svg>', rows:R, xs:L,
             say:i => [valid(L[i].rest) ? span(L[i].rest) : 'No reading', weekday(L[i].date) + ' ' + short(L[i].date) + (valid(L[i].from) ? ', ' + hm(L[i].from) + ' to ' + hm(L[i].to) : '')]};
     }) + '<div class="two sep">' + fact('Short of ' + span(goal()) + ', 7 days', last7.length ? span(miss) : '—', last7.length + ' recorded') + fact('Bedtime varies by', few ? '—' : vary + ' min', few ? 'needs 7 nights' : 'typical') + '</div>');
 }
@@ -619,7 +838,7 @@ const route = () => ui.stack.at(-1).split(':');
 const part = () => PARTS[route()[0]];
 const rootTab = () => TABS.includes(ui.stack[0]) ? ui.stack[0] : 'today';
 function wanted() {
-    const [k, a] = route(), night = days().filter(d => valid(d.from)).map(d => d.date);
+    const [k, a] = route(), night = sleepDates();
     return {today:['day','workouts'], exercise:['workouts','day'], sleep:night.length ? ['night:' + (night.includes(ui.date) ? ui.date : night.at(-1))] : [], metric:a === 'cardio' ? ['day'] : [], stress:['day'],
         device:['day'], live:['workouts'], session:['workout:' + a, 'workouts']}[k] || [];
 }
@@ -910,13 +1129,20 @@ shade.addEventListener('click', e => {
     else if (d.go) go(d.go);
     else if (d.metric) { ui.metric = d.metric; render(); window.scrollTo(0, 0); }
     else if (d.pick) { ui[d.pick] = d.pick === 'range' ? +d.v : d.v; render(); }
-    else if (d.night) { const dates = days().slice(-14).filter(x => valid(x.from) && valid(x.to)).map(x => x.date), now = dates.includes(ui.date) ? ui.date : dates.at(-1); ui.date = dates[dates.indexOf(now) + +d.night] || now; setTitle(); render(); }
+    else if (d.night) { const dates = sleepDates(), now = dates.includes(ui.date) ? ui.date : dates.at(-1); ui.date = dates[dates.indexOf(now) + +d.night] || now; setTitle(); render(); }
     else if (d.axis) { lane(d.axis); wave[d.axis] = Math.max(1, wave[d.axis]) + 1; fillLive(); }
     else if (d.reps) { if (repCount() + +d.reps >= 0) ui.reps += +d.reps; fillLive(); }
     else if ('breathe' in d) breathe();
+    else if (d.step) { const [i, side, by] = d.step.split(','); moveTime(+i, side, +by); render(); }
+    else if (d.open) { ui.draft.open = ui.draft.open === +d.open ? -1 : +d.open; render(); }
+    else if (d.drop) { ui.draft.list[+d.drop].gone = true; ui.draft.open = -1; render(); }
+    else if ('nap' in d) { addNap(); render(); }
+    else if ('discard' in d) { ui.draft = null; render(); }
     else if ('all' in d) { ui.open.all = true; render(); }
     // Links reach native code on their own. Show the screen that will answer.
     else if (d.start) setTimeout(() => go('live'), 0);
+    else if ('saved' in d) { ui.saved = {t:secs(), date:ui.draft.date, sig:signature(sleepDay(ui.draft.date))}; setTimeout(() => { ui.draft = null; back(); }, 0); }
+    else if (d.answer) { ui.answered[d.answer] = secs(); setTimeout(render, 0); }
     else if ('set' in d) {
         // The count clears once the app has saved this set, not before.
         if (saving && recent(saving.t, 10)) return e.preventDefault();

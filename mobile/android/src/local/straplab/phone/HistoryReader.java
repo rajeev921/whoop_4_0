@@ -154,6 +154,8 @@ final class HistoryReader {
     private boolean handedOff;
     private String message = "History · checking strap clock";
     private long retryDelay;
+    private Count reason;
+    private boolean advanced, needsNewerMac;
     private final RecorderStats stats;
 
     HistoryReader(Grant grant) {
@@ -169,6 +171,11 @@ final class HistoryReader {
     String status() { return message; }
     boolean paused() { return phase == Phase.PAUSED; }
     long retryDelay() { return retryDelay; }
+    /** The first cause that ended this session, or null. */
+    Count reason() { return reason; }
+    /** The strap confirmed at least one saved batch. */
+    boolean advanced() { return advanced; }
+    boolean needsNewerMac() { return needsNewerMac; }
     boolean waitingForSave() { return phase == Phase.SAVE; }
 
     private static long u32(byte[] b, int i) {
@@ -176,7 +183,10 @@ final class HistoryReader {
     }
 
     private void pause(Count reason, String why, long delay) {
-        if (!paused()) stats.count(reason);
+        if (!paused()) {
+            stats.count(reason);
+            this.reason = reason;
+        }
         phase = Phase.PAUSED;
         message = "History · " + why;
         retryDelay = delay;
@@ -250,6 +260,7 @@ final class HistoryReader {
             if (phase != Phase.CONFIRM || b[7] != 0 || b[8] != 1) { invalid(); return; }
             cursor = pending.stop;
             pending = null;
+            advanced = true;
             enter(Phase.START,now);
             return;
         }
@@ -357,6 +368,7 @@ final class HistoryReader {
         }
         if (!grant.across && wrap != grant.wrap) { // an older Mac also rejects this end
             pause(Count.RANGE_CHANGED,"update the Mac to continue · retained on strap",1_800_000);
+            needsNewerMac = true;
             return;
         }
         long[] last = {-1,-1};
