@@ -550,7 +550,7 @@ def verify_offline_metrics(page, report):
         assert '92% verified' in status and '1,000 pending' in status
         assert 'Latest directly uploaded frame · 14,000' in status and '42' in status
         assert 'Last upload receipt · Sun 15 Dec · 12:41' in status
-        assert '24h on Pixel' in status and '48h on Mac' in status
+        assert '6h on Pixel' in status and '48h on Mac' in status and 'does not need the Mac' in status
         assert page.locator('#syncCards progress').get_attribute('value') == '92'
         assert page.evaluate("""() => strapLocal({...snap,
             driveStatus:'Drive rate limit · HTTP 403',

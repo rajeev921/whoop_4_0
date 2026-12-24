@@ -22,7 +22,9 @@ Since 1.42 the phone skips frames the Mac has already verified in Drive. It send
 
 Before each upload an empty status query checks a link received from the Mac. Drive can end an unused session early. An ended link is discarded without sending a recording, up to 24 in one attempt. At the volume measured in December 2026, about 270,000 frames a day, continuous recording uses roughly 33 links a day. Google documents a one-week lifetime, but older links have been seen to end sooner, so the time covered without the Mac is not guaranteed. If they run out and no script is set up, recording continues locally until the Mac is reachable. **Drive backup → Back up now** in the time menu sends what is waiting, one file a minute. It does not override a Drive rate limit, daily limit or outage.
 
-An upload never permits deletion on the phone. Raw frames older than 24 hours are removed only after the Mac has downloaded and checked the Drive copy.
+An upload alone never permits deletion on the phone. Raw frames go after six hours, and only once their Drive copy was read back and matches. The Mac does this when it is around. Since 1.48 the phone does not need it: shortly before the six hours end it asks the script to download the stored file and to answer with its signed SHA-256. The phone has already opened its own sealed file again before the upload, so a matching copy holds the same readings. If a copy is missing or differs, nothing is removed and everything from that file on is uploaded again. No step needs you.
+
+This covers uploads through the script's links. A file sent through one of the Mac's links waits for the Mac, and so does everything after it. The phone therefore uses such a link only after three failed requests to the script in a row. If the Mac has not checked that file within six hours, the phone sends the readings again through the script. The Mac recognizes readings it already has.
 
 ## Workouts
 
@@ -40,7 +42,7 @@ Since 1.47 the phone can ask a small script in your own Google account for each 
 
 A new address of the same script keeps its key, and a failed change leaves the working access alone. If `connect` reports `claimed`, someone else called first or an answer got lost. Delete the property `key` under **Project Settings → Script properties** and connect again.
 
-The script accepts only signed requests, at most ten minutes old and each one once, and opens at most 400 links a day. Its Drive permission covers only files it created. It never sees a recording and offers no way to read, list or delete files. Someone with both the address and the key could add junk files. They could not reach your recordings, but the Mac pauses cleanup on both devices until such files are removed. To revoke access, archive the deployment in Google and run the same command with `disconnect`. If the key may have leaked, also delete the property `key`. Another deployment of the project would still accept it.
+The script accepts only signed requests, at most ten minutes old and each one once, and opens at most 400 links a day. Its Drive permission covers only files it created. Since 1.48 it also reads an uploaded file back when the phone asks and answers with its checksum, at most four files a request. It cannot open the encrypted files and offers no way to download, list or delete them. A script from before 1.48 keeps giving links, but the phone then frees space only when the Mac is around. To update it, paste the new `Code.gs`, keep your own `const MAC` line, and publish a new version of the same deployment under **Manage deployments**. Someone with both the address and the key could add junk files. They could not reach your recordings, but the Mac pauses cleanup on both devices until such files are removed. To revoke access, archive the deployment in Google and run the same command with `disconnect`. If the key may have leaked, also delete the property `key`. Another deployment of the project would still accept it.
 
 The script can also lend this Mac a short-lived pass to the files it made. `drive_grant.py fingerprint` makes a key that stays on the Mac and prints its fingerprint, which goes into the line `const MAC` before you publish a new version under **Manage deployments**. With the line empty, nothing is lent. The phone's key cannot get a pass. The regular Mac backup uses it only after the [move](#move-the-archive-to-the-scripts-access).
 
@@ -52,7 +54,7 @@ The Mac issues up to 12 single-use links per pass and offers up to 104 ready lin
 
 After more than three minutes of quota waits, an exhausted budget or a throttled refill, the Mac limits the next pass to one new archive segment. A depleted reserve alone limits it to two. The normal limit is eight. Repeated failures alternate which device's inventory goes first. Under quota pressure, a phone-first pass can request one emergency link if the pool is empty. The remaining links wait until after the restore checks. A Mac-first pass defers all new links under pressure. Every receipt still requires a verified restore.
 
-Open **Sensor → Sync & storage**. **Drive via Mac** reports how many phone frames the Mac independently restored and checked. **Pixel to Google Drive** shows the direct transfer state and the last checksum receipt. An older frame number can remain visible during a failure. The app also shows the number of raw frames left, those past 24 hours waiting for verification, and the number removed since the update.
+Open **Sensor → Sync & storage**. **Drive via Mac** reports how many phone frames the Mac independently restored and checked. **Pixel to Google Drive** shows the direct transfer state and the last checksum receipt. An older frame number can remain visible during a failure. The app also shows the number of raw frames left, those past six hours that are not yet checked in Drive, and the number removed since the update.
 
 In paired link mode the phone schedules a single retry on a failed transfer. For rate limits the delay starts at 60–90 seconds. The base delay doubles up to 15 minutes. A longer server retry interval takes precedence, up to 24 hours. App restarts preserve the rate-limit deadline. Fresh links cannot shorten it. An explicit permission, daily quota or storage denial slows retries to once an hour. An unclassified HTTP 403 stays labeled as a rejected upload. The app shares only numeric error categories, HTTP status and timing with a compatible paired Mac. Server error messages and upload links stay out of diagnostics.
 
@@ -60,10 +62,12 @@ In paired link mode the phone schedules a single retry on a failed transfer. For
 
 | Device | Policy |
 | --- | --- |
-| Pixel | Keep raw frames for at least 24 hours and compact five-minute summaries long term. One-second summaries stay at least 30 days and need Mac verification before trimming. High-rate capture can pause around 500 MiB active database use or below 2 GiB free disk space. Below 512 MiB free, recording pauses. |
+| Pixel | Keep raw frames for six hours and compact five-minute summaries long term. One-second summaries stay at least 30 days. Both need a Drive copy that was read back before trimming, and one-second readings received from the Mac also need its next sync. High-rate capture can pause around 500 MiB active database use or below 2 GiB free disk space. Below 512 MiB free, recording pauses. |
 | Mac | Keep raw frames at least 48 hours and detailed readings for 30 days. Retain five-minute summaries, critical markers and protected history. The dashboard can show the latest seven archived dates once older summaries exist. Pending history is held. SQLite reuses freed pages internally. |
 
 The Mac reopens each due segment and checks original rows and verified cursors. It processes up to eight segments per pass, fewer under quota pressure. A failed, deferred or unavailable phone inventory suspends Mac-authorized cleanup. A local sync or an upload receipt alone never authorizes removal.
+
+The phone checks every 15 minutes and removes at most 32,768 frames each time, in small steps, so recording goes on meanwhile.
 
 These thresholds are minimum ages and soft limits. They never force deletion of unverified recordings. Upload and verification can happen well before a reading reaches its minimum age. The background jobs handle cleanup automatically.
 
@@ -96,7 +100,7 @@ The original archive, **Strap Lab Encrypted Archive**, needs rclone. rclone's sh
 3. `drive_move.py package` adds a recovery package for the new folder. It uses the share you already have.
 4. Rehearse a [recovery](RECOVERY.md) into a separate folder, with `--rehearsal`.
 5. `drive_move.py switch` pauses the backup job, copies what arrived since, compares the new folder with every receipt and only then lets the backup use it. If the old access has already ended, a current local copy is enough with `switch --old-access-ended`.
-6. `drive_move.py late` collects phone files that still reached the old folder through older links. Repeat it until it names no later date, about six days after the switch. Until then such a file can hold up the import of later phone files.
+6. The backup job collects phone files that still reached the old folder through older links, every six hours until about six days after the switch. `drive_move.py late` does the same at once. Until then such a file can hold up the import of later phone recordings, but nothing is lost.
 
 `drive_move.py back` returns to the old folder with the same checks, as long as rclone still works. Both directions add a small mark (`.slm`) to the folders, so that a recovery never takes the one that was left. If a switch stops halfway, run the same command again. The saved folders in `Vault/drive-folders.json` alone decide which archive the backup uses.
 

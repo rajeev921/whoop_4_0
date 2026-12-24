@@ -840,12 +840,12 @@ function renderSync(snap) {
         detail('Pending Mac sync', count(snap.unsent) ? number(snap.unsent) + ' unsent' : 'Unknown') +
         (count(r?.rawFrames) ? detail('Raw frames on phone', number(r.rawFrames) +
             (r.rawFrames && r.oldest > 0 && valid(r.oldest) ? ' · oldest ' + elapsed(r.oldest) : '')) : '') +
-        (count(r?.waiting) ? detail('Over 24h awaiting sync or verification', number(r.waiting) +
+        (count(r?.waiting) ? detail('Over 6h, not yet checked in Drive', number(r.waiting) +
             (when(r.countedAt)?' · '+clock.time.format(r.countedAt*1000):'')) : '') +
         (count(r?.removed) ? detail('Raw frames removed since update', number(r.removed)) : '') +
         (r ? detail('Last cleanup check', when(r.checked) || 'Pending') : '') +
-        '<p class="explain">Raw frame cleanup starts after 24h on Pixel and 48h on Mac. ' +
-        'Both require a verified Drive restore. Pixel also waits for Mac sync. ' +
+        '<p class="explain">Raw frames are removed by themselves after 6h on Pixel and 48h on Mac, ' +
+        'once their copy was read back from Drive and matches. The Pixel does not need the Mac for this. ' +
         'Compact history stays.</p>' +
         (warn ? '<p class="explain loc-warn">' + esc(warn) + '</p>' : '') +
         (snap.historyStatus ? detail('Strap history', snap.historyStatus) : '');

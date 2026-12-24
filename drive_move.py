@@ -11,6 +11,8 @@ replaced or renamed in Drive. `copy` and `package` leave the running backup alon
 `switch` and `back` finish all their checks before they change one small file, the
 saved folders in Vault/drive-folders.json, which decides what the backup uses. They
 add a mark to both folders, so a recovery never takes the one that was left.
+
+The backup job runs `late` by itself for a week after a switch.
 """
 from contextlib import closing, contextmanager
 import fcntl
@@ -29,6 +31,7 @@ import pixel_drive
 import vault
 
 BINDING = 'drive-folders.json'
+LATE_EVERY, LATE_FILES = 6*3600, 16
 # Everything but the recovery package, which names the folders it belongs to.
 WANTED = {'Mac': vault.BLOB, 'Pixel': pixel_drive.FILE}
 
@@ -241,21 +244,62 @@ def back(base, root, *, report=print):
     return _go(base, root, old, new, report=report)
 
 
-def late(base, root, *, report=print):
+class _Held:
+    """Files on their way from the old folder to the new one."""
+    def __init__(self, files):
+        self._files = files
+
+    def files(self, folder):
+        return [item for item, _ in self._files] if folder == 'Pixel' else []
+
+    def get(self, folder, name):
+        return next(data for item, data in self._files if item['name'] == name)
+
+
+def late(base, *, report=print):
     """Links issued before the switch stay valid for some days, on the phone too."""
     old = _side(base, 'old')
     vault.check(drive_api.scripted(base/'Vault') and (old/BINDING).is_file(), 'Only after a switch')
     ends = _state(base)[1]['time'] + pixel_drive.LIFETIME
     with _backup_paused(base):
-        with _session(base, old) as drive:
-            drive.check()
-            # Its recovery package belongs to the old folder.
-            found = drive_copy.sync(drive, root, report=report, packages=False)['added']
         with _session(base, base/'Vault') as drive:
             drive.check()
-            added = carry(drive, drive_copy.Folder(root), old/'pending-late', report=report)
-    again = time.strftime('%Y-%m-%d %H:%M', time.localtime(ends)) if time.time() < ends else None
-    return dict(found=found, added=added, repeatAfter=again)
+            there = _wanted(drive.files('Pixel'), 'Pixel')
+        pending = old/'pending-late'
+        repeat = pending.read_text() if pending.is_file() else ''
+        with _session(base, old) as drive:
+            drive.check()
+            missing = [item for name, item in _wanted(drive.files('Pixel'), 'Pixel').items()
+                       if name not in there or name == repeat]
+            held = [(item, drive.get('Pixel', item['name'])) for item in missing[:LATE_FILES]]
+        added = 0
+        if held:
+            with _session(base, base/'Vault') as drive:
+                drive.check()
+                added = carry(drive, _Held(held), pending, report=report)
+    done = time.time() >= ends and len(held) == len(missing)
+    return dict(found=len(missing), added=added,
+                repeatAfter=None if done else time.strftime('%Y-%m-%d %H:%M', time.localtime(ends)))
+
+
+def follow_up(base):
+    """For the backup job, after its own work. None if there is nothing to do."""
+    path, state = _state(base)
+    now = time.time()
+    if (not state or state.get('open') or state.get('collected') or not drive_api.scripted(base/'Vault')
+            or 0 <= now - state.get('late', 0) < LATE_EVERY):
+        return None
+    with _alone(base):
+        # Noted first, so a refused access is not asked again every few minutes.
+        state['late'] = int(now)
+        drive_copy._write(path, json.dumps(state).encode())
+        result, given_up = {}, now >= state['time'] + pixel_drive.LIFETIME + 86400
+        try:
+            result = late(base, report=lambda line: None)
+        finally:
+            if given_up or result and result['repeatAfter'] is None:
+                drive_copy._write(path, json.dumps(dict(state, collected=True)).encode())
+        return result
 
 
 def main(args):
@@ -269,7 +313,7 @@ def main(args):
         ('package',): lambda: package(base, recover.DEFAULT_SHARE),
         ('switch',): lambda: switch(base, root, recover.DEFAULT_SHARE, report=say),
         ('switch', '--old-access-ended'): lambda: switch(base, root, recover.DEFAULT_SHARE, report=say, ended=True),
-        ('late',): lambda: late(base, root, report=say),
+        ('late',): lambda: late(base, report=say),
         ('back',): lambda: back(base, root, report=say),
     }
     if tuple(args) not in actions:

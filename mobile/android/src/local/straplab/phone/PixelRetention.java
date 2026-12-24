@@ -6,10 +6,12 @@ import android.database.sqlite.SQLiteStatement;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Restrict write-lock time without ever scheduling deletion from a stale grant.
- * A full slice only asks the next authenticated sync to recheck eligibility. */
+/** Removes frames in small slices, so the recorder never waits long for the database.
+ * Only a Drive copy that was read back, by the Mac or by the owner's script, permits it. */
 final class PixelRetention {
     private static final long DAY = 86400;
+    /** Raw frames stay this long even when they are proven to be in Drive. */
+    static final long KEEP = 6 * 3600;
     private static final int FRAME_LIMIT = 512, SAMPLE_LIMIT = 256;
     private static final String FRAMES_SQL = "DELETE FROM frames WHERE seq IN (SELECT seq FROM frames " +
             "WHERE seq<=? AND ms<? ORDER BY ms,seq LIMIT ?)";
@@ -19,7 +21,8 @@ final class PixelRetention {
     // A Drive PUT alone is never permission to delete. Count actual rows, even
     // when verified, late history makes holes in the retained sequence range.
     private static final String WAITING_SQL = "SELECT count(*) FROM frames INDEXED BY frames_by_ms " +
-            "WHERE ms<? AND seq>(SELECT min(ack,verified) FROM state)";
+            "WHERE ms<? AND seq>(SELECT max(min(ack,verified),coalesce((SELECT through FROM phone_drive " +
+            "WHERE slot=1 AND source=state.source),0)) FROM state)";
     // Display only. The reader runs on LOCAL_IO. Never reuse this estimate
     // in the writer, receipt protocol or cleanup decision.
     private long countedAt, waiting;
@@ -36,7 +39,7 @@ final class PixelRetention {
             if (row.moveToFirst()) data.put("uploadSlots", row.getLong(0));
         }
         if (countedAt == 0 || now < countedAt || now-countedAt >= 60) {
-            try (Cursor count = db.rawQuery(WAITING_SQL, new String[]{Long.toString((now - DAY)*1000)})) {
+            try (Cursor count = db.rawQuery(WAITING_SQL, new String[]{Long.toString((now - KEEP)*1000)})) {
                 if (count.moveToFirst()) {
                     waiting = count.getLong(0);
                     countedAt = now;
@@ -59,22 +62,21 @@ final class PixelRetention {
         return data;
     }
 
-    // Only the authenticated Mac can supply these two independent verified
-    // prefixes. They mean a downloaded, restored Drive copy, never a local ACK.
+    // Both prefixes mean a Drive copy that was read back and compared, never an
+    // upload receipt or a local ACK. Only the authenticated Mac supplies the second.
     // Keep five-minute blocks indefinitely and reuse free pages in place.
-    static boolean prune(SQLiteDatabase db, PixelSync.Reply reply, long now, long pending) {
-        if (!db.inTransaction()) throw new IllegalStateException("Retention needs a verified sync");
-        long through = Math.min(reply.ack, reply.verified);
+    static boolean prune(SQLiteDatabase db, long through, long macVerified, long now, long pending) {
+        if (!db.inTransaction()) throw new IllegalStateException("Retention needs a transaction");
         boolean more = false;
         if (through > 0) {
-            int removed = trim(db, FRAMES_SQL, through, (now - DAY) * 1000, FRAME_LIMIT);
+            int removed = trim(db, FRAMES_SQL, through, (now - KEEP) * 1000, FRAME_LIMIT);
             more = removed == FRAME_LIMIT;
             db.execSQL("UPDATE retention_state SET checked=?,removed=removed+?",
                     new Object[]{now, removed});
         }
         long cutoff = (now - 30 * DAY) / 300 * 300;
         int samples = trim(db, SAMPLES_SQL, pending < 0 ? cutoff : Math.min(cutoff, pending),
-                through, reply.macVerified, SAMPLE_LIMIT);
+                through, macVerified, SAMPLE_LIMIT);
         return more || samples == SAMPLE_LIMIT;
     }
 

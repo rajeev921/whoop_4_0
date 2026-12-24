@@ -44,7 +44,7 @@ import java.util.function.UnaryOperator;
  * cursors. No preference write or UI refresh can advance either cursor. */
 final class PixelStore extends SQLiteOpenHelper {
     // Checked against the packaged manifest by the offline builder.
-    private static final int REPORT_BUILD = 49;
+    private static final int REPORT_BUILD = 50;
     private static final long MIB = 1024L * 1024, DAY = 86400;
     private static final String NAME = "pixel-v1.sqlite";
     private static PixelStore instance;
@@ -1198,8 +1198,11 @@ final class PixelStore extends SQLiteOpenHelper {
         PixelSync.Frame liveProof=null;
         List<String> used=reports.unreported(link, DriveBackup.used(db));
         if (frames.isEmpty() && ack < highest) {
-            recoverable=PhoneArchive.through(db);
-            if (recoverable<=ack || recoverable>highest) throw new RestoreRequired();
+            // Frames go only up to `through`. The Mac may already have imported
+            // later uploads as well, so accept its position up to the last one.
+            long through=PhoneArchive.through(db);
+            recoverable=Math.max(through,scalar(db,"SELECT uploaded FROM drive_progress"));
+            if (through<=ack || recoverable>highest) throw new RestoreRequired();
             // While the Mac restores the missing prefix, a fresh pulse can
             // renew our BLE lease. This packet never moves an archive cursor.
             if (reports.driveAware && mode.equals("live")) {
@@ -1282,6 +1285,26 @@ final class PixelStore extends SQLiteOpenHelper {
     }
 
     void backUpNow() { drive.backUpNow(); }
+
+    private static final int SLICES = 64;
+
+    /** Upload worker only. Removes what is proven to be in Drive while the Mac is away. */
+    void clean() {
+        SQLiteDatabase db = getWritableDatabase();
+        boolean more = PhoneArchive.through(db) > 0;
+        for (int slice = 0; more && slice < SLICES; slice++) {
+            if (slice > 0) SystemClock.sleep(200); // the recorder writes in between
+            db.beginTransactionNonExclusive();
+            try {
+                long pending = deferOpenBlock ? scalar(db, NEXT_PENDING) : -1;
+                // Readings that came from the Mac wait for its next sync.
+                more = PixelRetention.prune(db, PhoneArchive.through(db), 0,
+                        System.currentTimeMillis() / 1000, pending);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+        }
+        refresh(500);
+    }
 
     private JSONArray powerReport(PixelSync.Reports<ReverseSession> reports) {
         long now = SystemClock.elapsedRealtime();
@@ -1376,7 +1399,9 @@ final class PixelStore extends SQLiteOpenHelper {
                 // If the process slept through a block boundary, protect
                 // its inputs until the summary transaction has committed.
                 long pending = deferOpenBlock ? scalar(db, NEXT_PENDING) : -1;
-                moreDue = PixelRetention.prune(db, reply, now, pending);
+                PhoneArchive.advance(db);
+                moreDue = PixelRetention.prune(db, Math.max(Math.min(reply.ack, reply.verified),
+                        PhoneArchive.through(db)), reply.macVerified, now, pending);
             }
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }

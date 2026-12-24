@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="local.straplab.phone" android:versionCode="49" android:versionName="1.47">
+    package="local.straplab.phone" android:versionCode="50" android:versionName="1.48">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false"/>
     <application android:allowBackup="false"
         android:usesCleartextTraffic="false" android:networkSecurityConfig="@xml/trust"
@@ -18,6 +19,12 @@
         android:label="Strap Lab" android:icon="@drawable/strap">
         <service android:name=".RecorderService" android:exported="false"
             android:foregroundServiceType="connectedDevice"/>
+        <receiver android:name=".ResumeReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|smallestScreenSize">
             <intent-filter>

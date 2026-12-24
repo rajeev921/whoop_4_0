@@ -104,7 +104,7 @@ The Pixel records first. The Mac can take over when awake and in range, but leav
 
 **Where setup stops today.** `./setup.sh` prepares two Python environments, the recorder, the phone bridge and the encryption helper. It starts no services. There is no guided command to create the first strap selection, database, Drive binding and archive key together. Replacement Mac registration requires an already paired phone, a verified archive and [explicit permission for background controls](RUN-OFFLINE.md#permission-to-control-the-strap). `./start.sh` only opens a running dashboard. Never use another person's recovery files, credentials or installer to fill these gaps.
 
-Once configured, the Mac backs up about every 15 minutes. The Pixel uploads by itself about once an hour, or sooner when a full file is waiting, and needs no Mac for it once [its own upload links](BACKUPS.md#upload-links-without-the-mac) are set up. The Pixel keeps original frames for at least 24 hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
+Once configured, the Mac backs up about every 15 minutes. The Pixel uploads by itself about once an hour, or sooner when a full file is waiting, and needs no Mac for it once [its own upload links](BACKUPS.md#upload-links-without-the-mac) are set up. The Pixel keeps original frames for at least six hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
 
 ### Measurements and limits
 

@@ -12,6 +12,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
@@ -78,11 +79,30 @@ public final class RecorderService extends Service implements StrapReader.Listen
                 Manifest.permission.POST_NOTIFICATIONS};
     }
 
-    private boolean allowed() {
+    private boolean allowed() { return allowed(this); }
+
+    private static boolean allowed(Context context) {
         for (String p : permissions()) {
-            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
+            if (context.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
         }
         return true;
+    }
+
+    // The mode of a recording the owner started and has not stopped since.
+    private static final String WANTED = "wanted";
+
+    private static SharedPreferences wanted(Context context) {
+        return context.getSharedPreferences("recorder", Context.MODE_PRIVATE);
+    }
+
+    /** After a restart of the phone or an app update. Never a new recording. */
+    static void resume(Context context) {
+        RecordingMode choice = RecordingMode.fromAction(wanted(context).getString(WANTED, null));
+        if (choice == null || running != null || !allowed(context)) return;
+        try { start(context, choice); }
+        catch (IllegalStateException | SecurityException denied) {
+            lastStatus = "Recording did not resume. Tap Record.";
+        }
     }
 
     static void attach(Viewer ui) {
@@ -107,7 +127,12 @@ public final class RecorderService extends Service implements StrapReader.Listen
     }
 
     static void stopRecording() {
-        if (running != null) running.disable();
+        if (running != null) running.stopped();
+    }
+
+    private void stopped() {
+        wanted(this).edit().remove(WANTED).commit();
+        disable();
     }
 
     private Notification notification(String status) {
@@ -134,7 +159,7 @@ public final class RecorderService extends Service implements StrapReader.Listen
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && STOP.equals(intent.getAction())) {
-            disable();
+            stopped();
             return START_NOT_STICKY;
         }
         if (running == this) return stopping ? START_NOT_STICKY : START_REDELIVER_INTENT;
@@ -168,7 +193,9 @@ public final class RecorderService extends Service implements StrapReader.Listen
         main.postDelayed(checkStorage,5000);
         requestLease();
         // Android may redeliver the same active recording after process loss.
-        // No preference, pairing or saved device can authorize a new session.
+        // No pairing or saved device can authorize a new session. The saved mode
+        // only continues one the owner started, until the owner stops it.
+        wanted(this).edit().putString(WANTED, choice.action).apply();
         return START_REDELIVER_INTENT;
     }
 

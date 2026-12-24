@@ -4,9 +4,12 @@
  * The phone sends a signed request and gets single-use links that accept one
  * encrypted file each. The signing key is made here at the first connection,
  * handed out once and kept in the script properties. After a leak or a lost
- * first answer, delete the property 'key' and connect again. This script never
- * sees a recording. Its Drive permission covers only files it created itself,
- * and it cannot read, list or delete anything for the phone.
+ * first answer, delete the property 'key' and connect again. Its Drive permission
+ * covers only files it created itself, and it cannot delete anything.
+ *
+ * Before the phone removes readings that were uploaded, it asks for a check. The
+ * script then reads the encrypted file back from Drive and answers with its
+ * SHA-256. It cannot open the file and never sends it anywhere.
  *
  * The Mac can also borrow this script's short-lived Drive token. That needs a
  * second key which never leaves the Mac except in the request itself. Only its
@@ -18,7 +21,7 @@ const FIELDS = 'id,name,parents,mimeType,ownedByMe,shared,trashed,webViewLink,' 
     'sha256Checksum,size,createdTime,modifiedTime';
 const API = 'https://www.googleapis.com/';
 const FOLDER_TYPE = 'application/vnd.google-apps.folder';
-const CLOCK = 600, PER_CALL = 8, PER_DAY = 400;
+const CLOCK = 600, PER_CALL = 8, PER_DAY = 400, PER_CHECK = 4, MAX_FILE = 32 * 1024 * 1024;
 
 function doGet() {
   return ContentService.createTextOutput('Strap Lab is ready.');
@@ -57,6 +60,8 @@ function answer_(text) {
   if (lend && (names.length || typeof request.lend !== 'string' || !/^[a-f0-9]{64}$/.test(request.lend))) {
     return {error: 'request'};
   }
+  const check = request.check !== undefined;
+  if (check && (lend || request.check !== 1 || !names.length || names.length > PER_CHECK)) return {error: 'request'};
   if (lend && (!MAC || !same_(sha_(request.lend), MAC))) return {error: 'mac'};
   // One request at a time, so a replay or a second new folder cannot slip through.
   const lock = LockService.getScriptLock();
@@ -67,6 +72,11 @@ function answer_(text) {
     cache.put(request.nonce, '1', 2 * CLOCK + 60);
     if (lend) return lend_(request.lend, request.nonce);
     const saved = PropertiesService.getScriptProperties();
+    if (check) {
+      // Reading takes a while and changes nothing, so others need not wait.
+      lock.releaseLock();
+      return check_(saved.getProperty('folder'), names, request.nonce, key);
+    }
     const day = String(Math.floor(now / 86400));
     const spent = saved.getProperty('day') === day ? Number(saved.getProperty('spent')) || 0 : 0;
     if (spent + names.length > PER_DAY) return {error: 'limit'};
@@ -78,6 +88,22 @@ function answer_(text) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// Empty for a file that is not there. Anything unclear fails the whole check.
+function check_(parent, names, nonce, key) {
+  const found = names.map(name => {
+    if (!parent) return '';
+    const listed = drive_('get', 'drive/v3/files?fields=files(id,size)&q=' + encodeURIComponent(
+        "name='" + name + "' and '" + parent + "' in parents and trashed=false"));
+    if (listed.code !== 200) throw new Error('Drive');
+    const files = JSON.parse(listed.response.getContentText()).files;
+    if (!files.length) return '';
+    if (files.length > 1 || !(Number(files[0].size) <= MAX_FILE)) throw new Error('Drive');
+    const read = drive_('get', 'drive/v3/files/' + files[0].id + '?alt=media');
+    return read.code === 200 ? sha_(read.response.getContent()) : '';
+  });
+  return {v: 1, nonce: nonce, checked: found, mac: sign_('checked:' + nonce + ':' + found.join(','), key)};
 }
 
 // Only the very first caller gets a key, so connect right after publishing.

@@ -23,6 +23,7 @@ import pixel_sync
 import recover
 import test_recover
 import vault
+import vault_service
 
 SINCE = 1700000000
 
@@ -165,13 +166,24 @@ class DriveMoveTests(unittest.TestCase):
 
         # A link the phone still held leads into the old folder.
         name = self.phone_file(self.google.find('Pixel', self.google.find(drive_api.ROOT_NAME)), 'full', 8, 2)
-        late = self.move('late')
+        shutil.move(self.root, self.parent/'elsewhere')  # It does not need the local copy.
+        late = vault_service.after_move(self.base)
         self.assertEqual((late['found'], late['added']), (1, 1))
         self.assertRegex(late['repeatAfter'], '^20')
-        with patch.object(drive_move.time, 'time', return_value=drive_move.time.time() + 7 * 86400):
-            self.assertEqual(self.move('late'), dict(found=0, added=0, repeatAfter=None))
         self.assertIn(name, self.tree(drive_api.SCRIPT_ROOT)['Pixel'])
-        self.assertEqual(self.sync()['added'], 0)
+        self.assertIsNone(vault_service.after_move(self.base))  # not every few minutes
+        now = drive_move.time.time()
+        with patch.object(drive_move.time, 'time', return_value=now + 7 * 3600):
+            self.patched__token.side_effect = OSError('no access')
+            self.assertEqual(vault_service.after_move(self.base), 'OSError')
+            self.assertIsNone(vault_service.after_move(self.base))
+            self.patched__token.side_effect = None
+        with patch.object(drive_move.time, 'time', return_value=now + 7 * 86400):
+            self.assertEqual(vault_service.after_move(self.base), dict(found=0, added=0, repeatAfter=None))
+        with patch.object(drive_move.time, 'time', return_value=now + 9 * 86400):
+            self.assertIsNone(vault_service.after_move(self.base))  # finished for good
+        self.assertEqual(self.sync()['onlyHere'], 0)
+        shutil.rmtree(self.parent/'elsewhere')
 
         after = self.binding()
         self.assertEqual(self.move('back')['added'], 1)
@@ -373,7 +385,7 @@ class DriveMoveTests(unittest.TestCase):
         switch = lambda **more: self.move('switch', self.share, **more)
         refused('Run copy first', switch)
         refused('old folder', lambda: self.move('back'))
-        refused('after a switch', lambda: self.move('late'))
+        refused('after a switch', lambda: drive_move.late(self.base))
         self.move('copy')
         with (self.base/'Vault/job.lock').open('a') as busy:
             fcntl.flock(busy, fcntl.LOCK_EX)

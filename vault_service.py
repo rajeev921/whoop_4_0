@@ -178,6 +178,15 @@ def run(base, action='sync', destination=None):
         return stats
 
 
+def after_move(base):
+    """Phone files that still reached a Drive folder the backup has left."""
+    try:
+        import drive_move
+        return drive_move.follow_up(base)
+    except Exception as exc:
+        return type(exc).__name__  # The backup itself is complete.
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     args = sys.argv[1:] or ['sync']
@@ -185,6 +194,8 @@ if __name__ == '__main__':
         raise SystemExit('Use sync, verify or restore NEW_PATH')
     try:
         print(json.dumps(run(BASE, *args)))
+        if args == ['sync'] and (moved := after_move(BASE)):
+            print(json.dumps(dict(late=moved)))
     except BlockingIOError:
         raise SystemExit('Backup already running')
     except Exception as error:

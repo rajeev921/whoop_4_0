@@ -36,7 +36,7 @@ RUNTIMES = (
     ('sleep-runtime', '3.12', 'requirements-mac-sleep.txt'),
 )
 APP_FILES = """
-    station.py continuous.py pixel_sync.py pixel_drive.py phone_drive.py drive_grant.py vault.py vault_service.py
+    station.py continuous.py pixel_sync.py pixel_drive.py phone_drive.py drive_grant.py drive_copy.py drive_move.py vault.py vault_service.py
     drive_api.py retention.py live.py monitor.py monitor.html archive.py lab.py
     ble_recorder.py ownership.py history4.py evidence.py sleep_worker.py collector.py
     patterns.py patterns.html insights.js protocol.py logbook.py phone.py pocket.html

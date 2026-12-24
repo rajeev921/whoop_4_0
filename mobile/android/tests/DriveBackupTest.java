@@ -191,12 +191,16 @@ public final class DriveBackupTest {
     }
 
     private static JSONObject open(byte[] body, byte[] key) throws Exception {
+        return new JSONObject(new String(plain(body, key), StandardCharsets.UTF_8));
+    }
+
+    private static byte[] plain(byte[] body, byte[] key) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
                 new GCMParameterSpec(128, body, 32, 12));
         byte[] zip = cipher.doFinal(body, 44, body.length - 44);
         try (GZIPInputStream input = new GZIPInputStream(new ByteArrayInputStream(zip))) {
-            return new JSONObject(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            return input.readAllBytes();
         }
     }
 
@@ -229,7 +233,7 @@ public final class DriveBackupTest {
             return page;
         };
         DriveBackup.Chunk first = DriveBackup.seal(source, key, 0, frames);
-        check(first.count == 8192 && first.through == 8192);
+        check(first.count == 8192 && first.first == 1 && first.through == 8192);
         check(source.equals(new String(first.body, 0, 32, StandardCharsets.US_ASCII)));
         JSONObject restored = open(first.body, key);
         check(restored.getInt("v") == 1 && source.equals(restored.getString("source")));
@@ -237,7 +241,7 @@ public final class DriveBackupTest {
         check(rows.length() == 8192 && rows.getJSONArray(8191).getInt(0) == 8192);
         check(rows.getJSONArray(0).getString(3).equals("AEs="));
         DriveBackup.Chunk next = DriveBackup.seal(source, key, first.through, frames);
-        check(next.count == 108 && next.through == 8300);
+        check(next.count == 108 && next.first == 8193 && next.through == 8300);
         check(open(next.body, key).getJSONArray("rows").getJSONArray(0).getInt(0) == 8193);
         check(!Arrays.equals(Arrays.copyOfRange(first.body,32,44),Arrays.copyOfRange(next.body,32,44)));
         check(DriveBackup.seal(source, key, 0, (n, id) -> Collections.emptyList()).body.length == 0);
@@ -271,11 +275,21 @@ public final class DriveBackupTest {
         DriveBackup.Chunk gap = DriveBackup.seal(source, key, 0, (n, after) -> Arrays.asList(
                 new PixelSync.Frame(8, 100000L, "hr", new byte[]{0, 60}),
                 new PixelSync.Frame(11, 120000L, "hr", new byte[]{0, 60})));
-        check(gap.more && gap.through == 8);
+        check(gap.more && gap.first == 8 && gap.through == 8);
         try {
             DriveBackup.verify(first.body, 308, receipt);
             throw new AssertionError("Incomplete PUT accepted");
         } catch (IOException expected) { }
+        // A file that does not open to the same readings never leaves the phone.
+        byte[] inside = java.security.MessageDigest.getInstance("SHA-256").digest(plain(first.body, key));
+        DriveBackup.prove(first.body, key, inside);
+        for (byte[][] wrong : new byte[][][]{{first.body, key, new byte[32]}, {next.body, key, inside},
+                {first.body, new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, inside}}) {
+            try {
+                DriveBackup.prove(wrong[0], wrong[1], wrong[2]);
+                throw new AssertionError("Unproven file accepted");
+            } catch (java.security.GeneralSecurityException expected) { }
+        }
         first.body[47] ^= 1;
         try {
             open(first.body, key);

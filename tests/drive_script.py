@@ -1,5 +1,6 @@
 """Run the Google script in an offline browser against a pretend Drive."""
 import hashlib
+import hmac
 import json
 from pathlib import Path
 import sys
@@ -14,7 +15,7 @@ import phone_drive
 
 SCRIPT = HERE.parent/'mobile/drive/Code.gs'
 FAKES = """(() => {
-  window.calls = []; window.fail = null; window.folders = [];
+  window.calls = []; window.fail = null; window.folders = []; window.stored = [];
   const cache = {}, saved = {};
   const bytes = text => [...new TextEncoder().encode(text)], signed = list => list.map(b => b > 127 ? b - 256 : b);
   // Plain SHA-256, because the browser's own is asynchronous and Google's is not.
@@ -50,19 +51,23 @@ FAKES = """(() => {
   window.ScriptApp = {getOAuthToken: () => 'owner-token'};
   let ids = 0;
   window.Utilities = {DigestAlgorithm: {SHA_256: 'sha'}, getUuid: () => 'uuid' + ids++,
-    computeDigest: (kind, text) => { window.seed = [kind, text]; return signed(sha(bytes(text))); },
+    computeDigest: (kind, text) => { window.seed = [kind, text]; return signed(sha(typeof text === 'string' ? bytes(text) : text.map(b => b & 255))); },
     computeHmacSha256Signature: (text, key) => {
       const pad = x => Array.from({length: 64}, (_, i) => (bytes(key)[i] || 0) ^ x);
       return signed(sha([...pad(92), ...sha([...pad(54), ...bytes(text)])])); }};
   window.ContentService = {MimeType: {JSON: 'json'},
     createTextOutput: text => ({text, setMimeType() { return this; }})};
   const reply = (code, body, headers) => ({getResponseCode: () => code,
-    getContentText: () => JSON.stringify(body), getHeaders: () => headers || {}});
+    getContent: () => signed(body), getContentText: () => JSON.stringify(body), getHeaders: () => headers || {}});
   window.UrlFetchApp = {fetch: (url, o) => {
     calls.push({url, method: o.method, payload: o.payload && JSON.parse(o.payload), headers: o.headers});
     if (fail && fail[0].test(url) && (!fail[2] || fail[2] === o.method)) return reply(fail[1], fail[3] || {});
     if (url.includes('/upload/')) return reply(200, {}, {Location:
       'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=s' + calls.length});
+    const media = url.match(/files\\/([^?]+)\\?alt=media$/);
+    if (media) { const f = stored.find(f => f.id === media[1]); return f ? reply(200, f.data) : reply(404, {}); }
+    const one = decodeURIComponent(url).match(/name='([^']+slp)' and '([^']+)' in parents/);
+    if (one) return reply(200, {files: stored.filter(f => !f.trashed && f.name === one[1] && f.parent === one[2])});
     const id = url.match(/files\\/([^?]+)\\?/);
     if (id) { const f = folders.find(f => f.id === id[1]); return f ? reply(200, f) : reply(404, {}); }
     if (o.method === 'get') return reply(200, {files: folders.filter(f => !f.trashed)});
@@ -156,6 +161,43 @@ def main():
         assert ask(names)[1:3] == (dict(error='limit'), [])
         page.evaluate("saved.day = '1'")
         assert len(ask(names)[1]['links']) == 2 and page.evaluate('saved.spent') == '2'
+
+        # A check reads the stored file. Its answer is signed and spends no link.
+        def check(asked, **how):
+            nonce, reply, calls, _ = ask(asked, check=1, **how)
+            assert not any('/upload/' in c['url'] or c['method'] != 'get' for c in calls)
+            if 'error' in reply:
+                return reply['error']
+            assert set(reply) == {'v', 'nonce', 'checked', 'mac'} and reply['nonce'] == nonce
+            text = f"checked:{nonce}:{','.join(reply['checked'])}"
+            assert reply['mac'] == hmac.digest(KEY.encode(), text.encode(), 'sha256').hex()
+            return reply['checked']
+        data = bytes(range(256))*3
+        good = hashlib.sha256(data).hexdigest()
+        parent = page.evaluate('saved.folder')
+        page.evaluate('([a, b, parent, data]) => { stored = [{id: "f1", name: a, parent, data, size: "768"},'
+                      ' {id: "f2", name: b, parent: "elsewhere", data, size: "768"}]; }',
+                      [*names, parent, list(data)])
+        spent = page.evaluate('saved.spent')
+        assert check(names) == [good, ''] and check(names[::-1]) == ['', good]
+        page.evaluate('stored[0].data[5] ^= 1')
+        assert check(names[:1]) == [hashlib.sha256(bytes([*data[:5], data[5] ^ 1, *data[6:]])).hexdigest()]
+        page.evaluate('stored[0].trashed = true')
+        assert check(names[:1]) == ['']
+        page.evaluate('stored[0].trashed = false; stored.push({...stored[0], id: "f3"})')
+        assert check(names[:1]) == 'drive'
+        page.evaluate('stored.pop(); stored[0].size = "99999999"')
+        assert check(names[:1]) == 'drive'
+        page.evaluate('stored[0].size = "768"')
+        for status, expected in ((500, 'busy'), (429, 'busy'), (403, 'drive')):
+            for place in ('alt=media', 'parents'):
+                page.evaluate('([p, s]) => { fail = [RegExp(p), s]; }', [place, status])
+                assert check(names[:1]) == expected
+        page.evaluate('fail = null')
+        assert check([f'{i:032x}.slp' for i in range(5)]) == check([]) == 'request'
+        assert check(names, key='00'*32) == 'key' and check(names, now=time.time()-700) == 'clock'
+        assert ask(names, check=2)[1] == ask(names, check=None)[1] == ask(check=1, lend=mac)[1] == dict(error='request')
+        assert page.evaluate('saved.spent') == spent
 
         # Without a fingerprint nothing is lent, and only the matching key gets it.
         assert ask(lend=mac)[1] == dict(error='mac')

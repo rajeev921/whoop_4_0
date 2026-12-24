@@ -13,7 +13,7 @@ Tap **Record** and choose how the phone may use Bluetooth for this session. **Ca
 
 Allow Nearby devices and notifications when prompted. On first use, confirm the physical device when **Use this strap?** appears. The phone saves the selection for later connections. Pairing and a saved selection never grant permission to send proprietary controls. Choose **Allow controls** to keep using the full sensor features of an existing installation.
 
-The service can record away from the Mac with the screen locked. Your choice covers automatic reconnects and handoffs for this recording. Use **Stop recording** in the app or notification to release Bluetooth. Tap **Record** again to change modes or restart after reboot or force stop. A dropped connection can prevent a stream stop from reaching the strap. The phone retries that cleanup only during an authorized **Allow controls** session. The Mac has separate recording settings.
+The service can record away from the Mac with the screen locked. Your choice covers automatic reconnects and handoffs for this recording. Use **Stop recording** in the app or notification to release Bluetooth. Since 1.48 a recording you have not stopped continues by itself after the phone restarts or the app is updated. Tap **Record** again to change modes or after a force stop. A dropped connection can prevent a stream stop from reaching the strap. The phone retries that cleanup only during an authorized **Allow controls** session. The Mac has separate recording settings.
 
 ## Recording and battery use
 

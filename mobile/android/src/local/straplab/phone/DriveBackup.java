@@ -12,12 +12,14 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.DigestOutputStream;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -32,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 import javax.crypto.Cipher;
@@ -54,9 +57,9 @@ final class DriveBackup {
     // Send a file once it is full, or an hour after Drive coverage last moved.
     static final long HOLD = 3600;
     private static final int MAX_DEAD_LINKS = 24;
-    // macBase only grows, and only from a restored Drive copy. An upload may
-    // start after it. It is never permission to delete a frame here.
-    static final String AFTER = "SELECT max(uploaded,coalesce((SELECT macBase FROM phone_drive " +
+    // Both only grow, and only from a Drive copy that was read back. An upload may
+    // start after them.
+    static final String AFTER = "SELECT max(uploaded,coalesce((SELECT max(macBase,through) FROM phone_drive " +
             "WHERE slot=1 AND source=(SELECT source FROM state)),0)) FROM drive_progress";
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final PixelStore store;
@@ -68,7 +71,7 @@ final class DriveBackup {
     private final SharedPreferences quota;
     private int failures;
     // Failed requests to the owner's script in a row, kept across restarts with
-    // the last success. Links from the Mac bridge a failure.
+    // the last success. After that many, links from the Mac bridge the failure.
     private static final int SCRIPT_TRIES = 3;
     private static final long SCRIPT_FRESH = 86400;
     private boolean savedQuota;
@@ -335,8 +338,58 @@ final class DriveBackup {
         return Math.min(INTERVAL, first << Math.min(failures, 5));
     }
 
+    private static final int CHECK_FILES = 3, CHECK_CALLS = 8;
+    private long checkAt;
+
+    /**
+     * Frees the phone by itself, with or without the Mac. The owner's script reads
+     * an upload back from Drive, and only then may its frames go. Every step may
+     * fail: the frames stay, and the next check starts where this one ended.
+     */
+    private void tidy() {
+        try {
+            SQLiteDatabase db = store.getWritableDatabase();
+            long current = now();
+            db.beginTransactionNonExclusive();
+            try {
+                PhoneArchive.advance(db);
+                closeGap(db, current);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+            DriveAccess access = DriveAccess.load(db);
+            if (access != null && (current >= checkAt || checkAt > current + INTERVAL)) {
+                for (int call = 0; call < CHECK_CALLS; call++) {
+                    List<PhoneArchive.Upload> due = PhoneArchive.due(db, now(), CHECK_FILES);
+                    if (due.isEmpty() || !online()) break;
+                    checkAt = now() + INTERVAL; // after a failure
+                    List<String> names = new ArrayList<>();
+                    for (PhoneArchive.Upload one : due) names.add(one.file);
+                    if (!PhoneArchive.checked(db, due, access.check(names, now()))) break;
+                    checkAt = 0;
+                }
+            }
+        } catch (IOException | GeneralSecurityException | JSONException | RuntimeException unavailable) {
+            // Nothing was proven, so nothing goes.
+        }
+        try { store.clean(); }
+        catch (RuntimeException unavailable) { } // the next check repeats it
+    }
+
+    /** The Mac gets as long as the frames stay anyway. Then they go out again through the script. */
+    private void closeGap(SQLiteDatabase db, long current) {
+        long end = PhoneArchive.through(db), since = quota.getLong("gapSince", 0);
+        if (!PhoneArchive.gap(db, end)) {
+            if (since != 0) quota.edit().remove("gapSince").remove("gapAt").apply();
+        } else if (since == 0 || since > current || quota.getLong("gapAt", -1) != end) {
+            quota.edit().putLong("gapSince", current).putLong("gapAt", end).apply();
+        } else if (current - since >= PixelRetention.KEEP && independent(db)) {
+            PhoneArchive.again(db, end + 1);
+        }
+    }
+
     private void upload(int minimum) {
         if (retry.at != 0) return;
+        tidy();
         upload(minimum,0);
         if (retry.at==0) periodic();
     }
@@ -353,7 +406,7 @@ final class DriveBackup {
         if (retry.at != 0) return;
         try {
             SQLiteDatabase db = store.getWritableDatabase();
-            String slot = null, target = null;
+            String slot = null, target = null, file = null;
             byte[] key = null;
             long after = PixelStore.scalar(db, AFTER), expiry = 0;
             long covered = covered(db, after);
@@ -379,7 +432,9 @@ final class DriveBackup {
                 try {
                     key = PhoneArchive.secret(db);
                     if (key != null) {
-                        target = access.link(now());
+                        DriveAccess.Link link = access.link(now());
+                        target = link.url;
+                        file = link.name;
                         expiry = now() + 3600;
                         quota.edit().putInt("scriptFailures", 0).putLong("scriptAt", now()).apply();
                     }
@@ -389,13 +444,15 @@ final class DriveBackup {
                             Math.min(SCRIPT_TRIES, quota.getInt("scriptFailures", 0) + 1)).apply();
                 }
             }
+            // The phone cannot prove what goes through a link from the Mac. One failed
+            // request is no reason to use it.
+            if (refused != null && independent(db)) throw unavailable(refused);
             for (int dead = 0; target == null || slot != null; dead++) {
                 try (Cursor row = db.rawQuery("SELECT id,url,secret,expires FROM drive_slots " +
                         "WHERE url IS NOT NULL AND expires>? ORDER BY expires DESC,rowid DESC LIMIT 1",
                         new String[]{Long.toString(now() + 60)})) {
                     if (!row.moveToFirst()) {
-                        if (refused instanceof UploadFailure) throw (UploadFailure)refused;
-                        if (refused != null) throw new IOException("Script unavailable");
+                        if (refused != null) throw unavailable(refused);
                         flush = false;
                         status = "\nDrive · waiting for Mac upload slots";
                         return;
@@ -431,6 +488,10 @@ final class DriveBackup {
             db.beginTransactionNonExclusive();
             try {
                 db.execSQL("UPDATE drive_progress SET uploaded=?", new Object[]{chunk.through});
+                // The script can read back only what came through its own link.
+                // The Mac checks the others.
+                if (file != null) db.execSQL(PhoneArchive.UPLOADED, new Object[]{file, chunk.first,
+                        chunk.through, hash(chunk.body), now() + PixelRetention.KEEP - INTERVAL});
                 db.execSQL("UPDATE retention_state SET uploadedAt=?", new Object[]{now()});
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
@@ -472,6 +533,10 @@ final class DriveBackup {
         }
     }
 
+    private static IOException unavailable(Exception refused) {
+        return refused instanceof UploadFailure ? (UploadFailure)refused : new IOException("Script unavailable");
+    }
+
     private static void spend(SQLiteDatabase db, String slot) {
         db.execSQL("UPDATE drive_slots SET secret=NULL,url=NULL WHERE id=?", new Object[]{slot});
     }
@@ -482,11 +547,12 @@ final class DriveBackup {
 
     static final class Chunk {
         final byte[] body;
-        final long through;
+        final long first, through;
         final int count;
         final boolean more;
-        Chunk(byte[] body, long through, int count, boolean more) {
+        Chunk(byte[] body, long first, long through, int count, boolean more) {
             this.body = body;
+            this.first = first;
             this.through = through;
             this.count = count;
             this.more = more;
@@ -514,10 +580,11 @@ final class DriveBackup {
             throws IOException, GeneralSecurityException {
         if (!source.matches("[0-9a-f]{32}") || key.length != 32) throw new IllegalArgumentException();
         Compressed payload = new Compressed();
-        long last = after;
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        long first = 0, last = after;
         int count = 0, plain = 0;
         boolean more = false;
-        try (GZIPOutputStream zip = new GZIPOutputStream(payload, 16384)) {
+        try (OutputStream zip = new DigestOutputStream(new GZIPOutputStream(payload, 16384), digest)) {
             zip.write(("{\"v\":1,\"source\":\"" + source + "\",\"rows\":[")
                     .getBytes(StandardCharsets.UTF_8));
             chunk: while (count < MAX_ROWS) {
@@ -530,7 +597,8 @@ final class DriveBackup {
                         more = true;
                         break chunk;
                     }
-                    if (count != 0) zip.write(',');
+                    if (count == 0) first = row.seq;
+                    else zip.write(',');
                     zip.write(encoded);
                     plain += encoded.length + 1;
                     count++;
@@ -542,8 +610,23 @@ final class DriveBackup {
             zip.write(']');
             zip.write('}');
         }
-        return new Chunk(count == 0 ? new byte[0] : payload.encrypt(source, key), last, count,
-                more || count == MAX_ROWS);
+        byte[] body = count == 0 ? new byte[0] : payload.encrypt(source, key);
+        if (count != 0) prove(body, key, digest.digest());
+        return new Chunk(body, first, last, count, more || count == MAX_ROWS);
+    }
+
+    /** Opens the sealed file again. Later a matching copy in Drive is enough to
+     * remove its frames, so what is inside must be right before it leaves. */
+    static void prove(byte[] body, byte[] key, byte[] expected) throws IOException, GeneralSecurityException {
+        Cipher aes = Cipher.getInstance("AES/GCM/NoPadding");
+        aes.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, body, 32, 12));
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] part = new byte[16384];
+        try (InputStream in = new GZIPInputStream(new ByteArrayInputStream(
+                aes.doFinal(body, 44, body.length - 44)), 16384)) {
+            for (int n; (n = in.read(part)) > 0; ) digest.update(part, 0, n);
+        }
+        if (!MessageDigest.isEqual(expected, digest.digest())) throw new GeneralSecurityException("Sealed file differs");
     }
 
     static URI checkUrl(String value) {
