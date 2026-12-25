@@ -40,7 +40,7 @@ APP_FILES = """
     drive_api.py retention.py live.py monitor.py monitor.html archive.py lab.py
     ble_recorder.py ownership.py history4.py evidence.py sleep_worker.py collector.py
     patterns.py patterns.html insights.js protocol.py logbook.py phone.py pocket.html
-    exchange.py dashboard.html PROJECT-GOAL.md coach.py coach.html coach.js staging.py
+    exchange.py localzone.py dashboard.html PROJECT-GOAL.md coach.py coach.html coach.js staging.py
     sleepmodel.py stages.json alarm4.py channels.html NOTICE.md mobile/power_report.py
 """.split()
 PHONE_FILES = 'bridge.py discover.py outbound.py pair_page.py setup_phone.py'.split()
@@ -89,7 +89,7 @@ def verify_software(base):
 
 def prepare(base):
     """Use a disposable sibling for builds. Never replace a partial or live tree."""
-    require(not os.path.lexists(base), 'Destination already exists. Nothing overwritten.')
+    require(not os.path.lexists(base), 'Strap Lab is already installed here. Nothing overwritten. See ./setup.sh status')
     uv, swift = tool('uv'), tool('swiftc')
     base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base.parent, prefix='.strap-build-') as tmp:
@@ -114,7 +114,7 @@ def prepare(base):
         for child in list(stage.iterdir()):
             child.rename(base/child.name)
     print('Prepared two isolated runtimes, recorder, Pixel bridge and encryption helper.')
-    print('No services started. Recover your private files and verified archive next.')
+    print('No services started. Next: ./setup.sh strap for a new installation, or RECOVERY.md to restore one.')
 
 
 def private(path, directory=False):

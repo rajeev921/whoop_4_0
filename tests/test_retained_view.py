@@ -6,16 +6,19 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import archive
+import localzone
 import monitor
 import ownership
 import protocol
 import retention
 
 DAY = 86400
-MIDNIGHT = datetime(2024, 7, 10, tzinfo=ZoneInfo('Europe/Berlin')).timestamp()
+BERLIN = ZoneInfo('Europe/Berlin')
+MIDNIGHT = datetime(2024, 7, 10, tzinfo=BERLIN).timestamp()
 NOW = MIDNIGHT + 40 * DAY
 
 
@@ -42,7 +45,8 @@ class RetainedView(unittest.TestCase):
     def report(self):
         with closing(archive.readonly(self.store.path)) as db:
             db.execute('PRAGMA query_only=ON')
-            return monitor.overview(db, {}, span=300, now=NOW)
+            with patch.object(localzone, 'ZONE', BERLIN):
+                return monitor.overview(db, {}, span=300, now=NOW)
 
     def test_absent_table(self):
         self.db.commit()

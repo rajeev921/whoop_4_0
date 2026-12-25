@@ -9,6 +9,7 @@ from unittest.mock import patch
 import archive
 import history4
 import ownership
+import pixel_sync
 import protocol as p
 
 
@@ -467,6 +468,123 @@ class Guard(unittest.TestCase):
                 self.assertIsNone(self.r.plan.get('pending'))
                 self.r = history4.Recovery(self.store, {}, self.r.replay)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 50)
+
+    def first_start(self, positions=(0, 0, 222, 100, 3, 131072, 0, 0)):
+        """A new owner without any saved position."""
+        with self.db:
+            self.db.execute("DELETE FROM meta WHERE k='history4'")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('history_enroll',?)", (str(self.store.since),))
+        self.r = history4.Recovery(self.store, {})
+        for seq, (code, body) in enumerate([
+                (7, b'\x01'+struct.pack('<4I', 41, 17, 4, 0)+bytes(54)), (11, struct.pack('<I', self.t)+bytes(7)),
+                (34, b'\x01'+struct.pack('<8I', *positions)+bytes(34)), (22, b'')]):
+            command = self.r.poll(seq, 1+seq*.2, True)
+            if command is None:
+                return
+            self.assertEqual(command[6], code)
+            self.r.receive(p.RESPONSE, p.frame(bytes([36, 0, code, seq, 1])+body), self.t)
+        self.r.receive(p.DATA, p.frame(bytes([49, 0, 1])+bytes(37)), self.t)
+
+    def saved(self, key):
+        return self.db.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+
+    def fill(self, first, count=50):
+        for n in range(count):
+            self.r.receive(p.DATA, p.frame(bytes([47, 24, 0])+struct.pack('<II', n, first+n)+bytes(85)), self.t)
+        self.batch(n=0)
+
+    def test_first_start_saves_from_the_oldest_unread_page(self):
+        self.first_start()
+        self.assertIsNone(self.saved('history_enroll'))
+        plan = json.loads(self.saved('history4')[0])
+        self.assertEqual([plan[k] for k in ('limit', 'cursor', 'wrap', 'pending', 'backedUp', 'archive_after')],
+                         [99, 100, 3, None, 0, True])
+        self.fill(self.t-55)
+        self.assertEqual(self.r.poll(4, 2, True), p.command(23, 4, b'\x01'+struct.pack('<II', 105, 3)))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets WHERE kind='history'").fetchone(), (50,))
+        self.assertEqual(self.r.plan['pending'], 105)
+
+    def ended(self):
+        self.assertIsNone(self.r.poll(4, 2, True))
+        self.assertFalse(self.r.active)
+        plan = json.loads(self.saved('history4')[0])
+        self.assertEqual([plan.get(k) for k in ('finished', 'older', 'pending', 'backedUp', 'cleared')],
+                         [True, True, None, 0, 0])
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM packets').fetchone(), (0,))
+        # The phone link must not take the strap for it again, now or after a hold.
+        for later in (0, 7*3600, 30*86400):
+            self.assertFalse(pixel_sync._history_available(self.db, self.t+later))
+        state = {}
+        again = history4.Recovery(self.store, state)
+        self.assertFalse(again.active or again.retry_due(1e9))
+        with self.db:  # as first_run.py does when the owner asks once more
+            self.db.execute("DELETE FROM meta WHERE k='history4'")
+            self.db.execute("INSERT INTO meta VALUES('history_enroll',?)", (str(self.store.since),))
+        self.assertTrue(again.retry_due(1e9+9))
+        self.assertIn('before the start date', state['historyStatus'])
+
+    def test_first_start_ends_at_older_readings(self):
+        self.first_start()
+        self.fill(self.t-70)  # the first ten are from before the collection start
+        self.ended()
+
+    def test_first_start_ends_at_older_events(self):
+        self.first_start()
+        self.r.receive(p.DATA, p.frame(bytes([48, 0, 1, 0])+struct.pack('<I', self.t-70)+bytes(20)), self.t)
+        self.fill(self.t-55)
+        self.ended()
+
+    def test_later_clock_break_does_not_end_history(self):
+        self.first_start()
+        self.r.plan['backedUp'] = 9
+        self.r.save()
+        self.fill(self.t-70)
+        self.assertIsNone(self.r.poll(4, 2, True))
+        self.assertNotIn('finished', json.loads(self.saved('history4')[0]))
+        self.assertTrue(self.saved('history_hold'))
+
+    def test_request_is_seen_during_a_running_connection(self):
+        with self.db:
+            self.db.execute("DELETE FROM meta WHERE k='history4'")
+        idle = history4.Recovery(self.store, {})
+        self.assertFalse(idle.active or idle.retry_due(10))
+        with self.db:
+            self.db.execute("INSERT INTO meta VALUES('history_enroll',?)", (str(self.store.since),))
+        self.assertFalse(idle.retry_due(12))
+        self.assertTrue(idle.retry_due(16))
+        self.assertTrue(history4.Recovery(self.store, {}).active)
+
+    def test_first_start_accepts_an_event_page(self):
+        self.first_start((0, 0, 222, 100, 3, 131072, 0, 0))
+        for n in range(3):
+            self.r.receive(p.DATA, p.frame(bytes([48, n, 1, 0])+struct.pack('<I', self.t-50+n)+bytes(20)), self.t)
+        self.batch(n=0, cursor=101)
+        for _ in range(2):
+            command = self.r.poll(4, 2, True)
+            if command:
+                break
+            replay = self.r.replay
+            self.r = history4.Recovery(self.store, {}, replay)
+            self.start()
+            for n in range(3):
+                self.r.receive(p.DATA, p.frame(bytes([48, n, 1, 0])+struct.pack('<I', self.t-50+n)+bytes(20)), self.t)
+            self.batch(n=0, cursor=101)
+        self.assertEqual(command[6], 23)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM history_aux').fetchone(), (3,))
+
+    def test_first_start_waits_for_a_usable_position(self):
+        for positions in ((0, 0, 222, 1, 3, 131072, 0, 0), (0, 0, 5, 9, 0, 131072, 0, 0), (0, 0, 222, 100, 3, 4096, 0, 0)):
+            with self.subTest(positions=positions):
+                self.first_start(positions)
+                self.assertFalse(self.r.active)
+                self.assertIsNone(self.saved('history4'))
+                self.assertTrue(self.saved('history_enroll'))
+
+    def test_first_start_needs_the_matching_request(self):
+        with self.db:
+            self.db.execute("DELETE FROM meta WHERE k='history4'")
+            self.db.execute("INSERT INTO meta VALUES('history_enroll','1.0')")
+        self.assertFalse(history4.Recovery(self.store, {}).active)
 
     def test_unproven_break_leaves_the_strap_to_the_phone(self):
         for second in (19418, 19378, 19480, 0x10000):  # same, too far back, ahead of its clock, too wide

@@ -14,6 +14,7 @@ import patterns
 import protocol
 
 DAY='2026-12-01'
+BERLIN='Europe/Berlin'
 APPLE="""<?xml version="1.0"?>
 <!DOCTYPE HealthData [<!ELEMENT HealthData ANY>]>
 <HealthData>
@@ -73,24 +74,24 @@ class Studio(unittest.TestCase):
     def test_apple_preview_scope_and_repeat(self):
         self.xml.write_text(APPLE)
         def run(apply):
-            return exchange.import_file(self.db,self.xml,['weight'],apply)
+            return exchange.import_file(self.db,self.xml,['weight'],apply,BERLIN)
         self.assertEqual(run(False)['recognized'],{'weight':1})
-        self.assertFalse(patterns.build(self.db,1,until=DAY)['external'])
+        self.assertFalse(patterns.build(self.db,1,until=DAY,tz=BERLIN)['external'])
         self.assertEqual(run(True)['inserted'],1)
         self.assertEqual(run(True)['inserted'],0)
-        readings=patterns.build(self.db,1,until=DAY)['external'][DAY]['readings']
+        readings=patterns.build(self.db,1,until=DAY,tz=BERLIN)['external'][DAY]['readings']
         self.assertEqual(readings,[dict(key='weight',time='00:05',value=79.379)])
 
     def test_import_rollback(self):
         self.xml.write_text(APPLE.replace('count/min','badunit'))
         with self.assertRaises(ValueError):
             exchange.import_file(self.db,self.xml,['weight','breaths'],True)
-        self.assertFalse(patterns.build(self.db,1,until=DAY)['external'])
+        self.assertFalse(patterns.build(self.db,1,until=DAY,tz=BERLIN)['external'])
 
     def test_tcx(self):
         self.xml.write_text(TCX)
-        self.assertEqual(exchange.import_file(self.db,self.xml,['workout'],True)['inserted'],1)
-        e=patterns.build(self.db,1,until=DAY)['external'][DAY]
+        self.assertEqual(exchange.import_file(self.db,self.xml,['workout'],True,BERLIN)['inserted'],1)
+        e=patterns.build(self.db,1,until=DAY,tz=BERLIN)['external'][DAY]
         self.assertEqual(e['workouts'],[dict(time='11:00',laps=2,hr=130,sport='Running',seconds=900,km=2)])
         self.assertNotIn('Latitude',self.db.execute('SELECT payload FROM external').fetchone()[0])
         self.assertFalse(archive.info(self.db)['counts'])
@@ -135,7 +136,7 @@ class Studio(unittest.TestCase):
             self.assertNotIn(b'/*INSIGHTS*/',page)
             self.assertIn(b'function scorecard()',page)
             target=Path(self.temp.name)/'snapshot.html'
-            patterns.snapshot(patterns.build(self.db,1,until=DAY),target)
+            patterns.snapshot(patterns.build(self.db,1,until=DAY,tz=BERLIN),target)
             self.assertNotIn(row['value']['note'],target.read_text())
         finally:
             http.shutdown()

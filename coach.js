@@ -5,7 +5,14 @@ if(review)return;
 const daily=el('daily'),msg=el('coachMsg');
 const fixed=!!portableData;
 const text=(x,s='')=>x==null?'—':number(x)+s;
-const clock=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Berlin',hour:'2-digit',minute:'2-digit'});
+// Reports name the zone their days and times belong to. Until then use this browser's.
+let zone='UTC',clock;
+const useZone=name=>{
+ try{clock=new Intl.DateTimeFormat('en-GB',{timeZone:name,hour:'2-digit',minute:'2-digit'});zone=name}
+ catch{if(!clock)useZone('UTC')}
+};
+useZone(Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC');
+const place=()=>zone.split('/').at(-1).replaceAll('_',' ');
 const local=t=>clock.format(t*1000);
 const colors=['#c2cac4','#6bb8ad','#26836a','#d3ac50','#df773b','#a84a4f'];
 /*/phone*/const activities=`Walking|Running|Trail running|Treadmill|Hill running|Sprint intervals|Track running|Road running|Ultra running|Cross country running|Race walking|Hiking|Backpacking|Rucking|Orienteering|Nordic walking|Stair climbing|Stair machine|Elliptical|Jump rope|Rowing machine|Ski erg|Assault bike|Spinning|Cycling|Road cycling|Gravel cycling|Mountain biking|BMX|Track cycling|Bike commuting|E-bike riding|Hand cycling|Triathlon|Duathlon|Aquathlon|Swimming|Open water swimming|Lap swimming|Water aerobics|Water polo|Artistic swimming|Surfing|Kitesurfing|Windsurfing|Bodyboarding|Paddleboarding|Rowing|Sculling|Sailing|Dragon boat|Canoeing|Kayaking|Rafting|Wakeboarding|Water skiing|Snorkeling|Diving|Alpine skiing|Cross-country skiing|Backcountry skiing|Snowboarding|Snowshoeing|Ice skating|Speed skating|Figure skating|Ice hockey|Curling|Sledding|Roller skating|Inline skating|Skateboarding|Longboarding|Scootering|Bouldering|Rock climbing|Indoor climbing|Mountaineering|Ice climbing|Gymnastics|Trampoline|Parkour|Dance|Ballet|Hip hop dance|Salsa|Ballroom dance|Zumba|Barre|Yoga|Hot yoga|Power yoga|Yin yoga|Pilates|Reformer Pilates|Stretching|Mobility|Foam rolling|Physical therapy|Tai chi|Qigong|Meditation|Breathwork|Boxing|Kickboxing|Karate|Judo|Taekwondo|Brazilian jiu-jitsu|Wrestling|Muay Thai|Martial arts|Fencing|Soccer|Indoor soccer|American football|Australian football|Rugby union|Rugby league|Touch rugby|Basketball|Wheelchair basketball|Netball|Volleyball|Beach volleyball|Handball|Baseball|Softball|Cricket|Field hockey|Floorball|Lacrosse|Ultimate frisbee|Disc golf|Golf|Mini golf|Tennis|Table tennis|Pickleball|Padel|Squash|Badminton|Racquetball|Bowling|Horse riding|Polo|Dog walking|Gardening|Yard work|Housework|Carrying groceries|Functional training|Circuit training|HIIT|Boot camp|Calisthenics|Weightlifting|Powerlifting|Bodybuilding|Resistance bands|Kettlebell training|Suspension training|Squat|Front squat|Goblet squat|Split squat|Deadlift|Romanian deadlift|Bench press|Overhead press|Incline press|Push-up|Pull-up|Chin-up|Dip|Bent-over row|Seated row|Biceps curl|Hammer curl|Triceps extension|Lateral raise|Leg press|Leg extension|Hamstring curl|Lunge|Hip thrust|Calf raise|Plank|Burpee|Sit-up|Kettlebell swing|Farmer carry|Battle ropes`.split('|');
@@ -337,7 +344,7 @@ function stressSeries(c){
  });
  return [points,activeLabels];
 }
-const wakeDate=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Berlin',weekday:'short',day:'numeric',month:'short'});
+const wakeDate=new Intl.DateTimeFormat('en-GB',{timeZone:'UTC',weekday:'short',day:'numeric',month:'short'});
 const sleepSpan=x=>local(x.start)+'–'+local(x.end);
 const sleepTime=minutes=>Math.floor(Math.round(minutes)/60)+'h '+Math.round(minutes)%60+'m';
 const sleepTotal=n=>n.totalAsleep??(n.complete&&n.source!=='planned'?n.asleep:null);
@@ -462,12 +469,13 @@ function renderNight(night,dateLabel,diagnostics,phone=[],reportAt){
 }
 function render(c, diagnostics=null){
  snapshot=c;daily.hidden=false;
+ if(c.zone){useZone(c.zone);const at=el('wakeZone');if(at)at.textContent=place()}
  const openToday=i=>{
   if(i===1){reviewedNight=null;renderNights(c,diagnostics)}
   navigateCoach(i);
  };
  const d=c.today, night=d.sleep, tr=d.training, v=c.current;
- el('dayStamp').textContent=d.date+' · Berlin · '+(diagnostics?local(c.now):fixed?'offline':'updated '+local(c.now));
+ el('dayStamp').textContent=d.date+' · '+place()+' · '+(diagnostics?local(c.now):fixed?'offline':'updated '+local(c.now));
  const recCol=d.recovery==null?'#176f5e':d.recovery>=67?'#14825c':d.recovery>=34?'#d49b38':'#c8524a';
  const strCol=c.stress==null?'#246e63':c.stress<1.2?'#14825c':c.stress<2.1?'#d49b38':'#c8524a';
  const progress=d.recoveryNextNights;
@@ -555,8 +563,8 @@ function render(c, diagnostics=null){
  if(diagnostics){
   diagnostics.night.hidden=band.hidden;
   const interval=raw && Number.isFinite(raw.start) && raw.total>0 ?
-   local(raw.start)+'–'+local(raw.start+raw.total)+' Berlin' :
-   (observed?local(night.start)+'–'+local(night.end)+' Berlin':'Recent hour');
+   local(raw.start)+'–'+local(raw.start+raw.total)+' '+place() :
+   (observed?local(night.start)+'–'+local(night.end)+' '+place():'Recent hour');
   diagnostics.night.innerHTML='<h2>Sensor coverage · Mac report</h2><small>'+esc(d.date)+' · '+
    interval+' · '+(observed?'Main sleep':'Recent hour')+
    '</small>'+paired+'<small>Coverage counts seconds with matching motion and optical packets. See Strap status for live Pixel readings.</small>'+

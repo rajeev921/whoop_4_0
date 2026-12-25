@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import json
+import localzone
 import logbook
 import exchange
 import math
@@ -17,7 +18,7 @@ import time
 from zoneinfo import ZoneInfo
 
 FIELDS = 't slot hr rmssd motion temp green seconds source off rrPairs reason'.split()
-TZ = 'Europe/Berlin'
+TZ = localzone.local_name()
 SOURCES = ('history', 'standard', 'realtime', 'phone', 'motion')
 VECTORS = ('gx','gy','gz')
 EMPTY = (None, None, None)

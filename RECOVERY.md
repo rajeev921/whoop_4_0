@@ -1,5 +1,7 @@
 # Recover Strap Lab after losing a Mac
 
+This guide restores an archive you already have. For a first installation see [INSTALL.md](INSTALL.md).
+
 **Retrieve `github.share` from the separate private recovery repository or a verified offline copy first.** You also need the original personal Google Drive account. The software repository contains neither share. Verify the separate recovery copy before relying on it. Protect access to both accounts and keep an existing Pixel installation and its queued recordings intact.
 
 ## What survives

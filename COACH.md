@@ -4,7 +4,7 @@ Strap Lab calculates its own experimental estimates for personal fitness and wel
 
 ## Recording, reports and privacy
 
-The [Pixel recorder](ANDROID.md) can record independently and calculate local summaries using the phone's time zone. In an enrolled system the Mac can take over, retrieve strap history and send the detailed report to the Pixel. The Mac calculates that report using Berlin calendar days. The last synced report remains available offline. Check its timestamp before interpreting it.
+The [Pixel recorder](ANDROID.md) can record independently and calculate local summaries using the phone's time zone. In an enrolled system the Mac can take over, retrieve strap history and send the detailed report to the Pixel. The Mac calculates that report using calendar days in its own time zone. The last synced report remains available offline. Check its timestamp before interpreting it.
 
 The Mac monitor opens with the daily view above the live signals. The daily summary updates every 30 seconds in a visible tab. Pulse and motion use a faster live feed. Tap a metric and then a day to explore 14 days of history. A striped tick indicates a missing estimate. A solid mark at the bottom can be a measured zero. Where available, comparisons use the median of at least three readings in the previous seven days.
 

@@ -62,8 +62,8 @@ exercise('monitor.html',false)
 if(process.argv[2])exercise(process.argv[2],true)
 // Berlin's fall-back day has two distinct observations labelled 02:15.
 const coach=fs.readFileSync('coach.js','utf8')
-const stress=vm.runInNewContext(coach.slice(coach.indexOf('const clock='),coach.indexOf('const colors='))+
- coach.slice(coach.indexOf('function stressSeries('),coach.indexOf('function render('))+'stressSeries')
+const stress=vm.runInNewContext(coach.slice(coach.indexOf('let zone='),coach.indexOf('const colors='))+
+ coach.slice(coach.indexOf('function stressSeries('),coach.indexOf('function render('))+"useZone('Europe/Berlin');stressSeries")
 const october=Date.parse('2026-10-25T00:00:00+02:00')/1000
 const first=october+135*60,second=first+3600
 const [longDay,active]=stress({stressDay:[october,october+90000],trace:[[first,1.5]],stressActive:[second]})

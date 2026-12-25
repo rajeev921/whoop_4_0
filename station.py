@@ -86,7 +86,7 @@ def install():
     for name in ('station.py','continuous.py','pixel_sync.py','pixel_drive.py','phone_drive.py','drive_grant.py','drive_copy.py','drive_move.py','vault.py','vault_service.py','drive_api.py','retention.py',
                  'live.py','monitor.py','monitor.html','archive.py','lab.py','ble_recorder.py','ownership.py','history4.py','evidence.py','sleep_worker.py',
                  'collector.py','patterns.py','patterns.html','insights.js','protocol.py','logbook.py','phone.py',
-                 'pocket.html','exchange.py','dashboard.html','PROJECT-GOAL.md',
+                 'pocket.html','exchange.py','localzone.py','dashboard.html','PROJECT-GOAL.md',
                  'coach.py','coach.html','coach.js','staging.py','sleepmodel.py','stages.json','alarm4.py','NOTICE.md'):
         atomic(APP/name,(SRC/name).read_bytes())
     db=archive.Archive(DB,pin,pinned=True,compact=True)

@@ -11,11 +11,11 @@ import statistics
 import threading
 import time
 import zlib
-from zoneinfo import ZoneInfo
 
 import archive
 import coach
 import evidence
+import localzone
 import ownership
 import protocol
 
@@ -32,7 +32,7 @@ _CHART_CACHE = OrderedDict()
 
 
 def retained_days(db, now):
-    """Newest seven archived Berlin dates, with independent per-stream means.
+    """Newest seven archived local dates, with independent per-stream means.
 
     The five-minute blocks no longer carry individual sample timestamps. They
     cannot safely be combined across feeds or mixed into the live HR chart.
@@ -50,7 +50,7 @@ def retained_days(db, now):
                            ORDER BY bucket DESC, kind DESC""",
                         (int(since // 300) * 300, until, since, until))
     days = {}
-    zone = ZoneInfo('Europe/Berlin')
+    zone = localzone.ZONE
     for bucket, kind, records, metrics in blocks:
         if (kind not in _RETAINED_SOURCES or type(bucket) is not int or bucket % 300
                 or type(records) is not int or records <= 0):

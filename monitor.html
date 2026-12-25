@@ -111,7 +111,7 @@
 <div class="grid" id="research" hidden><!--phone:night--><section class="box"><div class="cap">Overnight · experimental</div><h2 class="label">Sleep stages</h2><div id="night"></div></section>
 <!--/phone--><!--phone:pairs--><section class="box"><div class="cap">Device clock · last 2 minutes</div><h2 class="label">Sensor coverage</h2><div id="pairs"></div></section><!--/phone--></div>
 <!--phone:retained--><section class="box" id="retained" hidden>
-<div class="row"><div><div class="cap">30+ days ago · Berlin time</div><h2>Daily archive</h2></div>
+<div class="row"><div><div class="cap">30+ days ago · local days</div><h2>Daily archive</h2></div>
 <select id="retainedDate" aria-label="Choose an archived date"></select></div>
 <div id="retainedRows"></div>
 <p class="note">Up to seven recent archived dates. A day can be partial. Each stream has its own count and average because their readings can overlap.</p>
@@ -480,7 +480,7 @@ function showEvidence(d){
   detail('Full discharge at this rate',number(e.runtime.fullHours)+' h');
  const stages=n?.stages||[], colors={NREM:'#216956',REM:'#7084af',WAKE:'#d49b4d'};
  if(!stages.length){
-  el('night').innerHTML=note(d.state.sleepStatus?.startsWith('Unavailable')?d.state.sleepStatus:'Waiting for a continuous 30-minute stretch of usable beat intervals between 20:00 and noon, Berlin time.')+
+  el('night').innerHTML=note(d.state.sleepStatus?.startsWith('Unavailable')?d.state.sleepStatus:'Waiting for a continuous 30-minute stretch of usable beat intervals between 20:00 and noon, local time.')+
    (n?detail('Longest stretch',number(n.seconds/60)+' min')+detail('Last check',dt(n.checked)):'')+
    note('SleepECG estimates wake, REM and non-REM every 30 seconds from beat intervals. Accuracy on this strap is unknown.');
   return;

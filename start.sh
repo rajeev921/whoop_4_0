@@ -4,14 +4,14 @@ set -euo pipefail
 umask 077
 
 if (( $# )); then
-  echo 'Usage: ./start.sh   (open running Mac dashboard). See RECOVERY.md for first launch.' >&2
+  echo 'Usage: ./start.sh   (open running Mac dashboard). See INSTALL.md for first launch.' >&2
   exit 2
 fi
 base="$HOME/Library/Application Support/Strap Lab"
 runtime="$base/runtime/bin/python"
 app="$base/app-0.7"
 if [[ ! -x "$runtime" || ! -f "$app/station.py" ]]; then
-  echo 'Strap Lab is not installed. See RECOVERY.md for a replacement Mac.' >&2
+  echo 'Strap Lab is not installed. See INSTALL.md, or RECOVERY.md for a replacement Mac.' >&2
   exit 1
 fi
 if [[ ! -f "$base/collector.lock" || ! -s "$base/running.json" ]]; then

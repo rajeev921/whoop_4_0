@@ -5,6 +5,7 @@ import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import alarm4
 import archive
@@ -199,7 +200,7 @@ class Coach(unittest.TestCase):
             self.assertIsNotNone(report['days'][0]['recovery'])
 
     def test_stress_day_follows_berlin_clock(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with patch.object(coach, 'ZONE', ZoneInfo('Europe/Berlin')), tempfile.TemporaryDirectory() as folder:
             store = archive.Archive(Path(folder)/'db', 'demo')
             try:
                 for day, expected in [(date(2026, 3, 29), 276), (date(2026, 10, 25), 300),

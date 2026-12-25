@@ -1,5 +1,7 @@
 # Pixel 10 recovery on a replacement Mac
 
+For your very first app, use step 4 of the [installation guide](INSTALL.md#4-your-phone-app). To update an app you built, use its [update section](INSTALL.md#update), which also updates the Mac first.
+
 ## If the original phone still works
 
 Keep the app, its data and the original signing identity. Follow [Mac recovery](RECOVERY.md) to retrieve the private share and restore `Phone/` and `collection-start` from the original Drive. The software repository contains no private keys or recovery shares. With the restored certificate, key, public CA, `hosts.txt`, enrollment hash and outbound phone service, the original app can reconnect without a rebuild while its certificate remains valid.
@@ -18,7 +20,7 @@ python3 -B recover.py installer
 
 The command verifies the Drive folder, file digest, APK signature, package, release, trust anchor, host and collection boundary before backing up and replacing the Mac installer, pairing page helper and ZIP. It rejects a downgrade or different bytes at the same build number. If the private release is unavailable, rebuild locally. Both commands accept `--base PATH` for a separate offline restore and `--archives PATH` for the pinned SDK ZIPs described below.
 
-For a rebuild, use a Mac with Python 3.11 or newer, JDK 21, Gradle 8.14.3 and OpenSSL 3 on PATH. The isolated unsigned build uses Android Gradle Plugin 8.11.1 from Google Maven and Maven Central. For a fully offline build, first cache these dependencies and set `STRAP_GRADLE_OFFLINE=1` in addition to supplying both SDK archives. Signing still happens separately. Phone backups need no other app. They use [one-use links](BACKUPS.md#independent-pixel-backup) from the paired Mac. Run the following in the repository root with the original private files restored under `~/Library/Application Support/Strap Lab`.
+For a rebuild, use a Mac with Python 3.11 or newer, JDK 21, Gradle 8.14 and OpenSSL 3 on PATH. The isolated unsigned build uses Android Gradle Plugin 8.11.1 from Google Maven and Maven Central. For a fully offline build, first cache these dependencies and set `STRAP_GRADLE_OFFLINE=1` in addition to supplying both SDK archives. Signing still happens separately. Phone backups need no other app. They use [one-use links](BACKUPS.md#independent-pixel-backup) from the paired Mac. Run the following in the repository root with the original private files restored under `~/Library/Application Support/Strap Lab`.
 
 ```sh
 python3 -B mobile/rebuild.py --output "$HOME/Strap-Lab-rebuild"

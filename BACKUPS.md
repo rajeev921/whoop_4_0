@@ -34,7 +34,7 @@ A newly installed phone asks its paired Mac once for the finished workouts of ea
 
 ## Upload links without the Mac
 
-Since 1.47 the phone can ask a small script in your own Google account for each link, so uploads continue with the Mac off. It needs no Google Cloud console.
+Since 1.47 the phone can ask a small script in your own Google account for each link, so uploads continue with the Mac off. It needs no Google Cloud console. On a new installation use `./setup.sh drive`, which prints these steps and also gives the Mac [its own access](INSTALL.md#7-backups-to-your-google-drive). The steps below add a script to an installation that already has backups.
 
 1. Sign in at script.google.com with the same Google account as the Mac's Drive. Create a project, show the manifest under **Project Settings**, and paste `Code.gs` and `appsscript.json` from `mobile/drive`. They hold no secret.
 2. Choose **Deploy → New deployment → Web app**, run as yourself, access **Anyone**, and allow it.

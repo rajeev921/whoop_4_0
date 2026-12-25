@@ -44,7 +44,7 @@ import java.util.function.UnaryOperator;
  * cursors. No preference write or UI refresh can advance either cursor. */
 final class PixelStore extends SQLiteOpenHelper {
     // Checked against the packaged manifest by the offline builder.
-    private static final int REPORT_BUILD = 53;
+    private static final int REPORT_BUILD = 54;
     private static final long MIB = 1024L * 1024, DAY = 86400;
     private static final String NAME = "pixel-v1.sqlite";
     private static PixelStore instance;

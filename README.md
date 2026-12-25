@@ -8,67 +8,67 @@ Strap Lab is an independent Bluetooth recorder for personal fitness data on macO
 >
 > Optional controls can change stream settings, replace an alarm or permit the strap to release stored records. Review the [operating limits](RUN-OFFLINE.md) and [sources and licensing](NOTICE.md) before use.
 
-**New here?** Try the demo, record on a Mac with your own strap, or build a standalone Pixel app. The full Pixel 10 and Mac system works on an enrolled installation. This release has no first-time installer for the complete system.
+**New here?** Try the [demo](#run-the-demo) without any hardware, or follow the [installation guide](INSTALL.md) to set up your own strap, phone, Mac and backups from the beginning.
 
 ## What works from a fresh clone?
 
-| Goal | Support in this release | Start here |
+| Goal | What you need | Start here |
 | --- | --- | --- |
-| Explore the charts and sensor data | Ready with Python and synthetic data | [Run the demo](#run-the-demo) |
-| Record your own strap on a Mac | Standalone live session with a local database | [Record on a Mac](#record-on-a-mac) |
-| Record on a Pixel 10 | Requires building and signing your own Android app. No APK is included. | [Build the Pixel app](#build-the-pixel-app) |
-| Switch automatically between Pixel and Mac, sync reports and back up to Drive | Implemented for enrolled devices. Initial setup still requires manual integration. | [Full system requirements](#full-system-requirements) |
-| Replace a Mac and recover an existing archive | Requires your original private recovery share and Drive account | [Recover an existing installation](#recover-an-existing-installation) |
+| Explore the charts and sensor data | A Mac with uv. No strap, phone or account | [Run the demo](#run-the-demo) |
+| Everything: phone records, Mac helps, both back up to your Drive | Apple Silicon Mac, WHOOP 4.0, Android phone, Google account | [Installation guide](INSTALL.md) |
+| Only a quick live session on a Mac | Mac and strap | [Record on a Mac](#record-on-a-mac) |
+| Only the phone app, without a Mac recorder | A Mac once, to build the app | [Build the Pixel app](#build-the-pixel-app) |
+| Replace a Mac and recover an existing archive | Your own recovery file and Drive account | [Recovery](RECOVERY.md) |
+
+The full setup was tested with one strap (firmware 41.17.4.0), one Pixel 10 and Apple Silicon Macs. Other hardware may need changes. [What was tested](INSTALL.md#what-was-tested-and-what-was-not) says exactly what.
 
 ## Get the source
 
-Use a private working directory outside cloud-synced folders. Copy the HTTPS or SSH clone URL from this repository's **Code** menu. Authenticate if required. Keep the separate private recovery repository and all personal data outside this directory. Run the examples below from the repository root.
+Use a folder that is not synced to a cloud service, and keep personal data and recovery files outside it. Install [uv](https://docs.astral.sh/uv/) first, for example with `brew install uv`. It provides the right Python. Apple's own `python3` is too old.
 
 ```sh
-umask 077
-printf '%s' 'Paste the software repository clone URL > '
-read -r software_url
-git clone -- "$software_url" local-ble-recorder && cd local-ble-recorder
+git clone https://github.com/rajeev921/whoop_4_0.git strap-lab
+cd strap-lab
 ```
 
 ## Run the demo
 
-With Python 3.10 or later, try the dashboard without a strap, phone or Google account. Use fresh output paths for each run.
+Try the dashboard without a strap, phone or Google account. Use fresh output paths for each run.
 
 ```sh
-python3 -B lab.py atlas --example --output example-patterns.html
-python3 -B sensorlab.py simulate --out example-sensors
-python3 -B lab.py demo
+uv run --no-project --python 3.12 python -B lab.py atlas --example --output example-patterns.html
+uv run --no-project --python 3.12 python -B sensorlab.py simulate --out example-sensors
+uv run --no-project --python 3.12 python -B lab.py demo
 ```
 
 Open `example-patterns.html` for five-minute trends or `example-sensors/channels.html` for simulated packets. The last command prints local dashboard links and uses a temporary database. Press Ctrl+C to stop it. See [Sensor Lab](SENSOR-LAB.md) for replay and decoder tests.
 
 ## Record on a Mac
 
-You need your own charged WHOOP 4.0, a Mac with Bluetooth Low Energy, Python 3.10 or later and [uv](https://docs.astral.sh/uv/). Allow Bluetooth access when macOS prompts. Use one recorder at a time. Starting a second Bluetooth session can interrupt an existing one.
+This is a separate, simple session. For permanent recording use the [installation guide](INSTALL.md). You need your own charged WHOOP 4.0, a Mac with Bluetooth Low Energy and [uv](https://docs.astral.sh/uv/). Allow Bluetooth access when macOS prompts. Use one recorder at a time. Starting a second Bluetooth session can interrupt an existing one.
 
 Scan for nearby straps. The command uses `requirements.txt` to load Bleak.
 
 ```sh
-uv run --no-project --with-requirements requirements.txt python3 -B lab.py scan
+uv run --no-project --python 3.12 --with-requirements requirements.txt python -B lab.py scan
 ```
 
 Confirm which device is yours. Replace `YOUR_STRAP_ID` with the exact first column of its scan result. A strong signal alone cannot identify your strap.
 
 ```sh
-uv run --no-project --with-requirements requirements.txt python3 -B lab.py live --device "YOUR_STRAP_ID" --standard
+uv run --no-project --python 3.12 --with-requirements requirements.txt python -B lab.py live --device "YOUR_STRAP_ID" --standard
 ```
 
 Open the full dashboard URL printed in Terminal. Wait for a current heart rate reading to confirm that data is arriving. The link can appear before Bluetooth connects. Keep it private because it contains a session credential.
 
 - `--standard` is the default. It requires standard heart rate notifications and includes beat intervals and battery data when available. It sends no vendor commands or history receipts. `--vendor` explicitly allows proprietary live controls. `--raw` opts into high-rate capture and requires a duration of at most 300 seconds. These controls can increase battery use or interrupt other clients.
 - A new standalone database fixes the collection start at first use unless you supply an authorized `--owned-since` timestamp in Unix seconds. Never use a time before you were entitled to the readings. Existing collection boundaries cannot be moved back. Use a fresh database for a new owner or if your old database lacks a boundary.
-- Press Ctrl+C to stop recording and close the dashboard. Use `python3 -B lab.py serve` to view saved readings later without connecting to Bluetooth.
+- Press Ctrl+C to stop recording and close the dashboard. Use `uv run --no-project --python 3.12 python -B lab.py serve` to view saved readings later without connecting to Bluetooth.
 - This session stores plaintext data in `~/.local/share/strap-lab/strap.sqlite`. It runs while the command is open. It has no automatic Drive backup, storage cleanup or Pixel handoff.
 
 ## Build the Pixel app
 
-The Android source is under [mobile/android](mobile/android). The tested model is a Pixel 10. Building on a Mac requires Python 3.11 or later, JDK 21, Gradle 8.14.3, OpenSSL 3 and private Wi-Fi on `en0` for fresh provisioning. Review the [Android build requirements](ANDROID-REBUILD.md#trusted-android-tooling).
+The Android source is under [mobile/android](mobile/android). The tested model is a Pixel 10. This section builds the app alone. The [installation guide](INSTALL.md) builds it together with the Mac. You need the [tools from step 1](INSTALL.md#1-tools) and private Wi-Fi on `en0`.
 
 **For a new, independent phone installation only**, the example below sets the earliest accepted reading to the current time and creates a new signing identity and TLS certificates. Use new directories outside the checkout. If you already have a working app or recordings, follow the [update and recovery guide](ANDROID-REBUILD.md) instead.
 
@@ -78,10 +78,10 @@ base="$HOME/Strap Lab Pixel Setup"
 output="$HOME/Strap Lab Pixel Build"
 mkdir -m 700 "$base" &&
   date +%s > "$base/collection-start" &&
-  python3 -B mobile/rebuild.py --fresh --base "$base" --output "$output"
+  uv run --no-project --python 3.14 python -B mobile/rebuild.py --fresh --base "$base" --output "$output"
 ```
 
-Transfer the signed `Strap-Lab.apk` to the phone, or extract it from `Strap-Lab-Pixel-<version>.zip`. Open the APK and choose **Update** if already installed. Tap **Record** and choose **Standard** for Bluetooth heart rate or **Allow controls** for firmware and charge queries and high-rate stream controls. This choice covers the current session and its reconnects. Allow Nearby devices and notifications, then confirm your strap. Restart recording after a phone reboot or force stop.
+Transfer the signed `Strap-Lab.apk` to the phone, or extract it from `Strap-Lab-Pixel-<version>.zip`. Open the APK and choose **Update** if already installed. Tap **Record** and choose **Standard** for Bluetooth heart rate or **Allow controls** for firmware and charge queries and high-rate stream controls. This choice covers the current session and its reconnects. Allow Nearby devices and notifications, then confirm your strap. Recording continues after a phone restart. Tap **Record** again after a force stop.
 
 **Save both directories privately.** Future updates need the original signer, certificates, collection start and APK or ZIP. The [update builder](ANDROID-REBUILD.md#if-the-app-must-be-reinstalled-or-updated) expects `collection-start` under `--base` and the contents of `Private/` plus the original APK or ZIP together in a `Phone/` subdirectory of that base. Never send `Private/` to the phone or commit it to Git.
 
@@ -89,26 +89,19 @@ The [Pixel dashboard](ANDROID.md) works offline. It shows live signal status, se
 
 The Pixel dashboard opens on **Health**. Select **Sensor** for battery, coverage, waveforms, packet counts, sync and storage. Switching tabs preserves the reporting window and recording session. See [Reading the phone dashboard](ANDROID.md#reading-the-phone-dashboard).
 
-## Full system requirements
+## How the full system works
 
-The Pixel records first. The Mac can take over when awake and in range, but leaves the strap to a phone that is only out of Wi-Fi reach, calculate detailed reports and exchange readings over trusted Wi-Fi. Both devices can upload to the same personal Drive. [The Pixel uploads by itself](BACKUPS.md#independent-pixel-backup) with one-use links it receives during paired sync, so it can keep backing up away from the Mac until those links run out. No helper app is needed.
+The [installation guide](INSTALL.md) sets this up step by step with `./setup.sh`.
 
-**Before pairing**, review what leaves each device. Enrolled devices exchange readings automatically. Mac backups can include journal entries. Pixel uploads may use mobile data. Downloaded HTML and CSV files are unencrypted. Anyone who obtains an export can read it. Never post recordings, diagnostic captures, credentials or dashboard links in an issue. Use the synthetic demo for bug reports.
+The Pixel records first. The Mac can take over when awake and in range, but leaves the strap to a phone that is only out of Wi-Fi reach. It also calculates detailed reports and exchanges readings over trusted Wi-Fi. Both devices upload to the same personal Drive, [the Pixel by itself](BACKUPS.md#independent-pixel-backup). No helper app is needed.
 
-| Component | What a new owner needs |
-| --- | --- |
-| Mac services | Apple Silicon Mac, Xcode Command Line Tools with Swift, Python 3.14, uv and OpenSSL 3. Allow Bluetooth and login jobs. |
-| Strap and archive | Select your own strap, establish a collection start shared by both devices and initialize a private Mac database for that identity. |
-| Pixel sync | Build with your own signing and TLS keys, install the matching Mac bridge, then enroll the phone on the same trusted Wi-Fi. Ordinary Mac–phone Bluetooth pairing is insufficient. |
-| Drive and cleanup | Configure one personal Google Drive remote with `/opt/homebrew/bin/rclone` on the Mac. Create the private folder binding and encryption key, then verify the first upload by downloading and restoring it. |
-
-**Where setup stops today.** `./setup.sh` prepares two Python environments, the recorder, the phone bridge and the encryption helper. It starts no services. There is no guided command to create the first strap selection, database, Drive binding and archive key together. Replacement Mac registration requires an already paired phone, a verified archive and [explicit permission for background controls](RUN-OFFLINE.md#permission-to-control-the-strap). `./start.sh` only opens a running dashboard. Never use another person's recovery files, credentials or installer to fill these gaps.
+**Before pairing**, review what leaves each device. Paired devices exchange readings automatically. Mac backups can include journal entries. Pixel uploads may use mobile data. Downloaded HTML and CSV files are unencrypted. Anyone who obtains an export can read it. Never post recordings, diagnostic captures, credentials or dashboard links in an issue. Use the synthetic demo for bug reports.
 
 Once configured, the Mac backs up about every 15 minutes. The Pixel uploads by itself about once an hour, or sooner when a full file is waiting, and needs no Mac for it once [its own upload links](BACKUPS.md#upload-links-without-the-mac) are set up. The Pixel keeps original frames for at least six hours and the Mac keeps raw frames for at least 48 hours. Cleanup is automatic only after the [backup and verification checks](BACKUPS.md) pass.
 
 ### Measurements and limits
 
-The Pixel shows recent pulse, interval-based HRV and activity summaries. The Mac adds waveform views, resting heart rate, breathing and recovery estimates, experimental sleep stages, training and stress trends, and a journal. Some views need several nights of data. The Mac coaching report uses Berlin time. Pixel daily summaries use the phone's time zone.
+The Pixel shows recent pulse, interval-based HRV and activity summaries. The Mac adds waveform views, resting heart rate, breathing and recovery estimates, experimental sleep stages, training and stress trends, and a journal. Some views need several nights of data. The Mac report uses the time zone of the Mac, Pixel daily summaries that of the phone.
 
 High-rate motion and optical streams depend on firmware, battery and available storage. History cannot reconstruct every missed live waveform. The software does not provide calibrated SpO₂, skin temperature, battery capacity or biological age. See [Daily monitoring](COACH.md) for how the estimates are calculated.
 
@@ -120,6 +113,7 @@ Follow [Recovery](RECOVERY.md) on a replacement Mac. You need your own private `
 
 | Task | Guide |
 | --- | --- |
+| Install everything, update or remove it | [Installation](INSTALL.md) |
 | Record away from the Mac, sync and view reports | [Pixel 10 recorder](ANDROID.md) |
 | Open an existing Mac dashboard with `./start.sh`, check streams or export a snapshot | [Mac operation](RUN-OFFLINE.md) |
 | Understand sleep, strain, stress, recovery and health trends | [Daily monitoring](COACH.md) |
@@ -133,13 +127,13 @@ The experimental sleep classifier in `stages.json` uses Olivia Walch’s [Physio
 
 ## Work with a standalone Mac archive
 
-The original `lab.py` tools default to `~/.local/share/strap-lab/strap.sqlite` and operate separately from the continuous recorder. Use an existing personal CLI archive for these examples. Choose unused output names and keep the exported HTML and CSV files private. No Bluetooth connection is needed.
+The examples below need Python 3.10 or later. Without it, write `uv run --no-project --python 3.12 python` in place of `python3`. The original `lab.py` tools default to `~/.local/share/strap-lab/strap.sqlite` and operate separately from the continuous recorder. Use an existing personal CLI archive for these examples. Choose unused output names and keep the exported HTML and CSV files private. No Bluetooth connection is needed.
 
 Standalone reports, exports and dashboard views require a saved collection start or a verified simulator database. If you have an older database without a start, preserve it separately. Use [Sensor Lab](SENSOR-LAB.md) with an explicit authorized start for inspection. Use a fresh path for new recordings.
 
 ```sh
 python3 -B lab.py check
-python3 -B lab.py atlas --days 28 --tz Europe/Berlin --output ~/my-patterns.html
+python3 -B lab.py atlas --days 28 --output ~/my-patterns.html
 python3 -B lab.py report --hours 24 --output ~/strap-day.html
 python3 -B lab.py export --output ~/strap-records.csv
 ```

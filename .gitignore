@@ -52,6 +52,10 @@
 !/tests/test_history4.py
 !/sleep_worker.py
 
+!/localzone.py
+!/first_run.py
+!/tests/test_first_run.py
+!/tests/test_localzone.py
 !/coach.py
 !/coach.html
 !/coach.js
@@ -113,6 +117,7 @@
 !/tests/test_retained_view.py
 !/ANDROID-REBUILD.md
 !/RECOVERY.md
+!/INSTALL.md
 !/provision_mac.py
 !/requirements-mac.txt
 !/requirements-mac-sleep.txt

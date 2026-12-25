@@ -12,6 +12,9 @@ import ownership
 import protocol as p
 
 
+OLDER = 'the strap holds readings from before the start date'
+
+
 class _UnsupportedHistory(Exception):
     """Abort the whole page, including any associated events."""
 
@@ -26,6 +29,14 @@ class Recovery:
         self.store, self.state = store, state
         row = store.db.execute("SELECT v FROM meta WHERE k='history4'").fetchone()
         self.plan = json.loads(row[0]) if row and store.since else None
+        self.enrolling = False
+        if self.plan is None and store.since:
+            # The owner asked for it in first_run.py. The position is unknown
+            # until the first range read, so nothing is saved before that.
+            if self._wished():
+                self.enrolling = True
+                self.plan = dict(since=store.since, limit=0, cursor=0, wrap=0, pending=None,
+                                 cleared=0, backedUp=0, archive_after=True)
         self.active = bool(self.plan and self.plan['since'] == store.since
                            and not self.plan.get('finished'))
         self.expected = None
@@ -46,7 +57,23 @@ class Recovery:
         self.accepted = False
         self.event_readback = False
         if self.plan:
-            self.report('Checking firmware' if self.active else 'Preview saved · receipts off')
+            self.report('Checking firmware' if self.active else
+                        'Off · ' + OLDER if self.plan.get('older') else 'Preview saved · receipts off')
+
+    def _wished(self):
+        wish = self.store.db.execute("SELECT v FROM meta WHERE k='history_enroll'").fetchone()
+        return bool(wish) and wish[0] == str(self.store.since)
+
+    def _older(self, plan):
+        """The strap's oldest unread readings are from before the start date.
+
+        Every later read would meet them again and take the strap from the phone
+        for nothing. So the first start ends here, with nothing ever confirmed.
+        """
+        plan = dict(plan, finished=True, older=True)
+        self.save(plan)
+        self.plan = plan
+        self.pause(OLDER)
 
     def report(self, message):
         self.state['historyStatus'] = message
@@ -124,7 +151,8 @@ class Recovery:
         elif not self.started or self.end is not None:
             self.pause('unexpected boundary ' + str((b[4], b[6], len(b), len(self.batch))))
         elif (b[4] == 47 and (b[5], len(b)) in ((24, 104), (25, 84))
-              and len(self.batch) < (128 if self.plan.get('backedUp') else 50)):
+              and len(self.batch) < (128 if self.plan['cursor'] > self.plan['limit']
+                                     or self.plan.get('backedUp') else 50)):
             self.batch.append((b, received))
         elif b[4] == 49 and b[6] == 2 and len(b) == 32:
             self.end = b[17:25]
@@ -193,7 +221,29 @@ class Recovery:
             with db:
                 db.execute("DELETE FROM meta WHERE k='history_hold'")
 
+    def _enroll(self, positions):
+        """Start at the strap's own oldest unread page. Nothing before it is touched.
+
+        Every record from there on must lie after the collection start, or the
+        first batch is refused and the strap keeps it.
+        """
+        _, _, head, page, wrap, pages, _, _ = positions
+        turn = wrap - (page > head)
+        if pages != p.PAGES or head >= pages or not 2 <= page < pages or turn < 0:
+            self.pause('storage position not usable for a first start')
+            self.retry_at = time.monotonic() + 1800
+            return False
+        plan = dict(self.plan, limit=page - 1, cursor=page, wrap=turn)
+        db = self.store.db
+        with db:
+            db.execute("INSERT INTO meta VALUES('history4',?)", (json.dumps(plan),))
+            db.execute("DELETE FROM meta WHERE k='history_enroll'")
+        self.plan, self.enrolling = plan, False
+        return True
+
     def check_range(self, positions):
+        if self.enrolling and not self._enroll(positions):
+            return
         plan = self.plan
         self.positions = list(positions)
         located = self._locate(positions)
@@ -254,6 +304,12 @@ class Recovery:
         self.retry_at = now + 300
 
     def retry_due(self, now):
+        if self.store.since and (self.plan is None or self.plan.get('older')):
+            # The owner can ask for history, or once more, while a connection is already running.
+            if now < self.next_edge_check:
+                return False
+            self.next_edge_check = now + 5
+            return self._wished()
         if self.retry_at is None:
             return False
         if now >= self.retry_at:
@@ -514,8 +570,7 @@ class Recovery:
         broken = False
         if count > 50:
             # Never extend the old owner's or transition path.
-            if not (plan.get('archive_after') and plan.get('backedUp')
-                    and previous > limit):
+            if not (plan.get('archive_after') and previous > limit):
                 self.pause('unrecognized large batch')
                 return
             maximum = 14
@@ -585,6 +640,8 @@ class Recovery:
                    for b,_ in self.side):
                 self.pause('event outside verified old range')
                 return
+        # Nothing was confirmed since a first start, see _enroll.
+        first = previous == limit + 1 and not plan.get('backedUp') and not plan.get('pending')
         recent = []
         counted = [raw for raw, _ in self.batch if previous <= limit or raw[5] != 25]
         if len(set(counted)) != len(counted):  # a repeated burst passed the steps above
@@ -598,6 +655,10 @@ class Recovery:
                     return
                 recent.append((raw, when))
             elif recent or updated.get('backedUp') or previous > limit:
+                if first:
+                    self._older(plan)
+                    return
+                self._hold(True)
                 self.pause('clock moved before reset')
                 return
         aux = []
@@ -606,11 +667,14 @@ class Recovery:
                 stamp = struct.unpack_from('<I',raw,8)[0]
                 if self.store.since <= stamp <= when+5:
                     aux.append((raw,when))
+                elif first and stamp < self.store.since:
+                    self._older(plan)
+                    return
                 elif stamp >= self.store.since or previous > limit:
                     self.pause('event clock outside ownership window')
                     return
             # A log-only transfer cannot define a new ownership window.
-            if not recent and not (aux and updated.get('backedUp')):
+            if not recent and not (aux and (updated.get('backedUp') or previous > limit)):
                 self.pause('missing ownership transition')
                 return
             if updated.get('archive_after'):

@@ -10,6 +10,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import logbook
+import localzone
 import ownership
 
 APPLE={
@@ -120,10 +121,10 @@ def parse(path, chosen):
                 elem.clear()
 
 
-def import_file(db, path, chosen, apply=False, tz='Europe/Berlin'):
+def import_file(db, path, chosen, apply=False, tz=None):
     if not chosen or set(chosen)-{'weight','breaths','vo2','systolic','diastolic','workout'}:
         raise ValueError('Select supported fields')
-    zone=ZoneInfo(tz)
+    zone=ZoneInfo(tz) if tz else localzone.ZONE
     counts={}
     added=0
     if db.execute("SELECT v FROM meta WHERE k='device'").fetchone()[0]=='demo':

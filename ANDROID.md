@@ -144,7 +144,7 @@ While the phone is recording, the normal sync interval is five seconds. From 1.4
 
 ## First pairing on a new installation only
 
-Use a signed APK from the private Phone directory. Open [Pair Android.command](Pair%20Android.command) only for a new enrollment. Enter the ten digits on the Pixel via **Pair Mac**. A new enrollment replaces the existing paired app. Keep the page private. A ticket expires after two hours or eight failed attempts. Opening the command for a new ticket invalidates the previous one.
+Use a signed APK from the private Phone directory. The [installation guide](INSTALL.md#6-connect-the-phone) covers the whole first setup. Open [Pair Android.command](Pair%20Android.command) only for a new enrollment. Enter the ten digits on the Pixel via **Pair Mac**. A new enrollment replaces the existing paired app. Keep the page private. A ticket expires after two hours or eight failed attempts. Opening the command for a new ticket invalidates the previous one.
 
 ## Build and verification
 

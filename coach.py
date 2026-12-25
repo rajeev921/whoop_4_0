@@ -14,15 +14,15 @@ import struct
 import threading
 import time
 import zlib
-from zoneinfo import ZoneInfo
 
 import archive
 import evidence
+import localzone
 import logbook
 import sleepmodel
 import staging
 
-ZONE = ZoneInfo('Europe/Berlin')
+ZONE = localzone.ZONE
 DEFAULT_ZONES = [100, 120, 140, 160, 180]
 _cache = OrderedDict()
 _sleep_cache = OrderedDict()
@@ -1434,7 +1434,7 @@ def summary(db, now=None, *, dashboard=False):
                     bedtime=wake_at-need*60, wake=wake_at,
                     trend=[[d['date'],d['recovery'],d['training']['cardio']] for d in days[-7:]],
                     sessions=sessions, oxygen=entry.get('oxy'), referenceBreaths=entry.get('breaths'),
-                    opticalRhythm=optical, measuredMax=pref.get('maxHR'), now=now)
+                    opticalRhythm=optical, measuredMax=pref.get('maxHR'), now=now, zone=ZONE.key)
         if dashboard and (view := _comparison_view(check, now)):
             report['pixelCheck'] = view
         return report

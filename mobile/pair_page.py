@@ -4,10 +4,9 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from zoneinfo import ZoneInfo
 
 
-VERSION = '1.51'
+VERSION = '1.52'
 RELEASE = f'Strap-Lab-Pixel-{VERSION}.zip'
 
 
@@ -16,7 +15,7 @@ def write_page(path: Path, pin: str, expiry: float, sha256: str):
     path = Path(path)
     if not re.fullmatch('[0-9]{10}', pin) or not re.fullmatch('[0-9A-Fa-f]{64}', sha256):
         raise ValueError('Invalid pairing code or APK checksum')
-    expires = datetime.fromtimestamp(expiry, ZoneInfo('Europe/Berlin')).strftime('%d %b %Y · %H:%M:%S %Z')
+    expires = datetime.fromtimestamp(expiry).astimezone().strftime('%d %b %Y · %H:%M:%S %Z')
     content = (_TEMPLATE
                .replace('{VERSION}', VERSION).replace('{RELEASE}', RELEASE)
                .replace('{PIN}', pin[:5] + ' ' + pin[5:])

@@ -175,7 +175,7 @@
 </details>
 <h3>Sleep plan</h3><div id="coachPlan"></div>
 <!--/phone--><div data-control>
-<form id="sleepPlan"><label>Goal · min<input id="planGoal" type="number" min="240" max="840" required></label><label>Wake · Berlin<input id="planWake" type="time" required></label><button>Save plan</button></form>
+<form id="sleepPlan"><label>Goal · min<input id="planGoal" type="number" min="240" max="840" required></label><label>Wake · <span id="wakeZone">local time</span><input id="planWake" type="time" required></label><button>Save plan</button></form>
 <details><summary>Silent strap alarm</summary><p class="note">One wake time, within 48 hours. This can replace an existing strap alarm. Keep a backup alarm until you verify vibration.</p>
 <form id="wakeForm"><label style="min-width:190px">Local date and time<input type="datetime-local" id="wakeTime" required></label><button class="affirm">Set alarm</button><button type="button" id="disableAlarm">Disable</button></form><small id="alarmInfo" role="status"></small></details>
 </div><!--phone:training--></div></div>
