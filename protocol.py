@@ -27,6 +27,27 @@ def stored(position, wrap):
     return page if 0 <= page < PAGES else position
 
 
+def record_step(previous, raw):
+    """1 for the next saved record, another number for a proven break, else 0.
+
+    Layout 24 counts records. Layout 25 counts ticks of 31504/32768 s in 16
+    bits and is written in bursts of 40, one every 1240 ticks. The strap can
+    start a burst early or write its last one again, so two can share a batch.
+    Its own clock must agree. While it logs nothing the ticks stand still.
+    """
+    index, seconds = (struct.unpack_from('<I', raw, at)[0] - struct.unpack_from('<I', previous, at)[0]
+                      for at in (7, 11))
+    if index == 1:
+        return 1
+    if raw[5] != 25 or max(struct.unpack_from('<I', b, 7)[0] for b in (previous, raw)) > 0xffff:
+        return 0
+    ticks = index & 0xffff
+    if seconds < 0:
+        ticks -= 0x10000
+        return ticks if ticks > -40 and abs(ticks * 31504 / 32768 - seconds) <= 1 else 0
+    return ticks if ticks and seconds >= ticks * 31504 / 32768 - 1 else 0
+
+
 def marker_span(raw, wrap):
     """Absolute ends of a phone batch from its proof marker, or None.
 

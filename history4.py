@@ -511,6 +511,7 @@ class Recovery:
                 self.pause('unverified event archive')
             return
         maximum = count + len(self.side) if self.side else 5
+        broken = False
         if count > 50:
             # Never extend the old owner's or transition path.
             if not (plan.get('archive_after') and plan.get('backedUp')
@@ -538,18 +539,26 @@ class Recovery:
                               wrapChanged=wrap != plan['wrap'],
                               v24=sum(raw[5] == 24 for raw, _ in self.batch),
                               v25=sum(raw[5] == 25 for raw, _ in self.batch))
+                self._hold(True)
                 self.pause('history batch outside verified page bounds')
                 self.state['historyProgress']['rejected'] = counts
                 return
             last = {}
             for raw, _ in self.batch:
                 layout = raw[5]
-                index = struct.unpack_from('<I', raw, 7)[0]
-                if layout in last and index != last[layout] + 1:
+                step = p.record_step(last[layout], raw) if layout in last else 1
+                if not step:
+                    # The same batch comes again on every read. Do not take
+                    # the strap from the phone for it each hour.
+                    first, second = (struct.unpack_from('<II', b, 7) for b in (last[layout], raw))
+                    self._hold(True)
                     self.pause('nonconsecutive history records')
+                    self.state['historyProgress']['rejected'] = dict(
+                        layout=layout, step=second[0]-first[0], seconds=second[1]-first[1])
                     self.retry_at = time.monotonic() + 30
                     return
-                last[layout] = index
+                broken |= step != 1
+                last[layout] = raw
         if not 1 <= pages <= maximum:
             self.pause(f'cursor jump {pages} pages, {len(self.batch)} samples, {len(self.side)} events')
             return None
@@ -557,7 +566,7 @@ class Recovery:
         # New short pages can also result from a dropped whole notification.
         short_v24 = (cursor <= limit and count == pages * 9
                      and all(b[5] == 24 for b,_ in self.batch))
-        if not reviewed and (self.replay or count > 50 or (
+        if not reviewed and (self.replay or broken or count > 50 or (
                 not old_mixed and count != pages * 10 and not short_v24)):
             if not (count or self.side) or not self.recheck(previous):
                 return None
@@ -577,7 +586,8 @@ class Recovery:
                 self.pause('event outside verified old range')
                 return
         recent = []
-        if len(set(raw for raw,_ in self.batch)) != len(self.batch):
+        counted = [raw for raw, _ in self.batch if previous <= limit or raw[5] != 25]
+        if len(set(counted)) != len(counted):  # a repeated burst passed the steps above
             self.pause('duplicate record in batch')
             return
         for raw, when in self.batch:

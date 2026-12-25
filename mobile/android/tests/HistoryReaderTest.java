@@ -519,6 +519,69 @@ public final class HistoryReaderTest {
 
     // The strap falls silent after its last batch. That used to count as a
     // failed transfer and started another one 30 seconds later, all day long.
+    private static byte[] burst(int index, long second) {
+        byte[] b=new byte[84]; b[4]=47; b[5]=25;
+        put(b,7,index); put(b,11,MS/1000-1800+second);
+        return frame(b);
+    }
+
+    /** 38 counted records and 12 of layout 25, whose burst restarts after six. */
+    private static void bursts(HistoryReader h,int second,int wait,long now) {
+        for (int i=0;i<38;i++) h.data(sample(i),MS,now);
+        for (int i=0;i<12;i++) h.data(burst(i < 6 ? 19413+i : second+i-6,i < 6 ? i : i+wait-1),MS,now);
+        end(h,105,now);
+    }
+
+    private static void brokenBurst() {
+        // A burst that starts early is stored after two equal reads.
+        HistoryReader h=new HistoryReader(ACCESS);
+        begin(h,100,0);
+        bursts(h,19425,7,600);
+        check(!h.paused() && h.takeBatch() == null && h.poll(2,3_599) == null);
+        begin(h,100,3_700);
+        bursts(h,19426,7,4_300); // another body
+        check(!h.paused() && h.takeBatch() == null && h.poll(2,34_299) == null);
+        begin(h,100,34_400);
+        bursts(h,19426,7,35_000);
+        check(h.takeBatch().items.size() == 51);
+        for (int second : new int[]{19418,19378,19480,0x10000}) {
+            h=new HistoryReader(ACCESS);
+            begin(h,100,0);
+            bursts(h,second,1,600);
+            check(h.paused() && h.reason() == RecorderStats.Count.OTHER_INVALID);
+        }
+        check(HistoryReader.step(sample(5),sample(6)) == 1 && HistoryReader.step(sample(5),sample(7)) == 0);
+        check(HistoryReader.step(burst(18252,0),burst(19413,1116)) == 1161);
+        check(HistoryReader.step(burst(65060,0),burst(725,1154)) == 1201);
+        check(HistoryReader.step(burst(0xffff,0),burst(0,1)) == 1);
+        check(HistoryReader.step(burst(100,0),burst(2301,3014)) == 2201); // the strap logged nothing in between
+        check(HistoryReader.step(burst(100,0),burst(1300,1100)) == 0);
+        check(HistoryReader.step(burst(100,0),burst(100,0)) == 0);
+        check(HistoryReader.step(burst(100,0),burst(102,0)) == 0 && HistoryReader.step(burst(100,0),burst(102,1)) == 2);
+        check(HistoryReader.step(burst(19452,39),burst(19413,1)) == -39 && HistoryReader.step(burst(14,39),burst(0xffe7,2)) == -39);
+        check(HistoryReader.step(burst(19452,39),burst(19412,1)) == 0 && HistoryReader.step(burst(19452,39),burst(19413,9)) == 0);
+        // The real case: the end of a burst, then the whole burst once more.
+        h=new HistoryReader(ACCESS);
+        for (int read=0;read<2;read++) {
+            begin(h,100,read*3_700);
+            for (int i=28;i<78;i++) h.data(burst(19413+i%40,i%40*31504/32768),MS,read*3_700+600);
+            end(h,105,read*3_700+600);
+            HistoryReader.Batch b=h.takeBatch();
+            check(!h.paused() && (b != null) == (read == 1) && (b == null || b.items.size() == 51));
+        }
+        // A lost record looks like a small break. The next read has it again.
+        h=new HistoryReader(ACCESS);
+        long[] at={0,3_700,34_400};
+        for (int read=0;read<3;read++) {
+            begin(h,100,at[read]);
+            for (int i=0;i<38;i++) h.data(sample(i),MS,at[read]+600);
+            for (int i=0;i<12;i++) if (read != 0 || i != 3) h.data(burst(19413+i,i),MS,at[read]+600);
+            end(h,105,at[read]+600);
+            HistoryReader.Batch b=h.takeBatch();
+            check(!h.paused() && (b != null) == (read == 2) && (b == null || b.items.size() == 51));
+        }
+    }
+
     private static void silentEnd() {
         for (int left : new int[]{0,1,14,15}) {
             HistoryReader h=new HistoryReader(ACCESS);
@@ -604,6 +667,7 @@ public final class HistoryReaderTest {
     public static void main(String[] args) {
         counters();
         silentEnd();
+        brokenBurst();
         verifiedOnly();
         phaseBudgets();
         pulseEvidence();

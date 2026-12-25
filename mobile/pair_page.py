@@ -7,7 +7,7 @@ import tempfile
 from zoneinfo import ZoneInfo
 
 
-VERSION = '1.50'
+VERSION = '1.51'
 RELEASE = f'Strap-Lab-Pixel-{VERSION}.zip'
 
 

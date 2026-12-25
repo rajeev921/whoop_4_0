@@ -413,6 +413,87 @@ class Guard(unittest.TestCase):
         self.assertIsNone(self.r.replay)
         self.assertIn('nonconsecutive',self.r.state['historyStatus'])
 
+    def burst_batch(self, second, wait=7, lost=None):
+        """38 counted records and 12 of layout 25, whose burst restarts after six."""
+        self.start()
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10)
+        for n in range(38):
+            self.r.receive(p.DATA, p.frame(bytes([47,24,0])+struct.pack('<II',n,self.t-50+n)+bytes(85)), self.t)
+        for n in range(12):
+            if n == lost:
+                continue
+            index = 19413 + n if n < 6 else second + n - 6
+            stamp = self.t - 40 + n + (wait - 1) * (n > 5)
+            self.r.receive(p.DATA, p.frame(bytes([47,25,0])+struct.pack('<II',index,stamp)+bytes(65)), self.t)
+        self.batch(n=0, cursor=105)
+        return self.r.poll(4, 2, True)
+
+    def test_early_burst_needs_two_equal_reads(self):
+        self.assertIsNone(self.burst_batch(19425))
+        self.assertIsNone(self.r.plan.get('pending'))
+        self.assertIsNotNone(self.r.replay)
+        self.r = history4.Recovery(self.store, {}, self.r.replay)
+        self.assertIsNone(self.burst_batch(19426))  # another body
+        self.r = history4.Recovery(self.store, {}, self.r.replay)
+        self.assertEqual(self.burst_batch(19426)[6], 23)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 50)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM meta WHERE k='history_hold'").fetchone())
+
+    def repeated_burst(self):
+        """The real case: the end of a burst, then the same burst once more.
+
+        A regular 50 records, so only the break asks for the second read.
+        """
+        self.start()
+        self.r.plan.update(archive_after=True, limit=99, backedUp=10)
+        for n in [*range(28, 40), *range(38)]:
+            self.r.receive(p.DATA, p.frame(bytes([47,25,0])+struct.pack('<II',19413+n,self.t-50+n*31504//32768) + bytes(65)), self.t)
+        self.batch(n=0)
+        return self.r.poll(4, 2, True)
+
+    def test_repeated_burst_is_saved_once(self):
+        self.assertIsNone(self.repeated_burst())
+        self.r = history4.Recovery(self.store, {}, self.r.replay)
+        self.assertEqual(self.repeated_burst()[6], 23)
+        self.assertEqual(self.r.plan['pendingNew'], 50)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 40)
+
+    def test_lost_burst_record_is_never_confirmed_from_one_read(self):
+        # A lost record looks like a small break. The next read has it again.
+        for lost, end in ((3, False), (None, False), (None, True)):
+            command = self.burst_batch(19419, 1, lost)
+            self.assertEqual(command is not None and command[6] == 23, end)
+            if not end:
+                self.assertIsNone(self.r.plan.get('pending'))
+                self.r = history4.Recovery(self.store, {}, self.r.replay)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 50)
+
+    def test_unproven_break_leaves_the_strap_to_the_phone(self):
+        for second in (19418, 19378, 19480, 0x10000):  # same, too far back, ahead of its clock, too wide
+            with self.subTest(second=second):
+                self.r = history4.Recovery(self.store, {})
+                self.assertIsNone(self.burst_batch(second, 1))
+                self.assertIsNone(self.r.replay)
+                self.assertIn('nonconsecutive', self.r.state['historyStatus'])
+                self.assertEqual(self.r.state['historyProgress']['rejected'],
+                                 dict(layout=25, step=second-19418, seconds=1))
+                held = json.loads(self.db.execute("SELECT v FROM meta WHERE k='history_hold'").fetchone()[0])
+                self.assertEqual(held['cursor'], self.r.plan['cursor'])
+
+    def test_record_steps(self):
+        def step(layout, first, second, seconds):
+            return p.record_step(*(p.frame(bytes([47,layout,0])+struct.pack('<II',i,s)+bytes(65))
+                                   for i, s in ((first, 1000), (second, 1000 + seconds))))
+        for expected, *case in [
+                (1, 24, 5, 6, 1), (1, 24, 5, 6, 900), (0, 24, 5, 7, 2), (0, 24, 5, 5, 0),
+                (1, 25, 5, 6, 0), (1201, 25, 18252, 19453, 1154), (1161, 25, 18252, 19413, 1116),
+                (1201, 25, 65060, 725, 1154), (1, 25, 0xffff, 0, 1), (2201, 25, 100, 2301, 3014),
+                (0, 25, 100, 1300, 1100), (0, 25, 100, 102, 0), (2, 25, 100, 102, 1),
+                (-39, 25, 19452, 19413, -38), (-39, 25, 14, 0xffe7, -37), (0, 25, 19452, 19412, -38),
+                (0, 25, 19452, 19413, -30), (0, 24, 52, 13, -38), (0, 25, 100, 100, -1), (0, 25, 100, 101 + 40, -1), (0, 25, 100, 100, 0), (0, 25, 100, 99, 1), (0, 25, 0xffff, 0x10001, 2)]:
+            with self.subTest(case=case):
+                self.assertEqual(step(*case), expected)
+
     def test_new_small_and_event_batches_must_fit_phone_handoff(self):
         for samples, events, pages in [(11, 0, 1), (0, 15, 15), (9, 6, 15)]:
             with self.subTest(samples=samples, events=events, pages=pages):

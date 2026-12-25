@@ -186,17 +186,18 @@ def _batch_proof(db, source, seq, raw, received):
     if len(records) != count or any(c not in ('history','history-event') for c, _ in records):
         raise ValueError('Incomplete phone history')
     samples = [b for c, b in records if c == 'history']
+    # The strap can write a burst of layout 25 twice. The steps below cover it.
+    counted = [b for b in samples if b[5] != 25]
     if (len(samples) > min(128, pages*10) or count-len(samples) > 128
             or (count == len(samples) and count <= 50 and pages > 5)
             or (count != len(samples) and pages > count)
-            or len(set(samples)) != len(samples)):
+            or len(set(counted)) != len(counted)):
         raise ValueError('Bad historical batch size or duplicates')
     last = {}
     for b in samples:
-        index = int.from_bytes(b[7:11], 'little')
-        if b[5] in last and index != last[b[5]] + 1:
+        if b[5] in last and not p.record_step(last[b[5]], b):
             raise ValueError('Broken history batch')
-        last[b[5]] = index
+        last[b[5]] = b
     db.execute("INSERT INTO pixel_history_batches VALUES(?,?,?,?,?,?)",
                (source, seq, start % p.PAGES, stop % p.PAGES, stop // p.PAGES, len(samples)))
 

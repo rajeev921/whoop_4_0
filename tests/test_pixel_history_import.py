@@ -327,6 +327,29 @@ class PixelHistoryImport(unittest.TestCase):
             self.store.add(p.DATA, sample(start + 1, 1), self.now)
         self.assertEqual(self.db.execute("SELECT count(*) FROM packets").fetchone(), (62,))
 
+    def test_burst_break_inside_a_phone_batch(self):
+        self.authorize()
+        start = self.now - 100
+        def rows(second):
+            return [self.row(i + 1, sample(start + i, 19413 + i if i < 6 else second + i - 6, 25))
+                    for i in range(12)] + [self.row(13, marker(12, stop=102), 'history-end')]
+        with self.assertRaisesRegex(ValueError, 'Broken history batch'):
+            self.send(*rows(19480))  # ahead of the strap's own clock
+        self.assertEqual(self.db.execute('SELECT count(*) FROM packets').fetchone(), (0,))
+        self.assertEqual(self.send(*rows(19420))['ack'], 13)
+        self.assertEqual(self.db.execute('SELECT samples FROM pixel_history_batches').fetchone(), (12,))
+
+    def test_repeated_burst_inside_a_phone_batch(self):
+        self.authorize()
+        start = self.now - 100
+        ticks = [*range(28, 40), *range(38)]
+        rows = [self.row(i + 1, sample(start + n * 31504 // 32768, 19413 + n, 25)) for i, n in enumerate(ticks)]
+        rows.append(self.row(51, marker(50, stop=105), 'history-end'))
+        self.assertEqual(self.send(*rows)['ack'], 51)
+        self.assertEqual(self.db.execute('SELECT samples FROM pixel_history_batches').fetchone(), (50,))
+        self.assertEqual(dict(self.db.execute('SELECT kind,count(*) FROM packets GROUP BY kind')),
+                         {'history': 40, 'pixel-overlap': 10, 'pixel-history-end': 1})
+
     def test_drive_batch_crosses_upload_boundary_then_paired_replay(self):
         rows = [self.row(i + 1, sample(self.now - 200 + i, i)) for i in range(128)]
         rows.append(self.row(129, marker(128, stop=113), 'history-end'))

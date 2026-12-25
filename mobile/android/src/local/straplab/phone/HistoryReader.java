@@ -330,7 +330,8 @@ final class HistoryReader {
         }
         if (type == 47 && ((raw[5] == 24 && raw.length == 104 && (raw[22] & 255) <= 4)
                 || (raw[5] == 25 && raw.length == 84)) && ++samples <= 128) {
-            for (Item item : items) if (Arrays.equals(item.raw,raw)) { invalid(); return; }
+            // The strap can write a burst of layout 25 twice. finish() checks its steps.
+            if (raw[5] == 24) for (Item item : items) if (Arrays.equals(item.raw,raw)) { invalid(); return; }
         } else if (((type == 48 && raw.length >= 16 && raw.length <= 1932)
                 || (type == 50 && raw.length == 72)) && ++events <= 128) {
             // Historical events are archived verbatim, separate from Health.
@@ -338,6 +339,23 @@ final class HistoryReader {
         long t = u32(raw,type == 47 ? 11 : 8) * 1000;
         if (t < grant.since || t > received + 5000) { invalid(); return; }
         items.add(new Item(type == 47 ? "history" : "history-event",raw,received));
+    }
+
+    /** 1 for the next saved record, another number for a proven break, else 0.
+     * Layout 24 counts records. Layout 25 counts ticks of 31504/32768 s in 16
+     * bits and is written in bursts of 40, one every 1240 ticks. The strap can
+     * start a burst early or write its last one again, so two can share a batch.
+     * Its own clock must agree. While it logs nothing the ticks stand still. */
+    static long step(byte[] previous, byte[] raw) {
+        long from = u32(previous,7), to = u32(raw,7), seconds = u32(raw,11) - u32(previous,11);
+        if (to - from == 1) return 1;
+        if (raw[5] != 25 || Math.max(from,to) > 0xffff) return 0;
+        long ticks = (to - from) & 0xffff;
+        if (seconds < 0) {
+            ticks -= 0x10000;
+            return ticks > -40 && Math.abs(ticks * 31504 / 32768.0 - seconds) <= 1 ? ticks : 0;
+        }
+        return ticks != 0 && seconds >= ticks * 31504 / 32768.0 - 1 ? ticks : 0;
     }
 
     private byte[] digest(byte[] end) {
@@ -387,18 +405,20 @@ final class HistoryReader {
             needsNewerMac = true;
             return;
         }
-        long[] last = {-1,-1};
+        byte[][] last = new byte[2][];
+        boolean broken = false;
         for (Item item : items) {
             if (item.raw[4] != 47) continue;
             int k = item.raw[5] - 24;
-            long idx = u32(item.raw,7);
-            if (last[k] >= 0 && idx != last[k]+1) { invalid(); return; }
-            last[k] = idx;
+            long step = last[k] == null ? 1 : step(last[k],item.raw);
+            if (step == 0) { invalid(); return; }
+            broken |= step != 1;
+            last[k] = item.raw;
         }
         // A dropped whole frame also has no CRC error. In particular, a
         // short nine-record page needs a second independent read. A new
         // regular-looking count cannot bypass an outstanding replay.
-        if (replay != null || samples > 50 || samples != pages * 10) {
+        if (replay != null || broken || samples > 50 || samples != pages * 10) {
             byte[] signature = digest(end);
             if (replayStart != cursor || !Arrays.equals(replay,signature)) {
                 stats.count(Count.REPLAY);
